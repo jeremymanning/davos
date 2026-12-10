@@ -55,3 +55,23 @@ def run_in_kernel(
             exc_type = RuntimeError
         raise exc_type(f"kernel reported {ename}:\n{''.join(err)}\n(stdout: {''.join(out)!r})")
     return "".join(out)
+
+
+def ipython_script(cell: str, epilogue: str = "") -> str:
+    """Python source that runs `cell` in a bare `InteractiveShell`, after `import davos`.
+
+    Each cell is run with `run_cell` and must succeed, otherwise the script
+    raises the cell's error. `epilogue` (Python source; `sh` is the shell) runs
+    last.
+    """
+    return (
+        "from IPython.core.interactiveshell import InteractiveShell\n"
+        "sh = InteractiveShell.instance()\n"
+        "def _run(src):\n"
+        "    res = sh.run_cell(src)\n"
+        "    if not res.success:\n"
+        "        raise (res.error_in_exec or res.error_before_exec)\n"
+        "_run('import davos')\n"
+        f"_run({cell!r})\n"
+        f"{epilogue}\n"
+    )

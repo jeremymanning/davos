@@ -8,8 +8,6 @@ import sys
 import time
 from textwrap import dedent
 
-import ipykernel
-import zmq
 from IPython.display import display, Javascript
 
 from davos import config
@@ -127,6 +125,10 @@ def prompt_restart_rerun_buttons(pkgs):
     `ipykernel`'s replacement for the built-in `input` function used in
     notebook environments.
     """
+    # imported here so `import davos` works where only IPython is installed
+    import ipykernel    # pylint: disable=import-outside-toplevel
+    import zmq    # pylint: disable=import-outside-toplevel
+
     # UI: could remove warning message when "continue" button is clicked
     msg = (
         "WARNING: The following packages were previously imported by the "

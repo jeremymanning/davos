@@ -39,15 +39,11 @@ def test_python_c_gets_shell_project(plain_venv, tmp_path):
     assert r.stdout.strip() == "python-shell"
 
 
-@pytest.mark.xfail(strict=True, raises=ImportError,
-                   reason="IPython 9 removed IPython.core.inputtransformer; fixed in Task 4")
 def test_kernel_without_server_falls_back(tmp_path):
     env = {k: v for k, v in os.environ.items() if k != "JPY_SESSION_NAME"} | {"DAVOS_HOME": str(tmp_path)}
     assert run_in_kernel("import davos\nprint(davos.config.project.name)", env).strip() == "davos-fallback"
 
 
-@pytest.mark.xfail(strict=True, raises=ImportError,
-                   reason="IPython 9 removed IPython.core.inputtransformer; fixed in Task 4")
 def test_kernel_uses_jpy_session_name(tmp_path):
     nb = tmp_path / "nb.ipynb"
     nb.write_text("{}")
@@ -105,11 +101,6 @@ print("ok")
     assert r.stdout.strip() == "ok"
 
 
-XFAIL_IPY9 = pytest.mark.xfail(strict=True, raises=ImportError,
-                                reason="IPython 9 removed IPython.core.inputtransformer; fixed in Task 4")
-
-
-@XFAIL_IPY9
 def test_kernel_relative_jpy_session_name(tmp_path):
     # jupyter_server sets JPY_SESSION_NAME to the session's URL path (relative to the
     # server root) when it does not know the file name; the kernel's cwd is the notebook's dir
@@ -119,7 +110,6 @@ def test_kernel_relative_jpy_session_name(tmp_path):
     assert out.strip() == str(tmp_path / "nb.ipynb")
 
 
-@XFAIL_IPY9
 def test_kernel_missing_notebook_falls_back(tmp_path):
     env = dict(os.environ) | {"DAVOS_HOME": str(tmp_path / "h"), "JPY_SESSION_NAME": str(tmp_path / "gone.ipynb")}
     out = run_in_kernel("import davos\nprint(davos.config.project.name)", env, cwd=tmp_path)

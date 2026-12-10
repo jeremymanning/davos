@@ -181,19 +181,32 @@ class DavosConfig(metaclass=SingletonConfig):
             self._ipython_shell = None
             self._environment = 'Python'
         else:
-            # `IPython.terminal` is a subpackage that `import IPython`
-            # doesn't load, so it must be imported explicitly
-            from IPython.terminal.interactiveshell import (
-                TerminalInteractiveShell
-            )
-            if isinstance(self._ipython_shell, TerminalInteractiveShell):
-                _msg = ("davos does not officially support IPython terminal "
-                        "shells. Some features may not work as expected.")
+            import IPython
+
+            if IPython.version_info[:2] < (7, 34):
+                _msg = (f"davos requires IPython>=7.34 (found "
+                        f"{IPython.__version__}); smuggle statements will "
+                        f"not be available in this IPython session. Use "
+                        f"davos.smuggle() from Python code, or upgrade "
+                        f"IPython.")
                 warnings.warn(_msg, category=RuntimeWarning)
-            if 'google.colab' in str(self._ipython_shell):
-                self._environment = 'Colaboratory'
+                self._ipython_shell = None
+                self._environment = 'Python'
             else:
-                self._environment = 'IPython>=7.0'
+                # `IPython.terminal` is a subpackage that `import IPython`
+                # doesn't load, so it must be imported explicitly
+                from IPython.terminal.interactiveshell import (
+                    TerminalInteractiveShell
+                )
+                if isinstance(self._ipython_shell, TerminalInteractiveShell):
+                    _msg = ("davos does not officially support IPython "
+                            "terminal shells. Some features may not work as "
+                            "expected.")
+                    warnings.warn(_msg, category=RuntimeWarning)
+                if 'google.colab' in str(self._ipython_shell):
+                    self._environment = 'Colaboratory'
+                else:
+                    self._environment = 'IPython>=7.0'
         self._conda_avail = None
         self._conda_envs_dirs = None
         self._default_pip_executable = self._find_default_pip_executable()

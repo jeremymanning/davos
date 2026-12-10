@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
@@ -57,3 +58,30 @@ def run_script(tmp_path: Path) -> RunScript:
         )
 
     return _run
+
+
+@pytest.fixture(scope="session")
+def ipython_venv(tmp_path_factory: pytest.TempPathFactory) -> Callable[[str], Path]:
+    """Factory: a venv with davos plus `spec` (e.g. ``"IPython>=9,<10"``), cached per spec."""
+    cache: dict[str, Path] = {}
+
+    def _make(spec: str) -> Path:
+        if spec in cache:
+            return cache[spec]
+        uv = shutil.which("uv")
+        if uv is None:
+            pytest.skip("uv is not installed: the per-IPython-version venvs cannot be built")
+        venv = tmp_path_factory.mktemp("ipython-venv") / "venv"
+        subprocess.run([uv, "venv", "--quiet", "--python", sys.executable, str(venv)], check=True)
+        bindir = "Scripts" if os.name == "nt" else "bin"
+        python = venv / bindir / ("python.exe" if os.name == "nt" else "python")
+        subprocess.run(
+            [uv, "pip", "install", "--quiet", "--python", str(python), str(REPO), spec],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        cache[spec] = python
+        return python
+
+    return _make
