@@ -244,18 +244,22 @@ def test_run_command_utf8_output():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("section, key", [("install", "target"), ("global", "prefix"), ("install", "root")])
-def test_pip_refuses_location_settings_in_config_file(venv_target, tmp_path, monkeypatch, section, key):
+@pytest.mark.parametrize("section, key, value", [
+    ("install", "target", None), ("global", "prefix", None), ("install", "root", None),
+    ("global", "src", None), ("install", "user", "true"), ("global", "user", "yes"),
+])
+def test_pip_refuses_location_settings_in_config_file(venv_target, tmp_path, monkeypatch, section, key, value):
     outside = tmp_path / "outside"
+    value = str(outside) if value is None else value
     conf = tmp_path / "pip.conf"
-    conf.write_text(f"[{section}]\n{key} = {outside}\n")
+    conf.write_text(f"[{section}]\n{key} = {value}\n")
     monkeypatch.setenv("PIP_CONFIG_FILE", str(conf))
     pip = get_installer("pip")
     for call in (lambda: pip.dry_run(["tabulate==0.9.0"], venv_target, ()),
                  lambda: pip.install(["tabulate==0.9.0"], venv_target, (), live=False)):
         with pytest.raises(UnsafeTargetError) as exc:
             call()
-        assert f"{section}.{key} = {outside}" in str(exc.value) and str(conf) in str(exc.value)
+        assert f"{section}.{key} = {value}" in str(exc.value) and str(conf) in str(exc.value)
     assert not outside.exists() and installed_versions(venv_target) == {}
 
 
@@ -272,7 +276,7 @@ def test_pip_refuses_location_settings_in_target_site_config(venv_target, tmp_pa
 def test_pip_keeps_other_configuration(venv_target, tmp_path, monkeypatch):
     # davos does not isolate pip's configuration: index and timeout settings stay
     conf = tmp_path / "pip.conf"
-    conf.write_text("[global]\nindex-url = https://pypi.org/simple\ntimeout = 60\n")
+    conf.write_text("[global]\nindex-url = https://pypi.org/simple\ntimeout = 60\n[install]\nuser = false\n")
     monkeypatch.setenv("PIP_CONFIG_FILE", str(conf))
     pip = get_installer("pip")
     assert pip.dry_run(["tabulate==0.9.0"], venv_target, ()).changes == (PlannedChange("tabulate", None, "0.9.0"),)

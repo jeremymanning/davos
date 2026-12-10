@@ -227,13 +227,14 @@ class InstallerUnavailableError(SmugglerError):
     installer : str
         The installer the onion comment asked for.
     reason : str
-        Why neither it nor any fallback installer could be used.
+        Why it is not usable here (the message also covers any
+        fallback installers that were tried).
     """
 
-    def __init__(self, installer, reason):
+    def __init__(self, installer, reason, msg=None):
         self.installer = installer
         self.reason = reason
-        super().__init__(reason)
+        super().__init__(reason if msg is None else msg)
 
 
 class ImportedPackageConflictError(SmugglerError):

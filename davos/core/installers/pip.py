@@ -42,8 +42,18 @@ PIP_LOCATION_ENV: Final[tuple[str, ...]] = (
 
 _version_cache: dict[tuple[str, ...], Version] = {}
 
-# pip configuration keys that move an install out of the target environment
-LOCATION_KEYS: Final[frozenset[str]] = frozenset({"target", "prefix", "root"})
+# pip configuration keys that move an install (or, `src`, the checkouts of
+# editable VCS requirements) out of the target environment; `user` only
+# when true (pip's own truth values)
+LOCATION_KEYS: Final[frozenset[str]] = frozenset({"target", "prefix", "root", "src", "user"})
+_FALSE_VALUES: Final[frozenset[str]] = frozenset({"0", "false", "f", "no", "n", "off", ""})
+
+
+def _moves_install(key: str, value: str) -> bool:
+    """Whether pip setting `key` (normalized) with `value` moves the install."""
+    if key not in LOCATION_KEYS:
+        return False
+    return key != "user" or value.strip().strip("'\"").lower() not in _FALSE_VALUES
 # `pip config debug` lines: a variant (`env_var:`, `env:`, `global:`, ...),
 # then per file `  <path>, exists: <bool>` and its `    <section>.<key>: <value>`
 _DEBUG_FILE_RE: Final = re.compile(r"  (\S.*), exists: (?:True|False)")
@@ -62,7 +72,7 @@ def location_settings(debug_output: str) -> list[tuple[str, str, str]]:
         env_var = _DEBUG_ENV_VAR_RE.fullmatch(line)
         if env_var is not None:
             key = env_var.group(1).lower().replace("_", "-")
-            if key in LOCATION_KEYS:
+            if _moves_install(key, env_var.group(2)):
                 found.append((f"PIP_{env_var.group(1)}", env_var.group(2), "environment variable"))
             continue
         file_line = _DEBUG_FILE_RE.fullmatch(line)
@@ -72,7 +82,7 @@ def location_settings(debug_output: str) -> list[tuple[str, str, str]]:
         setting = _DEBUG_SETTING_RE.fullmatch(line)
         if setting is not None and source:
             key = setting.group(2).lower().replace("_", "-")
-            if key in LOCATION_KEYS:
+            if _moves_install(key, setting.group(3)):
                 found.append((f"{setting.group(1)}.{setting.group(2)}", setting.group(3), source))
     return found
 
@@ -147,9 +157,10 @@ class PipInstaller(Installer):
         """Refuse a pip configuration that would install outside `target`.
 
         pip reads configuration files (and `PIP_CONFIG_FILE`) for every run;
-        `target`, `prefix` or `root` in any of them would move the install
-        out of the target environment. `pip config debug` is run exactly as
-        the install would run pip (same pip, `--python`, environment).
+        `target`, `prefix`, `root`, `src` or a true `user` in any of them
+        would move (part of) the install out of the target environment.
+        `pip config debug` is run exactly as the install would run pip
+        (same pip, `--python`, environment).
         """
         cmd = [*_pip_command(), "--python", str(target.python), "config", "debug"]
         settings = location_settings(self._run(cmd, live=False).stdout)

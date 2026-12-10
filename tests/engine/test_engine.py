@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 from importlib import metadata
 from pathlib import Path
 
@@ -13,7 +15,7 @@ from davos.core.installers import get_installer
 from davos.core.installers.base import InstallPlan, PlannedChange
 from davos.core.onion import Onion
 
-from .helpers import parent_version
+from .helpers import REPO, parent_version
 
 
 def test_function_installs_into_script_project(run_script, tmp_path):
@@ -263,3 +265,85 @@ def test_namespace_package_counts_only_where_the_dist_is_installed(run_script, t
                    "print(find_conflicts(InstallPlan((PlannedChange('nsa', '1.0', '2.0'),))))")
     assert r.stdout.strip().splitlines()[-2:] == [
         "()", "(PlannedChange(name='nsa', old_version='1.0', new_version='2.0'),)"], r.stderr
+
+
+# ---------------------------------------------------------------------------
+# Task 12 fix round 1
+# ---------------------------------------------------------------------------
+
+
+def test_check_landed_ignores_parent_visible_packages(venv_target, tmp_path):
+    # a package the target only sees through `_davos_parent.pth` (as pip's
+    # `user = true` would leave it in the user site) was not installed into it
+    parent = tmp_path / "parent-site"
+    info = parent / "fake_a-1.0.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: fake-a\nVersion: 1.0\n")
+    (venv_target.site_packages / "_davos_parent.pth").write_text(f"{parent}\n")
+    pip = get_installer("pip")
+    with pytest.raises(UnsafeTargetError, match="fake-a 1.0 is not installed"):
+        _check_landed(pip, InstallPlan((PlannedChange("fake-a", None, "1.0"),)), venv_target)
+    with pytest.raises(UnsafeTargetError, match="fake-a is not installed"):
+        _check_landed(pip, InstallPlan((PlannedChange("fake-a", None, None),)), venv_target)
+
+
+@pytest.fixture(scope="module")
+def conda_davos_python(tmp_path_factory, conda_exe):
+    """A conda-forge Python 3.11 (with pip and msgpack-python) that has davos installed."""
+    prefix = tmp_path_factory.mktemp("conda-davos") / "env"
+    subprocess.run([str(conda_exe), "create", "--prefix", str(prefix), "--yes", "--quiet", "--override-channels",
+                    "--channel", "conda-forge", "python=3.11", "pip", "msgpack-python"],
+                   check=True, capture_output=True, text=True)
+    python = prefix / ("python.exe" if os.name == "nt" else "bin/python")
+    subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", str(REPO)],
+                   check=True, capture_output=True, text=True)
+    return python
+
+
+def test_pip_user_config_refused_in_conda_project(conda_davos_python, run_script, tmp_path):
+    # a conda Project (unlike a venv) lets pip install with `--user`: `user =
+    # true` in pip's configuration must be refused before anything is written
+    userbase = tmp_path / "userbase"
+    conf = tmp_path / "pip.conf"
+    conf.write_text("[install]\nuser = true\n")
+    r = run_script("import davos\ntry:\n    davos.smuggle('tabulate', 'pip: tabulate==0.9.0')\n"
+                   "finally:\n    p = davos.config.project\n"
+                   "    print(p.kind, dict(p.installed_packages).get('tabulate') if p.env_exists() else None)\n",
+                   python=conda_davos_python,
+                   env={"PIP_CONFIG_FILE": str(conf), "PYTHONUSERBASE": str(userbase)})
+    assert "UnsafeTargetError" in r.stderr and "install.user = true" in r.stderr and str(conf) in r.stderr
+    assert r.stdout.strip().splitlines()[-1] == "conda None"
+    assert not userbase.exists()
+
+
+def test_conda_package_named_unlike_its_python_dist_conflicts(conda_davos_python, run_script):
+    # conda's `msgpack-python` is the Python distribution `msgpack`: changing it
+    # while `msgpack` is imported is a conflict, though the names differ
+    r = run_script("import msgpack, davos\n"
+                   "from davos.core.exceptions import ImportedPackageConflictError\n"
+                   "try:\n    davos.smuggle('msgpack', 'conda: msgpack-python=1.0.7')\n"
+                   "except ImportedPackageConflictError as e:\n"
+                   "    print('CONFLICT', [c.name for c in e.conflicts])\n"
+                   "print(msgpack.version)",
+                   python=conda_davos_python)
+    assert "CONFLICT ['msgpack']" in r.stdout, r.stderr
+    assert "(1, 0, 7)" not in r.stdout.strip().splitlines()[-1]
+
+
+def test_conda_spec_without_pip_equivalent_is_not_a_usable_fallback(run_script):
+    # the running .venv is no conda environment, so conda and mamba are not
+    # usable; the pip fallback can't take a `|` spec: no installer, clear error
+    r = run_script("import davos\ndavos.smuggle('numpy', 'conda: numpy|pandas')")
+    assert "InstallerUnavailableError" in r.stderr
+    assert "pip: the conda spec has no pip equivalent" in r.stderr and "OnionArgumentError" not in r.stderr
+
+
+def test_installer_unavailable_error_reason_is_only_the_reason(plain_venv, run_script):
+    r = run_script("import davos\nfrom davos.core.exceptions import InstallerUnavailableError\n"
+                   "try:\n    davos.smuggle('tabulate')\n"
+                   "except InstallerUnavailableError as e:\n"
+                   "    print(e.installer); print(e.reason); print(str(e))",
+                   python=plain_venv, env={"PATH": ""})
+    installer, reason, message = r.stdout.strip().splitlines()[-3:]
+    assert installer == "pip" and reason.startswith("pip is not usable") and "uv" not in reason
+    assert reason in message and "uv: " in message

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import site
 import sys
 import warnings
@@ -341,6 +342,7 @@ def select_installer(onion: Onion, target: InstallTarget) -> tuple[Installer, tu
     if options:
         raise InstallerUnavailableError(
             requested,
+            reason,
             f"{requested} is not usable here ({reason}); davos does not install "
             f"{onion.requirement} with another installer because the onion comment "
             f"has {requested} options ({' '.join(options)})",
@@ -353,7 +355,11 @@ def select_installer(onion: Onion, target: InstallTarget) -> tuple[Installer, tu
             continue
         requirement = onion.requirement
         if requested in _CONDA_INSTALLERS and fallback not in _CONDA_INSTALLERS:
-            requirement = str(conda_to_pep440(requirement))
+            try:
+                requirement = str(conda_to_pep440(requirement))
+            except OnionArgumentError as e:
+                tried.append(f"{fallback}: the conda spec has no {fallback} equivalent ({e})")
+                continue
         if (requested, fallback) not in _warned_fallbacks:
             _warned_fallbacks.add((requested, fallback))
             warnings.warn(
@@ -365,8 +371,8 @@ def select_installer(onion: Onion, target: InstallTarget) -> tuple[Installer, tu
         return get_installer(fallback), (), requirement
     raise InstallerUnavailableError(
         requested,
-        f"no installer can install {onion.requirement} here; tried "
-        + "; ".join(tried),
+        reason,
+        f"no installer can install {onion.requirement} here; tried " + "; ".join(tried),
     )
 
 
@@ -393,6 +399,52 @@ def _conda_meta_versions(prefix: Path) -> dict[str, set[str]]:
     return found
 
 
+_DIST_INFO_RE = re.compile(r"(?:^|/)site-packages/([^/-]+)-[^/]*\.(?:dist|egg)-info(?:/|$)")
+
+
+def _conda_python_dists(conda_name: str, prefixes: Iterable[Path]) -> set[str]:
+    """
+    The Python distributions conda package `conda_name` installed in
+    `prefixes` (from the `files` of its `conda-meta` record), e.g.
+    `msgpack-python` -> `{"msgpack"}`.
+    """
+    dists: set[str] = set()
+    for prefix in prefixes:
+        for meta in (prefix / "conda-meta").glob(f"{conda_name}-*.json"):
+            try:
+                document: object = json.loads(meta.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(document, dict):
+                continue
+            name: object = document.get("name")
+            if name != conda_name:
+                continue
+            files: object = document.get("files")
+            for file in files if isinstance(files, list) else ():
+                match = _DIST_INFO_RE.search(str(file).replace("\\", "/"))
+                if match is not None:
+                    dists.add(canonicalize_name(match.group(1)))
+    return dists
+
+
+def _with_python_names(plan: InstallPlan, target: InstallTarget) -> InstallPlan:
+    """
+    `plan` (of conda or mamba) plus a change for each Python distribution
+    whose conda package name differs (e.g. conda `pytorch` is `torch`),
+    as far as the target's or the running environment's conda records
+    tell.
+    """
+    running = Path(sys.prefix)
+    prefixes = [target.prefix] if target.prefix == running else [target.prefix, running]
+    extra = [
+        PlannedChange(dist, None, change.new_version)
+        for change in plan.changes
+        for dist in sorted(_conda_python_dists(change.name, prefixes) - {change.name})
+    ]
+    return InstallPlan(plan.changes + tuple(extra))
+
+
 def _check_landed(installer: Installer, plan: InstallPlan, target: InstallTarget) -> None:
     """
     Raise `UnsafeTargetError` unless every planned change is installed in
@@ -407,7 +459,9 @@ def _check_landed(installer: Installer, plan: InstallPlan, target: InstallTarget
             if not versions or (known is not None and known not in versions):
                 missing.append(change)
     else:
-        present = installed_versions(target)
+        # only the target's own site-packages: a package visible through
+        # `_davos_parent.pth` (e.g. the user site) was not installed into it
+        present = installed_versions(target, own_only=True)
         for change in plan.changes:
             version = present.get(change.name)
             if version is None or (
@@ -457,7 +511,8 @@ def _install(request: SmuggleRequest) -> InstallPlan | None:
     installer, args, requirement = select_installer(onion, target)
     requirements = [requirement] if requirement else []
     plan = installer.dry_run(requirements, target, args)
-    conflicts = find_conflicts(plan)
+    checked = _with_python_names(plan, target) if installer.name in _CONDA_INSTALLERS else plan
+    conflicts = find_conflicts(checked)
     if conflicts:
         raise _conflict_error(request.name, conflicts)
     if plan.is_noop:
@@ -532,7 +587,6 @@ def smuggle(name: str, onion: str | None = None, *, top_level: bool = False) -> 
             if loaded is not None and not _same_version(loaded, view[dist]):
                 raise _conflict_error(name, (PlannedChange(dist, loaded, view[dist]),))
     obj = get_loader().load(request, plan)
-    is_bare = onion is None
-    if not (is_bare and top in smuggled):
+    if not (_is_bare(parsed) and top in smuggled):
         smuggled[top] = parsed.cache_key
     return obj

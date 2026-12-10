@@ -14,10 +14,12 @@ PIP_LOCATION_ENV: Final[tuple[str, ...]]
 
 _version_cache: dict[tuple[str, ...], Version]
 LOCATION_KEYS: Final[frozenset[str]]
+_FALSE_VALUES: Final[frozenset[str]]
 _DEBUG_FILE_RE: Final[re.Pattern[str]]
 _DEBUG_SETTING_RE: Final[re.Pattern[str]]
 _DEBUG_ENV_VAR_RE: Final[re.Pattern[str]]
 
+def _moves_install(key: str, value: str) -> bool: ...
 def location_settings(debug_output: str) -> list[tuple[str, str, str]]: ...
 
 def _pip_command() -> list[str]: ...

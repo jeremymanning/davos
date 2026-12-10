@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import sysconfig
@@ -45,8 +46,10 @@ def installer_env(drop: Iterable[str]) -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k.upper() not in dropped}
 
 
-def _site_packages(prefix: Path, python_version: str | None = None) -> Path:
-    """The purelib directory below `prefix`.
+def _site_packages(
+    prefix: Path, python_version: str | None = None, key: Literal["purelib", "platlib"] = "purelib"
+) -> Path:
+    """The purelib (or `key`) directory below `prefix`.
 
     `python_version` (`"X.Y"`) is the environment's Python; by default the
     running interpreter's.
@@ -60,7 +63,7 @@ def _site_packages(prefix: Path, python_version: str | None = None) -> Path:
     if python_version is not None:
         path_vars["py_version_short"] = python_version
         path_vars["py_version_nodot"] = python_version.replace(".", "")
-    return Path(sysconfig.get_path("purelib", scheme=scheme, vars=path_vars))
+    return Path(sysconfig.get_path(key, scheme=scheme, vars=path_vars))
 
 
 def same_path(a: str | os.PathLike[str], b: str | os.PathLike[str]) -> bool:
@@ -184,9 +187,29 @@ def _parent_paths(site_packages: Path) -> list[Path]:
     return paths
 
 
-def installed_versions(target: InstallTarget) -> dict[str, str]:
-    """Canonical distribution name -> version visible in `target` (first path entry wins)."""
+def _own_site_dirs(target: InstallTarget) -> list[str]:
+    """The site-packages directories of `target` itself (purelib and platlib)."""
     if target.kind == "interpreter":
+        return list(dict.fromkeys([sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]))
+    version = next(
+        (m.group(1) for part in target.site_packages.parts
+         if (m := re.fullmatch(r"python(\d+\.\d+)t?", part)) is not None),
+        None,
+    )
+    platlib = _site_packages(target.prefix, version, "platlib")
+    return list(dict.fromkeys([str(target.site_packages), str(platlib)]))
+
+
+def installed_versions(target: InstallTarget, *, own_only: bool = False) -> dict[str, str]:
+    """Canonical distribution name -> version visible in `target` (first path entry wins).
+
+    With `own_only`, only distributions installed in `target`'s own
+    site-packages count (not those it sees through `_davos_parent.pth`,
+    the user site or other `sys.path` entries).
+    """
+    if own_only:
+        paths = _own_site_dirs(target)
+    elif target.kind == "interpreter":
         paths = [p for p in sys.path if p]
     else:
         paths = [str(p) for p in (target.site_packages, *_parent_paths(target.site_packages))]
