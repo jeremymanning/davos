@@ -11,7 +11,7 @@ class _smuggle_subexprs(TypedDict):
     as_re: Literal[r' +as +[a-zA-Z_]\w*']
     comment_re: Literal[r'(?m:\#+.*$)']
     name_re: Literal[r'[a-zA-Z_]\w*']
-    onion_re: Literal[r'\# *(?:pip|conda) *: *[^#\n ].+?(?= +\#| *\n| *$)']
+    onion_re: Literal[r'\# *(?:pip|uv|conda|mamba) *: *[^#\n ].+?(?= +\#| *\n| *$)']
     qualname_re: Literal[r'[a-zA-Z_]\w*(?: *\. *[a-zA-Z_]\w*)*']
 
 pip_installed_pkgs_regex: Final[Pattern[str]]

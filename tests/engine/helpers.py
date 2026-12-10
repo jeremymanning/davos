@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import builtins
+import os
 import queue
+import re
+import shutil
+import subprocess
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -75,3 +80,29 @@ def ipython_script(cell: str, epilogue: str = "") -> str:
         f"_run({cell!r})\n"
         f"{epilogue}\n"
     )
+
+
+def installer_command(tool: str, *args: str) -> list[str] | None:
+    """The argv for running `tool` with `args`, or `None` if `tool` is not installed.
+
+    pip is always the dev environment's (`sys.executable -m pip`).
+    """
+    if tool == "pip":
+        return [sys.executable, "-m", "pip", *args]
+    exe = shutil.which(tool) or os.environ.get({"conda": "CONDA_EXE", "mamba": "MAMBA_EXE"}.get(tool, ""))
+    if exe is None:
+        return None
+    return [exe, *(("pip", *args) if tool == "uv" else args)]
+
+
+def installer_version(tool: str) -> str | None:
+    """The version number of the installed `tool` (`None` if it is not installed)."""
+    cmd = installer_command(tool, "--version")
+    if cmd is None:
+        return None
+    if tool == "uv":
+        cmd = [cmd[0], "--version"]
+    out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+    match = re.search(r"\d+(?:\.\d+)+", out)
+    assert match is not None, out
+    return match.group()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -11,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from .helpers import REPO
+from .helpers import REPO, installer_command
 
 RunScript = Callable[..., "subprocess.CompletedProcess[str]"]
 
@@ -85,3 +86,29 @@ def ipython_venv(tmp_path_factory: pytest.TempPathFactory) -> Callable[[str], Pa
         return python
 
     return _make
+
+
+_LONG_OPTION_RE = re.compile(r"\s*(-{1,2}[A-Za-z0-9][\w-]*)(?:\{false\})?\s*,?")
+
+
+@pytest.fixture
+def real_help_options() -> Callable[[str], set[str]]:
+    """Factory: the `--long` options in the real `<tool> install --help`."""
+
+    def _options(tool: str) -> set[str]:
+        cmd = installer_command(tool, "install", "--help")
+        if cmd is None:
+            pytest.skip(f"{tool} is not installed: its onion parser cannot be compared with the real tool")
+        out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+        found: set[str] = set()
+        for line in out.splitlines():
+            if not line.strip().startswith("-") or len(line) - len(line.lstrip()) > 10:
+                continue
+            pos = 0
+            while (m := _LONG_OPTION_RE.match(line, pos)) is not None:
+                if m.group(1).startswith("--"):
+                    found.add(m.group(1))
+                pos = m.end()
+        return found
+
+    return _options

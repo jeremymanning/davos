@@ -25,7 +25,7 @@ _smuggle_subexprs = {
     'name_re': _name_re,
     'qualname_re': fr'{_name_re}(?: *\. *{_name_re})*',
     'as_re': fr' +as +{_name_re}',
-    'onion_re': r'\# *(?:pip|conda) *: *[^#\n ].+?(?= +\#| *\n| *$)',
+    'onion_re': r'\# *(?:pip|uv|conda|mamba) *: *[^#\n ].+?(?= +\#| *\n| *$)',
     'comment_re': r'(?m:\#+.*$)'
 }
 
@@ -128,16 +128,17 @@ smuggle_statement_regex = re.compile((    # noqa: E131
 # ^\s*(?P<FULL_CMD>(?:smuggle +[a-zA-Z_]\w*(?: *\. *[a-zA-Z_]\w*)*(?: +a
 # s +[a-zA-Z_]\w*)?(?: *, *[a-zA-Z_]\w*(?: *\. *[a-zA-Z_]\w*)*(?: +as +[
 # a-zA-Z_]\w*)?)*(?P<SEMICOLON_SEP>(?= *; *(?:smuggle|from)))?(?(SEMICOL
-# ON_SEP)|(?: *(?=\# *(?:pip|conda) *: *[^#\n ].+?(?= +\#| *\n| *$))(?P<
-# ONION>\# *(?:pip|conda) *: *[^#\n ].+?(?= +\#| *\n| *$))?)?))|(?:from
-# *[a-zA-Z_]\w*(?: *\. *[a-zA-Z_]\w*)* +smuggle +(?P<OPEN_PARENS>\()?(?(
-# OPEN_PARENS)(?: *(?:[a-zA-Z_]\w*(?: +as +[a-zA-Z_]\w*)? *(?:, *[a-zA-Z
-# _]\w*(?: +as +[a-zA-Z_]\w*)? *)*,? *)?(?:(?P<FROM_ONION_1>\# *(?:pip|c
-# onda) *: *[^#\n ].+?(?= +\#| *\n| *$)) *(?m:\#+.*$)?|(?m:\#+.*$)|(?m:$
-# )|(?P<CLOSE_PARENS_FIRSTLINE>\)))(?(CLOSE_PARENS_FIRSTLINE)|(?:\s*(?:[
-# a-zA-Z_]\w*(?: +as +[a-zA-Z_]\w*)? *(?:, *[a-zA-Z_]\w*(?: +as +[a-zA-Z
-# _]\w*)? *)*[^)\n]*| *(?m:\#+.*$)|\n *))*\)))|[a-zA-Z_]\w*(?: +as +[a-z
-# A-Z_]\w*)?(?: *, *[a-zA-Z_]\w*(?: +as +[a-zA-Z_]\w*)?)*)(?P<FROM_SEMIC
-# OLON_SEP>(?= *; *(?:smuggle|from)))?(?(FROM_SEMICOLON_SEP)|(?(FROM_ONI
-# ON_1)|(?: *(?=\# *(?:pip|conda) *: *[^#\n ].+?(?= +\#| *\n| *$))(?P<FR
-# OM_ONION>\# *(?:pip|conda) *: *[^#\n ].+?(?= +\#| *\n| *$)))?))))
+# ON_SEP)|(?: *(?=\# *(?:pip|uv|conda|mamba) *: *[^#\n ].+?(?= +\#| *\n|
+#  *$))(?P<ONION>\# *(?:pip|uv|conda|mamba) *: *[^#\n ].+?(?= +\#| *\n|
+# *$))?)?))|(?:from *[a-zA-Z_]\w*(?: *\. *[a-zA-Z_]\w*)* +smuggle +(?P<O
+# PEN_PARENS>\()?(?(OPEN_PARENS)(?: *(?:[a-zA-Z_]\w*(?: +as +[a-zA-Z_]\w
+# *)? *(?:, *[a-zA-Z_]\w*(?: +as +[a-zA-Z_]\w*)? *)*,? *)?(?:(?P<FROM_ON
+# ION_1>\# *(?:pip|uv|conda|mamba) *: *[^#\n ].+?(?= +\#| *\n| *$)) *(?m
+# :\#+.*$)?|(?m:\#+.*$)|(?m:$)|(?P<CLOSE_PARENS_FIRSTLINE>\)))(?(CLOSE_P
+# ARENS_FIRSTLINE)|(?:\s*(?:[a-zA-Z_]\w*(?: +as +[a-zA-Z_]\w*)? *(?:, *[
+# a-zA-Z_]\w*(?: +as +[a-zA-Z_]\w*)? *)*[^)\n]*| *(?m:\#+.*$)|\n *))*\))
+# )|[a-zA-Z_]\w*(?: +as +[a-zA-Z_]\w*)?(?: *, *[a-zA-Z_]\w*(?: +as +[a-z
+# A-Z_]\w*)?)*)(?P<FROM_SEMICOLON_SEP>(?= *; *(?:smuggle|from)))?(?(FROM
+# _SEMICOLON_SEP)|(?(FROM_ONION_1)|(?: *(?=\# *(?:pip|uv|conda|mamba) *:
+#  *[^#\n ].+?(?= +\#| *\n| *$))(?P<FROM_ONION>\# *(?:pip|uv|conda|mamba
+# ) *: *[^#\n ].+?(?= +\#| *\n| *$)))?))))

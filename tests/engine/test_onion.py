@@ -1,0 +1,192 @@
+"""Onion grammar: per-installer parsers, reserved options, normalized cache keys."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import pytest
+
+from davos.core.exceptions import OnionArgumentError, OnionParserError
+from davos.core.onion import Onion, SmuggleRequest
+from davos.core.parsers import PINNED_VERSIONS, RESERVED_OPTIONS, get_parser
+from davos.core.regexps import smuggle_statement_regex
+
+from .helpers import installer_version
+
+
+def test_parse_pip_basic():
+    o = Onion.parse("# pip: tabulate==0.9.0")
+    assert (o.installer, o.requirement, o.install_name, o.version_spec, o.is_editable) == (
+        "pip",
+        "tabulate==0.9.0",
+        "tabulate",
+        "==0.9.0",
+        False,
+    )
+    assert o.option_args() == () and o.cache_key == "pip;tabulate==0.9.0"
+
+
+@pytest.mark.parametrize("text", ["pip: -v foo==0.0.1", "pip: foo==0.0.1 -v", "pip: --verbose foo==0.0.1"])
+def test_cache_key_order_and_form_insensitive(text):
+    assert Onion.parse(text).cache_key == "pip;foo==0.0.1;--verbose"
+
+
+def test_cache_key_resolves_relative_paths(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert Onion.parse("pip: ./pkg").cache_key == f"pip;{tmp_path / 'pkg'}"
+
+
+@pytest.mark.parametrize(
+    ("installer", "option"),
+    [
+        ("pip", "-t /x"),
+        ("pip", "--target=/x"),
+        ("pip", "--user"),
+        ("pip", "--root /x"),
+        ("pip", "--prefix /x"),
+        ("pip", "--src /x"),
+        ("pip", "--python /x"),
+        ("pip", "--dry-run"),
+        ("pip", "--report r.json"),
+        ("pip", "-r req.txt"),
+        ("pip", "--platform any"),
+        ("uv", "--system"),
+        ("uv", "-p /x"),
+        ("uv", "--target /x"),
+        ("uv", "--prefix /x"),
+        ("uv", "--user"),
+        ("uv", "--dry-run"),
+        ("uv", "--output-format json"),
+        ("uv", "-r req.txt"),
+        ("conda", "-n base"),
+        ("conda", "-p /x"),
+        ("conda", "--dry-run"),
+        ("conda", "--json"),
+        ("conda", "-f env.yml"),
+        ("conda", "--revision 1"),
+        ("conda", "--download-only"),
+        ("mamba", "-r /x"),
+        ("mamba", "--json"),
+        ("mamba", "--relocate-prefix /x"),
+    ],
+)
+def test_reserved_options_rejected(installer, option):
+    with pytest.raises(OnionArgumentError, match="is reserved by davos"):
+        Onion.parse(f"{installer}: {option} tabulate")
+
+
+@pytest.mark.parametrize(
+    ("text", "installer", "args"),
+    [
+        ("uv: --no-deps tabulate==0.9.0", "uv", ("--no-deps",)),
+        ("conda: -c conda-forge tabulate=0.9.0", "conda", ("--channel", "conda-forge")),
+        ("conda: -y tabulate", "conda", ()),
+        ("mamba: tabulate", "mamba", ()),
+    ],
+)
+def test_other_installers(text, installer, args):
+    o = Onion.parse(text)
+    assert (o.installer, o.option_args()) == (installer, args)
+
+
+def test_uv_rejects_options_uv_lacks():
+    with pytest.raises(OnionArgumentError, match="Unrecognized arguments: --no-input"):
+        Onion.parse("uv: --no-input tabulate")
+
+
+def test_single_requirement_only():
+    with pytest.raises(OnionArgumentError, match="Unrecognized arguments: b"):
+        Onion.parse("pip: a b")
+
+
+def test_editable_vcs_split():
+    o = Onion.parse("pip: -e git+https://github.com/ContextLab/hypertools.git@564c1d4#egg=hypertools")
+    assert (o.is_editable, o.install_name, o.version_spec) == (
+        True,
+        "git+https://github.com/ContextLab/hypertools.git#egg=hypertools",
+        "@564c1d4",
+    )
+
+
+def test_bare():
+    o = Onion.bare("yaml")
+    assert (o.installer, o.requirement, o.cache_key) == ("pip", "yaml", "pip;yaml")
+
+
+@pytest.mark.parametrize("inst", ["uv", "mamba"])
+def test_regex_matches_new_installers(inst):
+    m = smuggle_statement_regex.match(f"smuggle foo  # {inst}: foo==1")
+    assert m.group("ONION") == f"# {inst}: foo==1"
+
+
+@pytest.mark.parametrize("tool", ["pip", "uv", "conda", "mamba"])
+def test_parser_options_exist_in_real_tool(tool, real_help_options: Callable[[str], set[str]]):
+    real = real_help_options(tool)
+    accepted = get_parser(tool).long_option_strings()
+    assert accepted <= real  # davos never accepts an option the tool lacks
+    if installer_version(tool) == PINNED_VERSIONS[tool]:
+        reserved = {opt for opt in RESERVED_OPTIONS[tool] if opt.startswith("--")}
+        assert real - accepted - reserved - {"--help", "--version"} == set()
+
+
+# ---- beyond the brief: arity, option forms, and cache-key details ----
+
+
+def test_options_never_swallow_the_requirement():
+    for tool, flag in [("pip", "--no-deps"), ("uv", "--no-deps"), ("conda", "--no-deps"), ("mamba", "--no-deps")]:
+        o = Onion.parse(f"{tool}: {flag} tabulate")
+        assert o.requirement == "tabulate" and o.option_args() == (flag,)
+
+
+def test_value_and_repeatable_options():
+    o = Onion.parse("pip: --extra-index-url https://a/simple --extra-index-url=https://b/simple tabulate")
+    assert o.option_args() == ("--extra-index-url", "https://a/simple", "--extra-index-url", "https://b/simple")
+    assert o.cache_key == "pip;tabulate;--extra-index-url=https://a/simple;--extra-index-url=https://b/simple"
+
+
+def test_counted_verbosity_in_pip_and_conda():
+    assert Onion.parse("pip: -vv tabulate").option_args() == ("--verbose", "--verbose")
+    assert Onion.parse("pip: -q tabulate").option_args() == ("--quiet",)
+    assert Onion.parse("pip: -v -q tabulate").option_args() == ()
+    assert Onion.parse("conda: -vv tabulate").option_args() == ("--verbose", "--verbose")
+
+
+def test_cache_key_normalizes_requirement_and_resolves_option_paths(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert Onion.parse("pip: 'tabulate[widechars]>=0.8,<0.10'").cache_key == "pip;tabulate[widechars]<0.10,>=0.8"
+    assert Onion.parse("pip: -c cons.txt tabulate").cache_key == f"pip;tabulate;--constraint={tmp_path / 'cons.txt'}"
+    assert Onion.parse("conda: tabulate=0.9.0").cache_key == "conda;tabulate=0.9.0"
+
+
+def test_editable_is_part_of_the_cache_key():
+    assert Onion.parse("pip: -e ./x").cache_key != Onion.parse("pip: ./x").cache_key
+
+
+def test_missing_requirement():
+    for text in ("pip: -v", "conda: -c conda-forge", "mamba: -v"):
+        with pytest.raises(OnionArgumentError, match="must specify a package name"):
+            Onion.parse(text)
+
+
+def test_unknown_installer():
+    with pytest.raises(OnionParserError, match="Unsupported installer"):
+        Onion.parse("npm: left-pad")
+
+
+def test_reserved_options_cover_every_table_entry():
+    assert set(RESERVED_OPTIONS) == {"pip", "uv", "conda", "mamba"}
+    assert "--update-all" not in RESERVED_OPTIONS["mamba"]  # mamba 2.9.0 has no --update-all (F23)
+    for installer, reserved in RESERVED_OPTIONS.items():
+        assert not reserved.keys() & get_parser(installer).long_option_strings()
+
+
+def test_smuggle_request_top_name():
+    req = SmuggleRequest("a.b.c", Onion.bare("a.b.c"), top_level=True)
+    assert req.top_name == "a"
+
+
+def test_onion_is_frozen_and_hashable():
+    o = Onion.parse("pip: tabulate")
+    with pytest.raises(AttributeError):
+        o.requirement = "x"  # type: ignore[misc]
+    assert hash(o) == hash(Onion.parse("pip: tabulate"))
