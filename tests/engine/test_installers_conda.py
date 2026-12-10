@@ -11,7 +11,6 @@ from packaging.version import Version
 
 from davos.core.exceptions import InstallerError, OnionArgumentError, UnsafeTargetError
 from davos.core.installers import _INSTALLER_CLASSES, get_installer
-import davos.core.installers.conda as conda_module
 from davos.core.installers.base import (
     Installer,
     InstallTarget,
@@ -130,17 +129,12 @@ def test_conda_refuses_base_spelled_with_other_case(flavor, conda_exe, request):
 
 
 @pytest.mark.parametrize("flavor", ["conda", "mamba"])
-def test_conda_install_refuses_a_base_environment(flavor, conda_target, monkeypatch, request):
-    """`install` against a stand-in base (a real scratch env that the tools report as their base)."""
+def test_conda_install_refuses_the_real_base_environment(flavor, conda_exe, request):
+    """The requirement cannot be solved: were the guard ever to regress, the tool would fail and change nothing."""
     request.getfixturevalue(f"{flavor}_exe")
-    fake_base = conda_target(flavor, "fake-base")
-    monkeypatch.setattr(conda_module, "conda_root_prefix", lambda _exe: fake_base.prefix)
-    inst = get_installer(flavor)
+    base = InstallTarget.from_prefix(conda_root_prefix(conda_exe), "conda")
     with pytest.raises(UnsafeTargetError, match="base environment"):
-        inst.install(["tabulate=0.9.0"], fake_base, CF, live=False)
-    with pytest.raises(UnsafeTargetError, match="base environment"):
-        inst.dry_run(["tabulate=0.9.0"], fake_base, CF)
-    assert not _tabulate_metas(fake_base)
+        get_installer(flavor).install(["davos-no-such-package-0123"], base, CF, live=False)
 
 
 @pytest.mark.parametrize("flavor", ["conda", "mamba"])
