@@ -1,6 +1,5 @@
 """shared utilities for davos tests"""
 
-import ast
 import functools
 import html
 import inspect
@@ -45,7 +44,6 @@ from packaging.requirements import Requirement
 _E = TypeVar('_E', bound=BaseException)
 _E1 = TypeVar('_E1', bound=BaseException)
 _F = TypeVar('_F', bound=Callable[..., None])
-_InstallerKwargVals = Union[bool, int, str]
 _IpyVersions = Literal['5.5.0', '7.3.0', '7.15', '7.16', '7.31', 'latest']
 _StrOrListStr = TypeVar('_StrOrListStr', str, List[str])
 _NbTypes = Literal['colab', 'jupyter']
@@ -278,29 +276,11 @@ def matches_expected_output(
         expected: _StrOrListStr,
         result: _StrOrListStr
 ) -> bool:
-
-    all_match = True
-    # when IPython<=7, both expected & result strings will be [<str>\n]
-    if isinstance(expected, list):
-        expected = expected[0][:-1]
-    if isinstance(result, list):
-        result = result[0][:-1]
-    expected_chunks = expected.split(';')
-    result_chunks = result.split(';')
-    assert len(expected_chunks) == len(result_chunks)
-    for expected_chunk, result_chunk in zip(expected_chunks, result_chunks):
-        if 'installer_kwargs=' in expected_chunk and 'installer_kwargs' in result_chunk:
-            exp_kwds: str
-            res_kwds: str
-            exp_main, exp_kwds = expected_chunk.strip().split('installer_kwargs=')
-            res_main, res_kwds = result_chunk.strip().split('installer_kwargs=')
-            # remove ')'
-            exp_kwargs: Dict[str, _InstallerKwargVals] = ast.literal_eval(exp_kwds[:-1])
-            res_kwargs: Dict[str, _InstallerKwargVals] = ast.literal_eval(res_kwds[:-1])
-            all_match = all_match and exp_main == res_main and exp_kwargs == res_kwargs
-        else:
-            all_match = all_match and expected_chunk == result_chunk
-    return all_match
+    """
+    Whether the input transformer's output (`result`) is exactly
+    `expected`: the same list of physical lines (or the same string).
+    """
+    return expected == result
 
 
 class ExceptionInfo(Generic[_E]):
