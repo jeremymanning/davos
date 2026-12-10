@@ -57,3 +57,69 @@ def test_kernel_uses_jpy_session_name(tmp_path):
 def test_require_pip_without_pip_raises_davos_error(plain_venv, run_script):
     r = run_script("import davos\ndavos.require_pip('>=22.3')", python=plain_venv)
     assert "DavosError" in r.stderr and "pip is not installed in this environment" in r.stderr
+
+
+def test_import_with_home_unset_and_davos_home_set(plain_venv, tmp_path):
+    env = {k: v for k, v in os.environ.items() if k != "HOME"} | {"DAVOS_HOME": str(tmp_path / "h")}
+    r = subprocess.run([plain_venv, "-c", "import davos;print(davos.DAVOS_PROJECT_DIR)"],
+                       capture_output=True, text=True, env=env, check=False)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == str(tmp_path / "h" / "projects")
+
+
+def test_pip_discovery_survives_unreadable_user_base(plain_venv, tmp_path):
+    base = tmp_path / "userbase"
+    base.mkdir()
+    base.chmod(0)
+    try:
+        if os.access(base / "bin", os.X_OK):
+            pytest.skip("directory permissions are not enforced for this user (root?)")
+        env = {**os.environ, "DAVOS_HOME": str(tmp_path / "h"), "PYTHONUSERBASE": str(base)}
+        r = subprocess.run([plain_venv, "-c", "import davos;print(davos.config.pip_executable)"],
+                           capture_output=True, text=True, env=env, check=False)
+    finally:
+        base.chmod(0o755)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "None"
+
+
+def test_script_project_safename_round_trip(plain_venv, run_script, tmp_path):
+    script = tmp_path / "run.py"
+    script.write_text("")
+    code = f"""
+from davos.core.project import _filepath_to_safename, _safename_to_filepath, Project
+for path, safe in (("/a/b/run.py", "___a___b___run.py"), ("/a/b/nb.ipynb", "___a___b___nb")):
+    assert _filepath_to_safename(path) == safe, safe
+    assert _safename_to_filepath(safe) == path, path
+p = {str(script)!r}
+by_path = Project(p)
+by_safe = Project(_filepath_to_safename(p))
+assert by_path.name == by_safe.name == p, (by_path.name, by_safe.name)
+assert by_path.project_dir == by_safe.project_dir
+assert type(by_path) is type(by_safe), (type(by_path), type(by_safe))
+print("ok")
+"""
+    r = run_script(code, python=plain_venv)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "ok"
+
+
+XFAIL_IPY9 = pytest.mark.xfail(strict=True, raises=ImportError,
+                                reason="IPython 9 removed IPython.core.inputtransformer; fixed in Task 4")
+
+
+@XFAIL_IPY9
+def test_kernel_relative_jpy_session_name(tmp_path):
+    # jupyter_server sets JPY_SESSION_NAME to the session's URL path (relative to the
+    # server root) when it does not know the file name; the kernel's cwd is the notebook's dir
+    (tmp_path / "nb.ipynb").write_text("{}")
+    env = dict(os.environ) | {"DAVOS_HOME": str(tmp_path / "h"), "JPY_SESSION_NAME": "sub/dir/nb.ipynb"}
+    out = run_in_kernel("import davos\nprint(davos.config.project.name)", env, cwd=tmp_path)
+    assert out.strip() == str(tmp_path / "nb.ipynb")
+
+
+@XFAIL_IPY9
+def test_kernel_missing_notebook_falls_back(tmp_path):
+    env = dict(os.environ) | {"DAVOS_HOME": str(tmp_path / "h"), "JPY_SESSION_NAME": str(tmp_path / "gone.ipynb")}
+    out = run_in_kernel("import davos\nprint(davos.config.project.name)", env, cwd=tmp_path)
+    assert out.strip() == "davos-fallback"

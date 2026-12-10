@@ -5,6 +5,7 @@ from typing import Any, Final, Literal, NoReturn, overload, TypeVar
 __all__ = list[Literal['DAVOS_CONFIG_DIR', 'DAVOS_PROJECT_DIR', 'Project', 'default_project_name', 'get_notebook_path', 'get_project',
                        'prune_projects', 'use_default_project']]
 
+def _davos_config_dir() -> PosixPath: ...
 DAVOS_CONFIG_DIR: Final[PosixPath]
 DAVOS_PROJECT_DIR: Final[PosixPath]
 PATHSEP: Final[Literal['/', '\\']]

@@ -43,12 +43,15 @@ notebook's path, notebook-agnostic projects can be given arbitrary names
 """
 
 
+# pylint: disable=too-many-lines
+# (Task 10 rewrites this module)
 import atexit
 import errno
 import json
 import os
 import shutil
 import sys
+import tempfile
 import warnings
 from os.path import expandvars
 from pathlib import Path
@@ -73,7 +76,31 @@ __all__ = [
 ]
 
 
-DAVOS_CONFIG_DIR = Path(os.environ.get('DAVOS_HOME', Path.home() / '.davos'))
+def _davos_config_dir():
+    """
+    Locate davos's config directory without ever raising.
+
+    `DAVOS_HOME` wins if set (the home directory is not consulted). Else
+    `~/.davos`; if no home directory can be resolved, fall back to a
+    directory under the system temp dir, with a warning.
+    """
+    davos_home = os.environ.get('DAVOS_HOME')
+    if davos_home:
+        return Path(davos_home)
+    try:
+        return Path.home() / '.davos'
+    except (RuntimeError, KeyError, OSError) as e:
+        fallback = Path(tempfile.gettempdir()) / '.davos'
+        warnings.warn(
+            f"davos could not determine your home directory ({e}); using "
+            f"{fallback}. Set the DAVOS_HOME environment variable to choose "
+            "where davos keeps its projects.",
+            category=UserWarning
+        )
+        return fallback
+
+
+DAVOS_CONFIG_DIR = _davos_config_dir()
 DAVOS_PROJECT_DIR = DAVOS_CONFIG_DIR.joinpath('projects')
 PATHSEP = os.sep               # '/' for Unix, '\' for Windows
 PATHSEP_REPLACEMENT = "___"    # safe replacement for os.sep in dir name
@@ -533,7 +560,9 @@ def _get_project_name_type(project_name):
         if not nb_path.is_file():
             project_type = AbstractProject
         project_name = str(nb_path)
-    elif project_name.endswith('.py'):
+    elif project_name.endswith('.py') and (
+            PATHSEP in project_name or PATHSEP_REPLACEMENT not in project_name
+    ):
         # `project_name` is a path to a script file (the default for a
         # script run as `python script.py`). As with notebooks, the file
         # doesn't have to exist, but then the project is abstract.
@@ -677,7 +706,13 @@ def get_notebook_path():
     """
     session_name = os.environ.get('JPY_SESSION_NAME')
     if session_name:
-        return session_name
+        # jupyter_server sets this to `<kernel cwd>/<name>` when it knows
+        # the file name, else to the session's URL path, which is
+        # relative to the server root. The kernel's cwd is the
+        # notebook's directory, so a relative value is resolved against it.
+        if os.path.isabs(session_name):
+            return str(Path(session_name).resolve())
+        return str(Path.cwd() / Path(session_name).name)
 
     # imported here because ipykernel is only available (and only
     # relevant) inside a notebook kernel
@@ -979,7 +1014,15 @@ def use_default_project():
     for the script's path; in other plain Python sessions, it is
     "python-shell".
     """
-    # will always be an absolute path to a real file, name of real Colab
-    # notebook, or one of the non-path strings returned above, so we
-    # can skip project type decision logic
-    config.project = ConcreteProject(default_project_name())
+    proj_name = default_project_name()
+    project = Project(proj_name)
+    if isinstance(project, AbstractProject):
+        # the notebook/script the environment points to does not exist
+        # (e.g., a stale JPY_SESSION_NAME); `import davos` must not raise
+        warnings.warn(
+            f"The file for the default project {proj_name!r} does not exist. "
+            "Falling back to generic default project",
+            category=UserWarning
+        )
+        project = Project("davos-fallback")
+    config.project = project

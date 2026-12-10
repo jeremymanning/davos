@@ -485,8 +485,13 @@ class DavosConfig(metaclass=SingletonConfig):
                 continue
             for exe_name in exe_names:
                 location = bin_dir / exe_name
-                if location.is_file():
-                    return str(location)
+                try:
+                    if location.is_file():
+                        return str(location)
+                except OSError:
+                    # e.g., PermissionError on an unreadable parent
+                    # directory (Path.is_file raises it before 3.12/3.13)
+                    continue
         if self._environment == 'Colaboratory':
             # Can also fall back to checking $PATH in Colab, but can't
             # assume this for a regular Jupyter notebook -- if the

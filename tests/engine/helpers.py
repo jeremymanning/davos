@@ -12,7 +12,9 @@ from jupyter_client.manager import start_new_kernel
 REPO = Path(__file__).resolve().parents[2]
 
 
-def run_in_kernel(code: str, env: Mapping[str, str], timeout: float = 120) -> str:
+def run_in_kernel(
+    code: str, env: Mapping[str, str], timeout: float = 120, cwd: Path | None = None
+) -> str:
     """Run `code` in a real ipykernel started with `env`; return its stdout.
 
     If the code raises, the kernel's error output and stderr are raised
@@ -20,7 +22,9 @@ def run_in_kernel(code: str, env: Mapping[str, str], timeout: float = 120) -> st
     xfail on it), otherwise as `RuntimeError`. Stderr alone (warnings) is not
     an error.
     """
-    manager, client = start_new_kernel(kernel_name="python3", env=dict(env))
+    manager, client = start_new_kernel(
+        kernel_name="python3", env=dict(env), **({} if cwd is None else {"cwd": str(cwd)})
+    )
     out: list[str] = []
     err: list[str] = []
     ename = ""
