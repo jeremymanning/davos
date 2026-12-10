@@ -225,11 +225,15 @@ class Installer(ABC):
             raise InstallerError(returncode=1, cmd=self.name, stderr=reason, show_output=True)
 
     def _run(self, cmd: list[str], *, live: bool) -> subprocess.CompletedProcess[str]:
-        """Run an installer command with `drop_env` removed; failures raise `InstallerError`."""
+        """Run an installer command with `drop_env` removed; failures raise `InstallerError`.
+
+        Unless the output was shown live, the error message ends with the
+        tail of the tool's output, where it states why it failed.
+        """
         try:
             return run_command(cmd, live=live, env=installer_env(self.drop_env))
         except subprocess.CalledProcessError as e:
-            raise InstallerError.from_error(e) from e
+            raise InstallerError.from_error(e, show_output=not live) from e
         except OSError as e:
             raise InstallerError(
                 returncode=1,

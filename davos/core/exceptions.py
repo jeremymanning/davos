@@ -1,6 +1,9 @@
 """davos-specific exception classes."""
 
 
+from __future__ import annotations
+
+
 __all__ = [
     'DavosError',
     'DavosConfigError',
@@ -12,6 +15,9 @@ __all__ = [
     'ProjectEnvironmentError',
     'ProjectNotebookNotFoundError',
     'SmugglerError',
+    'ImportedPackageConflictError',
+    'InstallerFallbackWarning',
+    'InstallerUnavailableError',
     'OutsideProjectError',
     'OutsideProjectWarning',
     'InstallerError'
@@ -19,9 +25,13 @@ __all__ = [
 
 
 from argparse import ArgumentError
-from shutil import get_terminal_size
 from subprocess import CalledProcessError
-from textwrap import fill, indent
+from textwrap import indent
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    # (only for annotations: `installers.base` imports this module)
+    from davos.core.installers.base import PlannedChange
 
 
 class DavosError(Exception):
@@ -208,6 +218,48 @@ class OutsideProjectWarning(UserWarning):
     """davos Projects are turned off: installs would change the running environment."""
 
 
+class InstallerUnavailableError(SmugglerError):
+    """
+    No installer that can install a smuggled package is usable here.
+
+    Attributes
+    ----------
+    installer : str
+        The installer the onion comment asked for.
+    reason : str
+        Why neither it nor any fallback installer could be used.
+    """
+
+    def __init__(self, installer, reason):
+        self.installer = installer
+        self.reason = reason
+        super().__init__(reason)
+
+
+class ImportedPackageConflictError(SmugglerError):
+    """
+    Smuggling would change a package that is already imported.
+
+    An imported package can't be replaced in a running interpreter, so
+    nothing is installed.
+
+    Attributes
+    ----------
+    conflicts : tuple of davos.core.installers.base.PlannedChange
+        Each imported distribution, with the version that is loaded
+        (`old_version`) and the version smuggling would give it
+        (`new_version`).
+    """
+
+    def __init__(self, msg, conflicts):
+        self.conflicts: tuple[PlannedChange, ...] = tuple(conflicts)
+        super().__init__(msg)
+
+
+class InstallerFallbackWarning(UserWarning):
+    """The requested installer is not usable, so another one installs the package."""
+
+
 class InstallerError(SmugglerError, CalledProcessError):
     """
     Class for errors related to the installer program.
@@ -290,11 +342,21 @@ class InstallerError(SmugglerError, CalledProcessError):
         msg = super().__str__()
         if self.show_output and (self.output or self.stderr):
             msg = f"{msg} See below for details."
-            textwidth = min(get_terminal_size().columns, 85)
             if self.output:
-                text = fill(self.output, textwidth, replace_whitespace=False)
-                msg = f"{msg}\n\nstdout:\n{indent(text, '    ')}"
+                msg = f"{msg}\n\nstdout:\n{indent(_tail(self.output), '    ')}"
             if self.stderr:
-                text = fill(self.stderr, textwidth, replace_whitespace=False)
-                msg = f"{msg}\n\nstderr:\n{indent(text, '    ')}"
+                msg = f"{msg}\n\nstderr:\n{indent(_tail(self.stderr), '    ')}"
         return msg
+
+
+#: lines of a failed command's stdout/stderr shown in an `InstallerError`
+OUTPUT_TAIL_LINES = 30
+
+
+def _tail(text):
+    """The last `OUTPUT_TAIL_LINES` lines of `text`, unwrapped (the reason is usually last)."""
+    lines = text.rstrip().splitlines()
+    if len(lines) <= OUTPUT_TAIL_LINES:
+        return '\n'.join(lines)
+    skipped = len(lines) - OUTPUT_TAIL_LINES
+    return '\n'.join([f'[... {skipped} earlier lines ...]', *lines[-OUTPUT_TAIL_LINES:]])

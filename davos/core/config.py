@@ -74,6 +74,12 @@ class DavosConfig(metaclass=SingletonConfig):
                 upon smuggling a package that cannot be dynamically
                 reloaded (Note: currently implemented for Jupyter
                 notebooks only)
+            bubbles : bool
+                Whether smuggled packages that conflict with already
+                imported ones are loaded in isolated "bubbles" (default:
+                `True`). In 0.3.0.dev0 every smuggle is unbubbled
+                regardless of this setting; bubbles arrive in a later
+                milestone.
             confirm_install : bool
                 If `True` (default: `False`), prompt for user input
                 before installing any smuggled packages not already
@@ -220,6 +226,7 @@ class DavosConfig(metaclass=SingletonConfig):
         self._allow_outside_project = _env_allows_outside_project()
         self._outside_project_consent = None
         self._auto_rerun = False
+        self._bubbles = True
         self._confirm_install = False
         self._noninteractive = False
         self._project = None
@@ -301,6 +308,16 @@ class DavosConfig(metaclass=SingletonConfig):
     @conda_avail.setter
     def conda_avail(self, _):
         raise DavosConfigError('conda_avail', 'field is read-only')
+
+    @property
+    def bubbles(self) -> bool:
+        return self._bubbles
+
+    @bubbles.setter
+    def bubbles(self, value):
+        if not isinstance(value, bool):
+            raise DavosConfigError('bubbles', "field may be 'True' or 'False'")
+        self._bubbles = value
 
     @property
     def confirm_install(self):

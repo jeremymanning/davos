@@ -1,0 +1,212 @@
+"""The engine pipeline behind `davos.smuggle()`: real installs into real Projects."""
+
+from __future__ import annotations
+
+from importlib import metadata
+from pathlib import Path
+
+import pytest
+
+from davos.core.engine import find_conflicts, is_satisfied
+from davos.core.exceptions import TheNightIsDarkAndFullOfErrors
+from davos.core.installers.base import InstallPlan, PlannedChange
+from davos.core.onion import Onion
+
+from .helpers import parent_version
+
+
+def test_function_installs_into_script_project(run_script, tmp_path):
+    r = run_script("import davos\nm = davos.smuggle('tabulate', 'pip: tabulate==0.9.0')\n"
+                   "print(m.__version__); print(m.__file__); print(davos.config.project.name)")
+    version, file, name = r.stdout.strip().splitlines()[-3:]
+    assert version == "0.9.0" and file.startswith(str(tmp_path / "davos-home" / "projects"))
+    assert name == str((tmp_path / "script.py").resolve())
+
+
+def test_running_environment_untouched(run_script):
+    before = parent_version("tqdm")
+    assert run_script("import davos\ndavos.smuggle('tqdm', 'pip: tqdm==4.66.4')").returncode == 0
+    assert parent_version("tqdm") == before
+
+
+def test_second_run_installs_nothing(run_script):
+    code = "import davos\ndavos.smuggle('tabulate', 'pip: tabulate==0.9.0')"
+    assert "Successfully installed tabulate-0.9.0" in run_script(code).stdout
+    assert "Successfully installed" not in run_script(code).stdout
+
+
+def test_conflict_with_imported_package(run_script):
+    r = run_script("import tqdm, davos\nfrom davos.core.exceptions import ImportedPackageConflictError\n"
+                   "try:\n    davos.smuggle('tqdm', 'pip: tqdm==4.66.4')\n"
+                   "except ImportedPackageConflictError as e:\n    print('CONFLICT', e.conflicts[0])\n"
+                   "p = davos.config.project\nprint(dict(p.installed_packages).get('tqdm') if p.env_exists() else None)")
+    v = metadata.version("tqdm")
+    assert f"CONFLICT PlannedChange(name='tqdm', old_version='{v}', new_version='4.66.4')" in r.stdout
+    assert r.stdout.strip().splitlines()[-1] == "None"
+
+
+def test_find_conflicts_same_version_is_not_conflict():
+    import tqdm  # noqa: F401  (loaded in this process at the kernel-requirements version)
+    v = metadata.version("tqdm")
+    assert find_conflicts(InstallPlan((PlannedChange("tqdm", None, v),))) == ()
+    assert find_conflicts(InstallPlan((PlannedChange("tqdm", v, "4.66.4"),))) == (PlannedChange("tqdm", v, "4.66.4"),)
+
+
+def test_bare_smuggle_does_not_overwrite_cache_key(run_script):
+    r = run_script("import davos\ndavos.smuggle('tabulate', 'pip: tabulate==0.9.0')\ndavos.smuggle('tabulate')\n"
+                   "print(davos.config.smuggled['tabulate'])")
+    assert r.stdout.strip().splitlines()[-1] == "pip;tabulate==0.9.0"
+
+
+def test_is_satisfied_cases():
+    v = metadata.version("tqdm")
+    assert is_satisfied(Onion.bare("os"))                                       # stdlib
+    assert is_satisfied(Onion.parse(f"pip: tqdm=={v}"))                         # matching version
+    assert not is_satisfied(Onion.parse("pip: tqdm==0.0.1"))                    # non-matching version
+    for opt in ("--force-reinstall", "--ignore-installed", "--upgrade"):
+        assert not is_satisfied(Onion.parse(f"pip: {opt} tqdm=={v}"))           # force options
+    assert not is_satisfied(Onion.parse("pip: git+https://github.com/ContextLab/davos.git#egg=davos"))   # VCS never satisfied
+
+
+def test_editable_install_is_importable(run_script, tmp_path):
+    src = tmp_path / "src"; (src / "davos_editable_probe").mkdir(parents=True)
+    (src / "davos_editable_probe" / "__init__.py").write_text("VALUE = 7\n")
+    (src / "pyproject.toml").write_text('[project]\nname = "davos-editable-probe"\nversion = "0.1"\n'
+                                        '[build-system]\nrequires = ["setuptools>=77"]\nbuild-backend = "setuptools.build_meta"\n')
+    r = run_script(f"import davos\nm = davos.smuggle('davos_editable_probe', 'pip: -e {src}')\nprint(m.VALUE)")
+    assert r.stdout.strip().splitlines()[-1] == "7"                              # needs refresh_site() after install (F11a)
+
+
+def test_cache_hit_skips_resolution(run_script):
+    r = run_script("import shutil, davos\ndavos.smuggle('tabulate', 'pip: tabulate==0.9.0 -v')\n"
+                   "shutil.rmtree(davos.config.project.env_dir)\n"
+                   "davos.smuggle('tabulate', 'pip: --verbose tabulate==0.9.0')\n"
+                   "print(davos.config.project.env_exists(), davos.config.smuggled['tabulate'])")
+    assert r.stdout.strip().splitlines()[-1] == "False pip;tabulate==0.9.0;--verbose"
+
+
+def test_dist_name_differs_from_import_name(run_script):
+    # 2.8.2 differs from the python-dateutil that jupyter_client pulls into .venv, so run 1 must install
+    code = "import davos\nprint(davos.smuggle('dateutil', 'pip: python-dateutil==2.8.2').__name__)"
+    first = run_script(code)
+    assert "Successfully installed" in first.stdout and first.stdout.strip().endswith("dateutil")
+    assert "Successfully installed" not in run_script(code).stdout
+
+
+def test_onion_with_quotes_extras_and_operators(scratch_venv, run_script):
+    # scratch_venv has no wcwidth (the .venv has it via IPython), so the extra must land in the Project
+    r = run_script("import davos\nm = davos.smuggle('tabulate', \"pip: 'tabulate[widechars]>=0.8,<0.10'\")\n"
+                   "print(m.__version__, [n for n, _ in davos.config.project.installed_packages])", python=scratch_venv)
+    assert r.stdout.strip().splitlines()[-1] == "0.9.0 ['tabulate', 'wcwidth']"
+
+
+def test_fallback_pip_to_uv_without_pip(uv_exe, plain_venv, run_script):
+    r = run_script("import davos\nprint(davos.smuggle('tabulate', 'pip: tabulate==0.9.0').__version__)", python=plain_venv)
+    assert r.stdout.strip().endswith("0.9.0") and "InstallerFallbackWarning" in r.stderr
+
+
+def test_fallback_refused_when_options_present(plain_venv, run_script):
+    r = run_script("import davos\ndavos.smuggle('tabulate', 'pip: --no-deps tabulate==0.9.0')", python=plain_venv)
+    assert "InstallerUnavailableError" in r.stderr and "--no-deps" in r.stderr
+
+
+def test_no_installer_available(plain_venv, run_script):
+    r = run_script("import davos\ndavos.smuggle('tabulate')", python=plain_venv, env={"PATH": ""})
+    assert "InstallerUnavailableError" in r.stderr and "pip" in r.stderr and "uv" in r.stderr
+
+
+def test_install_with_unusable_home_raises(run_script, tmp_path):
+    bad = tmp_path / "f"; bad.write_text("")
+    r = run_script("import davos\ndavos.smuggle('tabulate', 'pip: tabulate==0.9.0')", env={"DAVOS_HOME": str(bad)})
+    assert "ProjectEnvironmentError" in r.stderr and str(bad) in r.stderr
+
+
+def test_projects_off_install_after_opt_in(scratch_venv, run_script):
+    r = run_script("import davos\ndavos.config.allow_outside_project = True\ndavos.project = None\n"
+                   "print(davos.smuggle('tabulate', 'pip: tabulate==0.9.0').__file__)", python=scratch_venv)
+    assert r.stdout.strip().splitlines()[-1].startswith(str(Path(scratch_venv).parents[1]))
+
+
+def test_submodule_and_top_level():
+    import os, davos
+    assert davos.smuggle("os.path") is os.path and davos.smuggle("os.path", top_level=True) is os
+
+
+def test_smuggle_davos_raises():
+    import davos
+    with pytest.raises(TheNightIsDarkAndFullOfErrors):
+        davos.smuggle("davos")
+
+
+def test_bubbles_setting_exists_and_is_inert(run_script):
+    r = run_script("import davos\ndavos.config.bubbles = False\nprint(davos.config.bubbles, type(davos.core.loaders.get_loader()).__name__)")
+    assert r.stdout.strip() == "False UnbubbledLoader"
+
+
+# ---------------------------------------------------------------------------
+# carried from earlier task reviews
+# ---------------------------------------------------------------------------
+
+
+def test_uv_reinstall_of_imported_dependency_is_not_a_conflict(uv_exe, run_script):
+    # uv does not see the parent environment through `_davos_parent.pth`, so its
+    # plan for python-dateutil also lists six at the parent's (already imported)
+    # version; that reinstall must not count as a conflict
+    six_version = metadata.version("six")
+    r = run_script("import six, davos\n"
+                   "m = davos.smuggle('dateutil', 'uv: python-dateutil==2.8.2')\n"
+                   "from importlib import metadata\n"
+                   "print(metadata.version('python-dateutil'), six.__version__, m.__file__)")
+    assert r.returncode == 0, r.stderr
+    version, six_loaded, file = r.stdout.strip().splitlines()[-1].split()
+    assert (version, six_loaded) == ("2.8.2", six_version)
+    assert "davos-home" in file
+
+
+def test_failed_dry_run_reports_the_installers_reason(run_script):
+    r = run_script("import davos\ndavos.smuggle('tabulate', 'pip: tabulate==0.0.0.999')")
+    assert r.returncode != 0
+    assert "InstallerError" in r.stderr
+    assert "No matching distribution found for tabulate==0.0.0.999" in r.stderr
+
+
+def test_failed_uv_dry_run_reports_the_installers_reason(uv_exe, run_script):
+    r = run_script("import davos\ndavos.smuggle('tabulate', 'uv: tabulate==0.0.0.999')")
+    assert r.returncode != 0
+    assert "InstallerError" in r.stderr
+    assert "tabulate==0.0.0.999" in r.stderr and "unsatisfiable" in r.stderr
+
+
+def test_install_that_lands_outside_the_project_is_detected(run_script, tmp_path):
+    # a pip configuration file is not an environment variable davos drops, and
+    # `target` in it moves the install out of the Project: the check after the
+    # install must notice that the planned packages are not in the Project
+    decoy = tmp_path / "decoy"
+    conf = tmp_path / "pip.conf"
+    conf.write_text(f"[install]\ntarget = {decoy}\n")
+    r = run_script("import davos\ndavos.smuggle('tabulate', 'pip: tabulate==0.9.0')\n",
+                   env={"PIP_CONFIG_FILE": str(conf)})
+    assert "UnsafeTargetError" in r.stderr and "tabulate 0.9.0" in r.stderr
+    assert (decoy / "tabulate").is_dir()          # where pip really put it (a test-owned directory)
+
+
+def test_namespace_package_counts_only_where_the_dist_is_installed(run_script, tmp_path):
+    # `nspkg` is a namespace package imported from dir1 (dist nsa 1.0). nsc's
+    # metadata (dir3) also claims `nspkg`, but no portion of the imported
+    # namespace comes from dir3, so changing nsc changes nothing imported.
+    portion = tmp_path / "dir1" / "nspkg"
+    portion.mkdir(parents=True)
+    (portion / "a.py").write_text("")
+    for root, dist in ((tmp_path / "dir1", "nsa"), (tmp_path / "dir3", "nsc")):
+        info = root / f"{dist}-1.0.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {dist}\nVersion: 1.0\n")
+        (info / "top_level.txt").write_text("nspkg\n")
+    r = run_script(f"import sys\nsys.path[:0] = [{str(tmp_path / 'dir1')!r}, {str(tmp_path / 'dir3')!r}]\n"
+                   "import nspkg.a\n"
+                   "from davos.core.engine import find_conflicts\n"
+                   "from davos.core.installers.base import InstallPlan, PlannedChange\n"
+                   "print(find_conflicts(InstallPlan((PlannedChange('nsc', None, '2.0'),))))\n"
+                   "print(find_conflicts(InstallPlan((PlannedChange('nsa', '1.0', '2.0'),))))")
+    assert r.stdout.strip().splitlines()[-2:] == [
+        "()", "(PlannedChange(name='nsa', old_version='1.0', new_version='2.0'),)"], r.stderr

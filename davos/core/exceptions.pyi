@@ -1,11 +1,15 @@
 from argparse import ArgumentError
 from subprocess import CalledProcessError
-from typing import Literal
+from typing import Final, Literal
+from davos.core.installers.base import PlannedChange
 
 __all__ = list[Literal['DavosError', 'DavosConfigError', 'DavosParserError', 'DavosProjectError', 'InstallerError',
                        'OnionParserError', 'OnionArgumentError', 'ParserNotImplementedError',
-                       'ProjectEnvironmentError', 'ProjectNotebookNotFoundError', 'SmugglerError', 'OutsideProjectError',
-                       'OutsideProjectWarning']]
+                       'ProjectEnvironmentError', 'ProjectNotebookNotFoundError', 'SmugglerError',
+                       'ImportedPackageConflictError', 'InstallerFallbackWarning', 'InstallerUnavailableError',
+                       'OutsideProjectError', 'OutsideProjectWarning']]
+
+OUTPUT_TAIL_LINES: Final[int]
 
 class DavosError(Exception): ...
 
@@ -40,6 +44,17 @@ class OutsideProjectError(SmugglerError): ...
 
 class OutsideProjectWarning(UserWarning): ...
 
+class InstallerUnavailableError(SmugglerError):
+    installer: str
+    reason: str
+    def __init__(self, installer: str, reason: str) -> None: ...
+
+class ImportedPackageConflictError(SmugglerError):
+    conflicts: tuple[PlannedChange, ...]
+    def __init__(self, msg: str, conflicts: tuple[PlannedChange, ...]) -> None: ...
+
+class InstallerFallbackWarning(UserWarning): ...
+
 class InstallerError(SmugglerError, CalledProcessError):
     show_output: bool
     @classmethod
@@ -47,3 +62,5 @@ class InstallerError(SmugglerError, CalledProcessError):
     def __init__(self, returncode: int, cmd: str, output: str | None = ..., stderr: str | None = ...,
                  show_output: bool | None = ...) -> None: ...
     def __str__(self) -> str: ...
+
+def _tail(text: str) -> str: ...

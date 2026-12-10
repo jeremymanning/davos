@@ -48,7 +48,7 @@ config = DavosConfig()
 
 
 import davos.implementations
-from davos.core.core import smuggle
+from davos.core.engine import smuggle
 from davos.core.exceptions import DavosConfigError, DavosError
 from davos.core.project import (
     DAVOS_CONFIG_DIR,
@@ -130,6 +130,7 @@ def configure(
         active=...,
         allow_outside_project=...,
         auto_rerun=...,
+        bubbles=...,
         confirm_install=...,
         noninteractive=...,
         pip_executable=...,
@@ -148,6 +149,9 @@ def configure(
     auto_rerun : bool, optional
         Value to assign to "`auto_rerun`" field. Must be `False`
         (default) in Colaboratory notebooks.
+    bubbles : bool, optional
+        Value to assign to "`bubbles`" field (no effect in 0.3.0.dev0:
+        every smuggle is unbubbled).
     confirm_install : bool, optional
         Value to assign to "`confirm_install`" field.
     noninteractive : bool, optional
