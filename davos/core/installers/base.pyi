@@ -1,9 +1,13 @@
+import subprocess
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar, Final, Literal
 
+from packaging.version import Version
+
+from davos.core.exceptions import InstallerError
 from davos.core.onion import InstallerName
 
 __all__ = list[Literal['InstallPlan', 'InstallTarget', 'Installer', 'PlannedChange', 'installed_versions',
@@ -44,10 +48,16 @@ def installed_versions(target: InstallTarget) -> dict[str, str]: ...
 
 class Installer(ABC):
     name: ClassVar[InstallerName]
-    @abstractmethod
+    drop_env: ClassVar[tuple[str, ...]]
     def available(self) -> bool: ...
     @abstractmethod
     def unavailable_reason(self) -> str: ...
+    def _require_available(self) -> None: ...
+    def _run(self, cmd: list[str], *, live: bool) -> subprocess.CompletedProcess[str]: ...
+    def _probe_version(self, cmd: list[str], parse: Callable[[str], Version],
+                       cache: dict[tuple[str, ...], Version]) -> tuple[Version | None, str]: ...
+    def _unreadable_output(self, cmd: Sequence[str], what: str, version: Version | None,
+                           error: Exception) -> InstallerError: ...
     @abstractmethod
     def dry_run(self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str]) -> InstallPlan: ...
     @abstractmethod

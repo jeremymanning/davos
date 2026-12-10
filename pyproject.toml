@@ -48,6 +48,7 @@ Download = "https://github.com/ContextLab/davos"
 ipython = ["IPython>=7.34"]
 tests = [
     "pip>=22.3",
+    "uv>=0.13.0",
     "IPython>=7.34",
     "ipykernel>=6.17",
     "jupyter_client>=7.4",

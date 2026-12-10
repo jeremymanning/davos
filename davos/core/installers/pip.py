@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -13,10 +12,8 @@ from typing import ClassVar, Final
 
 from packaging.version import InvalidVersion, Version
 
-from davos.core.exceptions import InstallerError
-from davos.core.installers.base import InstallPlan, Installer, InstallTarget, installer_env
+from davos.core.installers.base import InstallPlan, Installer, InstallTarget
 from davos.core.onion import InstallerName
-from davos.core.process import run_command
 
 __all__ = ["PIP_LOCATION_ENV", "PipInstaller"]
 
@@ -42,7 +39,7 @@ PIP_LOCATION_ENV: Final[tuple[str, ...]] = (
 )
 
 
-_version_cache: dict[tuple[str, ...], tuple[Version | None, str]] = {}
+_version_cache: dict[tuple[str, ...], Version] = {}
 
 
 def _pip_command() -> list[str]:
@@ -53,39 +50,30 @@ def _pip_command() -> list[str]:
     return [sys.executable, "-m", "pip"]
 
 
+def _parse_pip_version(text: str) -> Version:
+    match = re.match(r"pip (\S+)", text)
+    if match is None:
+        raise ValueError(f"could not read the pip version from {text!r}")
+    try:
+        return Version(match.group(1))
+    except InvalidVersion as e:
+        raise ValueError(f"could not parse the pip version {match.group(1)!r}") from e
+
+
 class PipInstaller(Installer):
     """pip, run as `pip --python <target python> install ...`."""
 
     name: ClassVar[InstallerName] = "pip"
+    drop_env: ClassVar[tuple[str, ...]] = PIP_LOCATION_ENV
 
     def _version(self) -> tuple[Version | None, str]:
         """(pip's version, "") or (None, why it could not be determined).
 
-        Cached per pip command, so a changed `config.pip_executable` re-probes.
+        Cached per pip command, so a changed `config.pip_executable` re-probes;
+        failures are not cached (pip may be installed later).
         """
-        cmd = _pip_command()
-        key = tuple(cmd)
-        if key not in _version_cache:
-            result = self._probe_version(cmd)
-            if result[0] is None:  # failures are not cached: pip may be installed later
-                return result
-            _version_cache[key] = result
-        return _version_cache[key]
-
-    @staticmethod
-    def _probe_version(pip_cmd: list[str]) -> tuple[Version | None, str]:
-        cmd = [*pip_cmd, "--version"]
-        try:
-            out = run_command(cmd, live=False, env=installer_env(PIP_LOCATION_ENV)).stdout
-        except (OSError, subprocess.CalledProcessError) as e:
-            return None, f"`{' '.join(cmd)}` failed: {e}"
-        match = re.match(r"pip (\S+)", out)
-        if match is None:
-            return None, f"could not read the pip version from {out!r}"
-        try:
-            return Version(match.group(1)), ""
-        except InvalidVersion:
-            return None, f"could not parse the pip version {match.group(1)!r}"
+        cmd = [*_pip_command(), "--version"]
+        return self._probe_version(cmd, _parse_pip_version, _version_cache)
 
     def unavailable_reason(self) -> str:
         version, reason = self._version()
@@ -97,9 +85,6 @@ class PipInstaller(Installer):
                 "for the `--python` option"
             )
         return ""
-
-    def available(self) -> bool:
-        return self.unavailable_reason() == ""
 
     def _command(
         self,
@@ -139,27 +124,8 @@ class PipInstaller(Installer):
                 }
             except (OSError, ValueError, KeyError, TypeError) as e:
                 version, _ = self._version()
-                raise InstallerError(
-                    returncode=1,
-                    cmd=" ".join(cmd),
-                    stderr=f"could not read the installation report of pip {version}: {e!r}",
-                    show_output=True,
-                ) from e
+                raise self._unreadable_output(cmd, "installation report", version, e) from e
         return self._plan_from_new_versions(new, target)
-
-    @staticmethod
-    def _run(cmd: list[str], *, live: bool) -> None:
-        try:
-            run_command(cmd, live=live, env=installer_env(PIP_LOCATION_ENV))
-        except subprocess.CalledProcessError as e:
-            raise InstallerError.from_error(e) from e
-        except OSError as e:
-            raise InstallerError(
-                returncode=1,
-                cmd=" ".join(cmd),
-                stderr=f"could not run pip: {e}",
-                show_output=True,
-            ) from e
 
     def install(
         self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str], *, live: bool

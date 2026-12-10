@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import sysconfig
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.metadata import distributions
 from pathlib import Path
 from typing import ClassVar, Literal
 
 from packaging.utils import canonicalize_name
+from packaging.version import Version
 
+from davos.core.exceptions import InstallerError
 from davos.core.onion import InstallerName
+from davos.core.process import run_command
 
 __all__ = [
     "InstallPlan",
@@ -146,14 +150,64 @@ class Installer(ABC):
     """A package manager davos can install with."""
 
     name: ClassVar[InstallerName]
+    #: location-steering environment variables removed from every subprocess
+    drop_env: ClassVar[tuple[str, ...]] = ()
 
-    @abstractmethod
     def available(self) -> bool:
         """Whether this installer can run here."""
+        return self.unavailable_reason() == ""
 
     @abstractmethod
     def unavailable_reason(self) -> str:
         """Why `available()` is false (`""` when it is available)."""
+
+    def _require_available(self) -> None:
+        """Raise `InstallerError` carrying `unavailable_reason()` unless `available()`."""
+        reason = self.unavailable_reason()
+        if reason:
+            raise InstallerError(returncode=1, cmd=self.name, stderr=reason, show_output=True)
+
+    def _run(self, cmd: list[str], *, live: bool) -> subprocess.CompletedProcess[str]:
+        """Run an installer command with `drop_env` removed; failures raise `InstallerError`."""
+        try:
+            return run_command(cmd, live=live, env=installer_env(self.drop_env))
+        except subprocess.CalledProcessError as e:
+            raise InstallerError.from_error(e) from e
+        except OSError as e:
+            raise InstallerError(
+                returncode=1,
+                cmd=" ".join(cmd),
+                stderr=f"could not run {self.name}: {e}",
+                show_output=True,
+            ) from e
+
+    def _probe_version(
+        self,
+        cmd: list[str],
+        parse: Callable[[str], Version],
+        cache: dict[tuple[str, ...], Version],
+    ) -> tuple[Version | None, str]:
+        """(the tool's version, "") or (None, why not); cached per `cmd`, failures never."""
+        key = tuple(cmd)
+        if key in cache:
+            return cache[key], ""
+        try:
+            version = parse(run_command(cmd, live=False, env=installer_env(self.drop_env)).stdout)
+        except (OSError, subprocess.CalledProcessError, ValueError) as e:
+            return None, f"`{' '.join(cmd)}` failed: {e}"
+        cache[key] = version
+        return version, ""
+
+    def _unreadable_output(
+        self, cmd: Sequence[str], what: str, version: Version | None, error: Exception
+    ) -> InstallerError:
+        """The `InstallerError` for output (`what`) of the tool that could not be parsed."""
+        return InstallerError(
+            returncode=1,
+            cmd=" ".join(cmd),
+            stderr=f"could not read the {what} of {self.name} {version}: {error!r}",
+            show_output=True,
+        )
 
     @abstractmethod
     def dry_run(
