@@ -58,3 +58,15 @@ def test_setting_a_project_again_clears_stored_consent(scratch_venv, run_script)
     )
     r = run_script(code, python=scratch_venv)
     assert r.returncode == 0 and "CLEARED" in r.stdout, r.stderr
+
+
+@pytest.mark.parametrize("value", ["0", "false", "no", ""])
+def test_env_values_that_do_not_opt_in(scratch_venv, run_script, value):
+    r = run_script(OFF, python=scratch_venv, env={"DAVOS_ALLOW_OUTSIDE_PROJECT": value})
+    assert r.returncode != 0 and "OutsideProjectWarning" in r.stderr and "OutsideProjectError" in r.stderr
+
+
+@pytest.mark.parametrize("line", ["davos.project = None", "davos.config.project = None"])
+def test_warning_points_at_the_users_line(scratch_venv, run_script, tmp_path, line):
+    r = run_script(f"import davos\n{line}\n", python=scratch_venv)
+    assert f"script.py:2: OutsideProjectWarning" in r.stderr, r.stderr

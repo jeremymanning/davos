@@ -53,6 +53,20 @@ def stdin_is_interactive():
         return False
 
 
+def _user_stacklevel():
+    """The `warnings.warn` stacklevel of the first frame outside davos."""
+    davos_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    level = 1
+    frame = sys._getframe(1)    # pylint: disable=protected-access
+    while frame is not None:
+        level += 1
+        filename = os.path.abspath(frame.f_code.co_filename)
+        if not filename.startswith(davos_dir + os.sep):
+            return level - 1
+        frame = frame.f_back
+    return level
+
+
 def request_outside_project_consent():
     """
     Ask for permission to install into the running environment.
@@ -73,7 +87,7 @@ def request_outside_project_consent():
                 "installed into the Python environment running this code "
                 f"({sys.prefix}), which may change the local environment."
             ),
-            stacklevel=2
+            stacklevel=_user_stacklevel()
         )
         consent = bool(
             stdin_is_interactive() and core.prompt_input("Continue?", default="n")
