@@ -217,7 +217,7 @@ class mark:
     (e.g., pytest.mark.skipif -> utils.mark.skipif)
     """
 
-    _IPYTHON_VERSION: _IpyVersions = get_ipython().user_ns['IPYTHON_VERSION']
+    _IPYTHON_VERSION: _IpyVersions = get_ipython().user_ns.get('IPYTHON_VERSION', 'latest')
     _NOTEBOOK_TYPE: _NbTypes = get_ipython().user_ns['NOTEBOOK_TYPE']
 
     @staticmethod

@@ -20,8 +20,6 @@ davos.egg-info/
 .dmypy.json
 
 # Firefox WebDriver & log file for tests
-geckodriver
-**/geckodriver.log
 
 # scripts & notebooks for scratch/debugging
 scratch/
