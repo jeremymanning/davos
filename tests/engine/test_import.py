@@ -126,3 +126,26 @@ def test_no_home_sentinel_can_never_be_created():
             target.mkdir(parents=True, exist_ok=True)
         assert not target.is_dir()
     assert not Path("davos-home-unavailable").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the `ps` probe is POSIX-only")
+@pytest.mark.parametrize("in_ipython", [False, True])
+def test_import_survives_a_ps_that_cannot_be_run(run_script, tmp_path, in_ipython):
+    """A `ps` on PATH without execute permission (PermissionError, not FileNotFoundError)."""
+    from .helpers import ipython_script
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "ps").write_text("#!/bin/sh\necho unreachable\n")  # mode 644: not executable
+    check = "import davos\nprint('ok', davos.config._jupyter_interface)\n"
+    code = ipython_script(check) if in_ipython else check
+    r = run_script(code, env={"PATH": str(bindir)})
+    assert r.returncode == 0, r.stderr
+    assert "ok notebook" in r.stdout
+
+
+def test_config_repr_shows_every_field(run_script):
+    r = run_script("import davos\nprint(repr(davos.config))")
+    assert r.returncode == 0, r.stderr
+    for field in ("allow_outside_project=False", "bubbles=True", "conda_avail=", "smuggled={}"):
+        assert field in r.stdout, r.stdout

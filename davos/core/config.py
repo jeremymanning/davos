@@ -68,6 +68,12 @@ class DavosConfig(metaclass=SingletonConfig):
                 Whether the `davos` parser should be run on subsequent
                 input (cells, in Jupyter/Colab notebooks, lines in pure
                 Python; default: `True`)
+            allow_outside_project : bool
+                If `True`, installing smuggled packages outside a Project
+                (with `project` set to `None`) is allowed without asking
+                (default: `False`, or `True` if the environment variable
+                `DAVOS_ALLOW_OUTSIDE_PROJECT` is `1`, `true` or `yes` when
+                `davos` is imported). See `davos.core.consent`.
             auto_rerun : bool
                 If `True` (default: `False`), automatically restart the
                 interpreter session and rerun previously executed code
@@ -94,7 +100,10 @@ class DavosConfig(metaclass=SingletonConfig):
             pip_executable : str of pathlib.Path
                 The path to the `pip` executable that should be used.
                 Must be a path to a real file. Defaults to automatically
-                discovered executable, if available.
+                discovered executable, if available. Installs use it
+                only once it has been assigned explicitly (see
+                `pip_executable_explicit`); until then, pip is run as
+                `<running Python> -m pip`.
             project : davos.core.project.ConcreteProject
                 The "Project" environment into which smuggled packages
                 should be installed. The default is a notebook-specific
@@ -104,7 +113,10 @@ class DavosConfig(metaclass=SingletonConfig):
                 `ConcreteProject` instance on assignment. If set to
                 `None`, smuggled packages will be installed into the
                 regular Python environment rather than isolated in a
-                Project. Projects are a virtual environment-like
+                Project, but only after consent: a `[y/N]` prompt
+                (default no; refused when no one can answer), or an
+                opt-in ahead of time through `allow_outside_project`.
+                Projects are a virtual environment-like
                 construct specific to `davos`. For additional info, see
                 https://github.com/ContextLab/davos#readme and
                 the `davos.core.project` module.
@@ -124,6 +136,9 @@ class DavosConfig(metaclass=SingletonConfig):
                 other behaviors.
             ipython_shell : IPython.core.interactiveshell.InteractiveShell
                 The global `IPython` interactive shell instance.
+            pip_executable_explicit : bool
+                Whether `pip_executable` has been assigned explicitly
+                (and is therefore used for installs).
             smuggled : dict
                 A cache of packages previously smuggled during the
                 current interpreter session, implemented as a dict whose
@@ -134,40 +149,8 @@ class DavosConfig(metaclass=SingletonConfig):
                 re-installation.
     """
 
-    # noinspection PyUnusedLocal
-    # pylint: disable=unused-argument, missing-function-docstring
-    @staticmethod
-    def __mock_sorted(__iterable, key=None, reverse=False):
-        """
-        Mock for built-in `sorted` that returns unsorted iterable.
-
-        Used to temporarily monkeypatch built-in `sorted` function in
-        `pprint` module when formatting display for `self.__repr__`
-        method. `dict` items in `smuggled` field should be shown in
-        insertion order, not alphabetically, because they represent a
-        history of cached `smuggle` commands. However,
-        `pprint.PrettyPrinter` didn't provide the option to *not* sort
-        `dict`s until Python 3.8, so for earlier versions, this is
-        assigned to `pprint.sorted` so that it takes priority over the
-        built-in `sorted` in module's namespace lookup chain.
-
-        Parameters
-        ----------
-        __iterable : iterable
-            The iterable to be "sorted."
-        key : callable, optional
-            Has no effect; exists to make function signature match that
-            of built-in `sorted` function.
-        reverse : bool
-            Has no effect; exists to make function signature match that
-            of built-in `sorted` function.
-
-        Returns
-        -------
-        iterable
-            The object passed as `__iterable`, unaltered.
-        """
-        return __iterable
+    # the fields' accessors are documented in the class docstring
+    # pylint: disable=missing-function-docstring
 
     def __init__(self):
         ########################################
@@ -211,14 +194,16 @@ class DavosConfig(metaclass=SingletonConfig):
                     self._environment = 'IPython>=7.0'
         self._default_pip_executable = self._find_default_pip_executable()
         self._ipy_showsyntaxerror_orig = None
-        self._jupyter_interface = _get_jupyter_interface()
-        self._repr_formatter = pprint.PrettyPrinter()
-        if sys.version_info.minor >= 8:
-            # sort_dicts constructor param added in Python 3.8, defaults
-            # to True. Set it to False here for consistency.
-            self._repr_formatter._sort_dicts = False
+        # only notebook kernels look for their notebook server (see
+        # `davos.core.project.get_notebook_path`)
+        if self._ipython_shell is None:
+            self._jupyter_interface = 'notebook'
+        else:
+            self._jupyter_interface = _get_jupyter_interface()
+        # `smuggled` is shown in insertion order (a history of smuggles)
+        self._repr_formatter = pprint.PrettyPrinter(sort_dicts=False)
         self._smuggled = {}
-        self._stdlib_modules = _get_stdlib_modules()
+        self._stdlib_modules = frozenset(sys.stdlib_module_names)
         ########################################
         #          CONFIGURABLE FIELDS         #
         ########################################
@@ -237,8 +222,12 @@ class DavosConfig(metaclass=SingletonConfig):
     def __repr__(self):
         cls_name = self.__class__.__name__
         base_indent = len(cls_name) + 1
-        attrs_in_repr = ['active', 'auto_rerun']
-        attrs_in_repr.extend([
+        attrs_in_repr = [
+            'active',
+            'allow_outside_project',
+            'auto_rerun',
+            'bubbles',
+            'conda_avail',
             'confirm_install',
             'environment',
             'ipython_shell',
@@ -247,37 +236,28 @@ class DavosConfig(metaclass=SingletonConfig):
             'project',
             'suppress_stdout',
             'smuggled'
-        ])
+        ]
         newline_delim = ',\n' + ' ' * base_indent
         last_item_ix = len(attrs_in_repr) - 1
         stream = StringIO()
         stream.write(f'{cls_name}(')
-        try:
-            if sys.version_info.minor < 8:
-                # monkeypatch built-in sorted function in pprint module
-                # while formatting __repr__ output
-                pprint.sorted = self.__mock_sorted
-            for i, attr_name in enumerate(attrs_in_repr):
-                attr_indent = base_indent + len(attr_name) + 1
-                is_last = i == last_item_ix
-                stream.write(f'{attr_name}=')
-                self._repr_formatter._format(getattr(self, f'_{attr_name}'),
-                                             stream=stream,
-                                             indent=attr_indent,
-                                             allowance=int(not is_last),
-                                             context={},
-                                             level=0)
-                if not is_last:
-                    stream.write(newline_delim)
-        finally:
-            if sys.version_info.minor < 8:
-                try:
-                    # delete the patch function so it doesn't interfere
-                    # with other libraries using pprint module
-                    # noinspection PyUnresolvedReferences
-                    del pprint.sorted
-                except AttributeError:
-                    pass
+        for i, attr_name in enumerate(attrs_in_repr):
+            attr_indent = base_indent + len(attr_name) + 1
+            is_last = i == last_item_ix
+            stream.write(f'{attr_name}=')
+            if attr_name == 'conda_avail':
+                # computed, not stored
+                value = self.conda_avail
+            else:
+                value = getattr(self, f'_{attr_name}')
+            self._repr_formatter._format(value,
+                                         stream=stream,
+                                         indent=attr_indent,
+                                         allowance=int(not is_last),
+                                         context={},
+                                         level=0)
+            if not is_last:
+                stream.write(newline_delim)
         repr_ = stream.getvalue()
         stream.close()
         return repr_ + ')'
@@ -689,8 +669,9 @@ def _get_jupyter_interface():
     try:
         parent_proc_cmd = check_output(shlex.split(cmd),
                                        encoding=getpreferredencoding())
-    except (FileNotFoundError, CalledProcessError):
-        # FileNotFoundError: `ps` command not available
+    except (OSError, CalledProcessError):
+        # OSError: `ps` not available or can't be run (e.g. not found,
+        # no permission)
         # CalledProcessError: command failed for any other reason
         interface = 'notebook'
     else:
@@ -705,38 +686,3 @@ def _get_jupyter_interface():
         else:
             interface = 'notebook'
     return interface
-
-
-def _get_stdlib_modules():
-    """
-    Get names of standard library modules.
-
-    For efficiency, get standard library module names upfront. This
-    allows us to skip file system checks for any smuggled stdlib
-    modules.
-
-    Returns
-    -------
-    frozenset of str
-        The names of standard library modules for the user's Python
-        implementation.
-    """
-    if sys.version_info.minor >= 10:
-        return sys.stdlib_module_names
-
-    stdlib_dir = Path(os.__file__).parent
-    stdlib_modules = []
-    for p in stdlib_dir.iterdir():
-        if (
-                (p.is_dir() and p.joinpath('__init__.py').is_file()) or
-                p.suffix == '.py'
-        ):
-            stdlib_modules.append(p.stem)
-
-    builtins_dir = stdlib_dir.joinpath('lib-dynload')
-    if builtins_dir.is_dir():
-        for p in builtins_dir.glob('*.cpython*.so'):
-            stdlib_modules.append(p.stem.split('.')[0])
-
-    stdlib_modules.extend(sys.builtin_module_names)
-    return frozenset(stdlib_modules)

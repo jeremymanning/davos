@@ -1,4 +1,3 @@
-from collections.abc import Callable, Iterable
 from pathlib import PosixPath
 from pprint import PrettyPrinter
 from typing import ClassVar, Generic, Literal, NoReturn, Protocol, Type, TypeVar
@@ -9,7 +8,6 @@ from davos.core.project import AbstractProject, ConcreteProject
 __all__ = list[Literal['DavosConfig']]
 
 _Environment = Literal['Colaboratory', 'IPython>=7.0', 'Python']
-_I= TypeVar('_I', bound=Iterable)
 _DC = TypeVar('_DC', bound=DavosConfig)
 IpythonShell = InteractiveShell | Shell
 
@@ -43,8 +41,6 @@ class DavosConfig(metaclass=SingletonConfig):
     _smuggled: dict[str, str]
     _stdlib_modules: frozenset[str]
     _suppress_stdout: bool
-    @staticmethod
-    def __mock_sorted(__iterable: _I, key: Callable | None = ..., reverse: bool = ...) -> _I: ...
     def __init__(self) -> None: ...
     def __repr__(self) -> str: ...
     @property
@@ -105,4 +101,3 @@ class DavosConfig(metaclass=SingletonConfig):
 
 def _block_greedy_ipython_completer() -> None: ...
 def _get_jupyter_interface() -> Literal['notebook', 'lab']: ...
-def _get_stdlib_modules() -> frozenset[str]: ...
