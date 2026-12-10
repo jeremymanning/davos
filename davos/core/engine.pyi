@@ -17,6 +17,7 @@ __all__ = [
     'installed_view',
     'is_satisfied',
     'loaded_version',
+    'record_startup_modules',
     'select_installer',
     'smuggle',
 ]
@@ -25,6 +26,9 @@ _FORCE_OPTIONS: Final[tuple[str, ...]]
 _FORCE_PACKAGE_OPTIONS: Final[tuple[str, ...]]
 _CONDA_INSTALLERS: Final[tuple[InstallerName, ...]]
 _warned_fallbacks: set[tuple[InstallerName, InstallerName]]
+_startup_modules: frozenset[str]
+
+def record_startup_modules() -> None: ...
 
 def current_target(*, create: bool) -> InstallTarget | None: ...
 def _versions_in(paths: Iterable[str]) -> dict[str, str]: ...

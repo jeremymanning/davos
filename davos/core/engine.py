@@ -56,6 +56,7 @@ __all__ = [
     "installed_view",
     "is_satisfied",
     "loaded_version",
+    "record_startup_modules",
     "select_installer",
     "smuggle",
 ]
@@ -68,6 +69,16 @@ _CONDA_INSTALLERS: tuple[InstallerName, ...] = ("conda", "mamba")
 
 # (from, to) pairs already warned about in this process
 _warned_fallbacks: set[tuple[InstallerName, InstallerName]] = set()
+
+# the modules imported by the time `import davos` finished (by davos itself,
+# IPython, the kernel, or code that ran before): see `record_startup_modules`
+_startup_modules: frozenset[str] = frozenset()
+
+
+def record_startup_modules() -> None:
+    """Remember which modules are imported now (called once, at the end of `import davos`)."""
+    global _startup_modules  # pylint: disable=global-statement
+    _startup_modules = frozenset(sys.modules)
 
 
 # ----------------------------------------------------------------------
@@ -218,14 +229,35 @@ def find_conflicts(plan: InstallPlan) -> tuple[PlannedChange, ...]:
 def _conflict_error(
     name: str, conflicts: tuple[PlannedChange, ...]
 ) -> ImportedPackageConflictError:
-    """The error for smuggling `name` when that would change imported packages."""
-    lines = [
-        f"{c.name} {c.old_version or '(unknown version)'} is already imported; smuggling "
-        f"{name} would change it to "
-        f"{c.new_version or 'a version known only after the install'}. Restart the "
-        f"interpreter, or smuggle this before importing {c.name}."
-        for c in conflicts
-    ]
+    """
+    The error for smuggling `name` when that would change imported packages.
+
+    A package that was imported before `import davos` finished (by davos
+    itself, IPython, the kernel, or code that ran earlier) can't be
+    smuggled "before importing" it, so its advice differs.
+    """
+    by_dist = _modules_by_dist()
+    lines = []
+    for c in conflicts:
+        old = c.old_version or "(unknown version)"
+        line = (
+            f"{c.name} {old} is already imported; smuggling {name} would change it to "
+            f"{c.new_version or 'a version known only after the install'}. "
+        )
+        modules = _dist_modules(c.name, by_dist)
+        if any(module in _startup_modules for module in modules):
+            line += (
+                f"{c.name} was imported before davos was (by davos itself, IPython, or code "
+                f"that ran first), so it can't be smuggled before importing {c.name}: change "
+                f"{c.name} in the environment that runs this code"
+            )
+            if name.partition(".")[0] in modules:
+                line += "."
+            else:
+                line += f", or smuggle a version of {name} that works with {c.name} {old}."
+        else:
+            line += f"Restart the interpreter, or smuggle this before importing {c.name}."
+        lines.append(line)
     return ImportedPackageConflictError("\n".join(lines), conflicts)
 
 

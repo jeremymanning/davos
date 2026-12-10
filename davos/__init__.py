@@ -443,3 +443,7 @@ except OSError as _e:
     )
 
 use_default_project()
+
+# what is imported by now can't be smuggled "before importing it" (see
+# `davos.core.engine._conflict_error`)
+davos.core.engine.record_startup_modules()

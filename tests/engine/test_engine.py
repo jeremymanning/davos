@@ -48,6 +48,29 @@ def test_conflict_with_imported_package(run_script):
     assert r.stdout.strip().splitlines()[-1] == "None"
 
 
+@pytest.mark.parametrize(
+    ("code", "advice"),
+    [
+        # imported after davos: smuggling first is possible
+        ("import davos\nimport tqdm\nname, onion = 'tqdm', 'pip: tqdm==4.66.4'\n",
+         "Restart the interpreter, or smuggle this before importing tqdm."),
+        # imported by davos itself while `import davos` ran
+        ("import davos\nname, onion = 'packaging', 'pip: packaging==24.0'\n",
+         "packaging was imported before davos was (by davos itself, IPython, or code that ran first), "
+         "so it can't be smuggled before importing packaging: change packaging in the environment that "
+         "runs this code."),
+    ],
+)
+def test_conflict_message_advice(run_script, code, advice):
+    r = run_script(code + "from davos.core.exceptions import ImportedPackageConflictError\n"
+                   "try:\n    davos.smuggle(name, onion)\n"
+                   "except ImportedPackageConflictError as e:\n    print('MESSAGE', e)\n")
+    assert r.returncode == 0, r.stderr
+    assert "MESSAGE" in r.stdout and advice in r.stdout, r.stdout
+    other = "smuggle this before importing" if "Restart" not in advice else "was imported before davos was"
+    assert other not in r.stdout
+
+
 def test_find_conflicts_same_version_is_not_conflict():
     import tqdm  # noqa: F401  (loaded in this process at the kernel-requirements version)
     v = metadata.version("tqdm")
@@ -347,3 +370,16 @@ def test_installer_unavailable_error_reason_is_only_the_reason(plain_venv, run_s
     installer, reason, message = r.stdout.strip().splitlines()[-3:]
     assert installer == "pip" and reason.startswith("pip is not usable") and "uv" not in reason
     assert reason in message and "uv: " in message
+
+
+def test_conflict_message_for_a_startup_dependency():
+    """A dependency (not the smuggled package) imported before davos: both ways out are named."""
+    from davos.core.engine import _conflict_error
+
+    err = _conflict_error("deprecation", (PlannedChange("packaging", "26.4", "24.0"),))
+    assert str(err) == (
+        "packaging 26.4 is already imported; smuggling deprecation would change it to 24.0. "
+        "packaging was imported before davos was (by davos itself, IPython, or code that ran first), "
+        "so it can't be smuggled before importing packaging: change packaging in the environment that "
+        "runs this code, or smuggle a version of deprecation that works with packaging 26.4."
+    )
