@@ -1,6 +1,5 @@
 from typing import Literal, TypeVar
-from davos.core.core import SmuggleFunc
-from davos.implementations import IPyPost7FullParserFunc, LineParserFunc
+from davos.implementations import SmuggleFunc, IPyPost7FullParserFunc, LineParserFunc
 
 __all__ = list[Literal['generate_parser_func']]
 

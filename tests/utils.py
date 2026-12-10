@@ -1,6 +1,5 @@
 """shared utilities for davos tests"""
 
-import ast
 import functools
 import html
 import inspect
@@ -45,7 +44,6 @@ from packaging.requirements import Requirement
 _E = TypeVar('_E', bound=BaseException)
 _E1 = TypeVar('_E1', bound=BaseException)
 _F = TypeVar('_F', bound=Callable[..., None])
-_InstallerKwargVals = Union[bool, int, str]
 _IpyVersions = Literal['5.5.0', '7.3.0', '7.15', '7.16', '7.31', 'latest']
 _StrOrListStr = TypeVar('_StrOrListStr', str, List[str])
 _NbTypes = Literal['colab', 'jupyter']
@@ -79,35 +77,29 @@ class TestTimeoutError(DavosAssertionError):
 ########################################
 #           HELPER FUNCTIONS           #
 ########################################
-def expected_onion_parser_output(
-        args_str: str,
-        **installer_kwargs: Union[bool, int, str]
-) -> Tuple[str, str, Dict[str, _InstallerKwargVals]]:
-    installer_kwargs_ = {'editable': False, 'spec': args_str}
-    installer_kwargs_.update(installer_kwargs)
-    return '"pip"', f'"""{args_str}"""', installer_kwargs_
-
-
 def expected_parser_output(
         name: str,
         as_: Optional[str] = None,
         args_str: Optional[str] = None,
-        **installer_kwargs: _InstallerKwargVals
-) -> Union[List[str], str]:
+        installer: str = 'pip'
+) -> List[str]:
+    """
+    The input transformer's output for a single smuggled name.
+
+    The binding is `as_`, else `name`; a dotted `name` without `as_`
+    binds its top-level package (`smuggle a.b` -> `a = smuggle("a.b",
+    top_level=True)`).
+    """
+    top_level = ''
     if as_ is not None:
-        as_ = f'"{as_}"'
-    expected = f'smuggle(name="{name}", as_={as_}'
-    if args_str is not None or any(installer_kwargs):
-        installer, args_str, inst_kwargs = expected_onion_parser_output(
-            args_str, **installer_kwargs
-        )
-        expected += (f', installer={installer}, '
-                     f'args_str={args_str}, '
-                     f'installer_kwargs={inst_kwargs}')
-    expected += ')'
-    if IPython.version_info[0] >= 7:
-        expected = [f'{expected}\n']
-    return expected
+        binding = as_
+    elif '.' in name:
+        binding = name.split('.', maxsplit=1)[0]
+        top_level = ', top_level=True'
+    else:
+        binding = name
+    onion = '' if args_str is None else f", {f'{installer}: {args_str}'!r}"
+    return [f'{binding} = smuggle("{name}"{onion}{top_level})\n']
 
 
 def format_traceback(err: _E) -> str:
@@ -217,7 +209,7 @@ class mark:
     (e.g., pytest.mark.skipif -> utils.mark.skipif)
     """
 
-    _IPYTHON_VERSION: _IpyVersions = get_ipython().user_ns['IPYTHON_VERSION']
+    _IPYTHON_VERSION: _IpyVersions = get_ipython().user_ns.get('IPYTHON_VERSION', 'latest')
     _NOTEBOOK_TYPE: _NbTypes = get_ipython().user_ns['NOTEBOOK_TYPE']
 
     @staticmethod
@@ -232,26 +224,6 @@ class mark:
         """mark a test that should run only on Google Colab"""
         if cls._NOTEBOOK_TYPE != 'colab':
             cls._set_skiptest_reason(func, "requires Google Colab")
-        return func
-
-    @classmethod
-    def ipython_post7(cls, func: _F) -> _F:
-        """mark a test that should run only if IPython>=7.0.0"""
-        if (
-                cls._IPYTHON_VERSION != 'latest' and
-                int(cls._IPYTHON_VERSION.split('.')[0]) < 7
-        ):
-            cls._set_skiptest_reason(func, "requires IPython>=7.0.0")
-        return func
-
-    @classmethod
-    def ipython_pre7(cls, func: _F) -> _F:
-        """mark a test that should run only if IPython<7.0.0"""
-        if (
-                cls._IPYTHON_VERSION == 'latest' or
-                int(cls._IPYTHON_VERSION.split('.')[0]) >= 7
-        ):
-            cls._set_skiptest_reason(func, "requires IPython<7.0.0")
         return func
 
     @classmethod
@@ -304,29 +276,11 @@ def matches_expected_output(
         expected: _StrOrListStr,
         result: _StrOrListStr
 ) -> bool:
-
-    all_match = True
-    # when IPython<=7, both expected & result strings will be [<str>\n]
-    if isinstance(expected, list):
-        expected = expected[0][:-1]
-    if isinstance(result, list):
-        result = result[0][:-1]
-    expected_chunks = expected.split(';')
-    result_chunks = result.split(';')
-    assert len(expected_chunks) == len(result_chunks)
-    for expected_chunk, result_chunk in zip(expected_chunks, result_chunks):
-        if 'installer_kwargs=' in expected_chunk and 'installer_kwargs' in result_chunk:
-            exp_kwds: str
-            res_kwds: str
-            exp_main, exp_kwds = expected_chunk.strip().split('installer_kwargs=')
-            res_main, res_kwds = result_chunk.strip().split('installer_kwargs=')
-            # remove ')'
-            exp_kwargs: Dict[str, _InstallerKwargVals] = ast.literal_eval(exp_kwds[:-1])
-            res_kwargs: Dict[str, _InstallerKwargVals] = ast.literal_eval(res_kwds[:-1])
-            all_match = all_match and exp_main == res_main and exp_kwargs == res_kwargs
-        else:
-            all_match = all_match and expected_chunk == result_chunk
-    return all_match
+    """
+    Whether the input transformer's output (`result`) is exactly
+    `expected`: the same list of physical lines (or the same string).
+    """
+    return expected == result
 
 
 class ExceptionInfo(Generic[_E]):

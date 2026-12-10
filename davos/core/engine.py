@@ -1,0 +1,674 @@
+"""
+The smuggle pipeline shared by every front-end.
+
+`smuggle()` resolves a request against what is installed, asks the
+installer for a dry-run plan, refuses plans that would change an
+already-imported package, installs into the active Project (never
+anywhere else; with Projects off, only after consent), checks that the
+planned packages landed there, and loads the module through the
+pluggable loader (`davos.core.loaders`).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import site
+import sys
+import warnings
+from collections.abc import Iterable
+from importlib.metadata import distributions, packages_distributions
+from pathlib import Path
+from types import ModuleType
+
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion, Version
+
+from davos.core import consent
+from davos.core.exceptions import (
+    ImportedPackageConflictError,
+    InstallerError,
+    InstallerFallbackWarning,
+    InstallerUnavailableError,
+    OnionArgumentError,
+    ProjectEnvironmentError,
+    SmugglerError,
+    TheNightIsDarkAndFullOfErrors,
+    UnsafeTargetError,
+)
+from davos.core.installers import FALLBACKS, get_installer
+from davos.core.installers.base import (
+    InstallPlan,
+    Installer,
+    InstallTarget,
+    PlannedChange,
+    installed_versions,
+)
+from davos.core.installers.specs import conda_to_pep440
+from davos.core.loaders import get_loader
+from davos.core.onion import InstallerName, Onion, SmuggleRequest
+
+__all__ = [
+    "current_target",
+    "dist_modules",
+    "find_conflicts",
+    "installed_view",
+    "is_satisfied",
+    "loaded_version",
+    "record_startup_modules",
+    "select_installer",
+    "smuggle",
+]
+
+# options that make an installer act even if the requirement is satisfied
+_FORCE_OPTIONS = ("force_reinstall", "ignore_installed", "upgrade", "reinstall")
+# options naming packages to reinstall/upgrade even if satisfied
+_FORCE_PACKAGE_OPTIONS = ("reinstall_package", "upgrade_package")
+_CONDA_INSTALLERS: tuple[InstallerName, ...] = ("conda", "mamba")
+
+# (from, to) pairs already warned about in this process
+_warned_fallbacks: set[tuple[InstallerName, InstallerName]] = set()
+
+# the modules imported by the time `import davos` finished (by davos itself,
+# IPython, the kernel, or code that ran before): see `record_startup_modules`
+_startup_modules: frozenset[str] = frozenset()
+
+
+def record_startup_modules() -> None:
+    """Remember which modules are imported now (called once, at the end of `import davos`)."""
+    global _startup_modules  # pylint: disable=global-statement
+    _startup_modules = frozenset(sys.modules)
+
+
+# ----------------------------------------------------------------------
+# where installs go, and what is there
+# ----------------------------------------------------------------------
+def current_target(*, create: bool) -> InstallTarget | None:
+    """
+    The environment smuggled packages are installed into.
+
+    With a Project active: its environment, created first if `create`;
+    otherwise its environment if it exists and is usable, else `None`.
+    With Projects off: the running interpreter.
+    """
+    from davos import config
+
+    project = config.project
+    if project is None:
+        return InstallTarget.running_interpreter()
+    if create:
+        return project.ensure_env()
+    if not project.env_exists():
+        return None
+    try:
+        return project.ensure_env()
+    except ProjectEnvironmentError:
+        # e.g. created by another Python minor version: its packages are
+        # not used (activate() warned), so it is not part of the view
+        return None
+
+
+def _versions_in(paths: Iterable[str]) -> dict[str, str]:
+    """Canonical distribution name -> version found in `paths` (first wins)."""
+    found: dict[str, str] = {}
+    for dist in distributions(path=list(paths)):
+        name = dist.metadata["Name"]
+        if name:
+            found.setdefault(canonicalize_name(name), dist.version)
+    return found
+
+
+def installed_view() -> dict[str, str]:
+    """
+    Distributions visible to the active Project (or the running
+    interpreter, with Projects off), by canonical name.
+
+    Before the Project's environment exists, that is the running
+    interpreter's site-packages (what the environment will see through
+    its `_davos_parent.pth`).
+    """
+    target = current_target(create=False)
+    if target is not None:
+        return installed_versions(target)
+    dirs = list(site.getsitepackages())
+    if site.ENABLE_USER_SITE:
+        dirs.append(site.getusersitepackages())
+    return _versions_in(dirs)
+
+
+# ----------------------------------------------------------------------
+# what is imported
+# ----------------------------------------------------------------------
+def _modules_by_dist() -> dict[str, set[str]]:
+    """Canonical distribution name -> its top-level import names (on `sys.path`)."""
+    inverse: dict[str, set[str]] = {}
+    for module, dists in packages_distributions().items():
+        for dist in dists:
+            inverse.setdefault(canonicalize_name(dist), set()).add(module)
+    return inverse
+
+
+def dist_modules(dist: str) -> tuple[str, ...]:
+    """The top-level import names of distribution `dist`."""
+    canonical = canonicalize_name(dist)
+    return _dist_modules(canonical, _modules_by_dist())
+
+
+def _dist_modules(canonical: str, by_dist: dict[str, set[str]]) -> tuple[str, ...]:
+    names = set(by_dist.get(canonical, ()))
+    names.add(canonical.replace("-", "_"))
+    return tuple(sorted(names))
+
+
+def _import_roots(module: ModuleType) -> tuple[bool, tuple[Path, ...]]:
+    """
+    (whether `module` is a namespace package, the `sys.path` directories
+    the imported top-level module was loaded from).
+    """
+    file = module.__file__
+    if file is not None:
+        path = Path(file)
+        # a package's `__init__` lives one level further down
+        return False, (path.parent.parent if path.name.startswith("__init__.") else path.parent,)
+    spec = module.__spec__
+    locations = (spec.submodule_search_locations if spec is not None else None) or ()
+    return True, tuple(Path(entry).parent for entry in locations)
+
+
+def _loaded_version(canonical: str, by_dist: dict[str, set[str]]) -> tuple[bool, str | None]:
+    """(whether a module of `canonical` is imported, the version it was loaded at)."""
+    imported = False
+    for name in _dist_modules(canonical, by_dist):
+        module = sys.modules.get(name)
+        if module is None:
+            continue
+        namespace, roots = _import_roots(module)
+        for root in roots:
+            version = _versions_in([str(root)]).get(canonical)
+            if version is not None:
+                return True, version
+        # a namespace package (e.g. `google`) is shared by many
+        # distributions: it counts only where `canonical` is installed
+        imported = imported or not namespace
+    return imported, None
+
+
+def loaded_version(dist: str) -> str | None:
+    """
+    The version of `dist` that is imported: the version installed in the
+    `sys.path` directory its top-level module was loaded from (`None` if
+    no module of `dist` is imported, or its version can't be found).
+    """
+    return _loaded_version(canonicalize_name(dist), _modules_by_dist())[1]
+
+
+def find_conflicts(plan: InstallPlan) -> tuple[PlannedChange, ...]:
+    """
+    The planned changes that would replace an imported package.
+
+    Each is returned as `PlannedChange(name, <loaded version>, <new
+    version>)`. Installing the version that is already loaded (e.g. a
+    reinstall of a dependency the parent environment has) is not a
+    conflict; a new version known only after the install is (it can't
+    be shown to leave the imported package unchanged).
+    """
+    by_dist = _modules_by_dist()
+    conflicts = []
+    for change in plan.changes:
+        imported, loaded = _loaded_version(change.name, by_dist)
+        if imported and (
+            loaded is None
+            or change.new_version is None
+            or not _same_version(loaded, change.new_version)
+        ):
+            conflicts.append(PlannedChange(change.name, loaded, change.new_version))
+    return tuple(conflicts)
+
+
+def _conflict_error(
+    name: str, conflicts: tuple[PlannedChange, ...]
+) -> ImportedPackageConflictError:
+    """
+    The error for smuggling `name` when that would change imported packages.
+
+    A package that was imported before `import davos` finished (by davos
+    itself, IPython, the kernel, or code that ran earlier) can't be
+    smuggled "before importing" it, so its advice differs.
+    """
+    by_dist = _modules_by_dist()
+    lines = []
+    for c in conflicts:
+        old = c.old_version or "(unknown version)"
+        line = (
+            f"{c.name} {old} is already imported; smuggling {name} would change it to "
+            f"{c.new_version or 'a version known only after the install'}. "
+        )
+        modules = _dist_modules(c.name, by_dist)
+        if any(module in _startup_modules for module in modules):
+            line += (
+                f"{c.name} was imported before davos was (by davos itself, IPython, or code "
+                f"that ran first), so it can't be smuggled before importing {c.name}: change "
+                f"{c.name} in the environment that runs this code"
+            )
+            if name.partition(".")[0] in modules:
+                line += "."
+            else:
+                line += f", or smuggle a version of {name} that works with {c.name} {old}."
+        else:
+            line += f"Restart the interpreter, or smuggle this before importing {c.name}."
+        lines.append(line)
+    return ImportedPackageConflictError("\n".join(lines), conflicts)
+
+
+# ----------------------------------------------------------------------
+# resolve
+# ----------------------------------------------------------------------
+def _requirement(onion: Onion) -> Requirement | None:
+    """The onion's requirement as PEP 440 (`None` for VCS, URL, path or editable ones)."""
+    if onion.is_editable:
+        return None
+    try:
+        if onion.installer in _CONDA_INSTALLERS:
+            req = conda_to_pep440(onion.requirement)
+        else:
+            req = Requirement(onion.requirement)
+    except (InvalidRequirement, OnionArgumentError):
+        return None
+    return None if req.url else req
+
+
+def _forced(onion: Onion, dist: str) -> bool:
+    """Whether the onion's options make the installer act even if `dist` is satisfied."""
+    options = onion.options
+    if any(options.get(opt) for opt in _FORCE_OPTIONS):
+        return True
+    for opt in _FORCE_PACKAGE_OPTIONS:
+        value = options.get(opt)
+        if isinstance(value, tuple) and dist in {canonicalize_name(v) for v in value}:
+            return True
+    return False
+
+
+def _satisfied_dist(onion: Onion, view: dict[str, str]) -> str | None:
+    """The canonical distribution in `view` that satisfies `onion`, or `None` (install needed)."""
+    req = _requirement(onion)
+    # extras: whether their dependencies are installed is left to the dry run
+    if req is None or req.extras:
+        return None
+    dist = canonicalize_name(req.name)
+    version = view.get(dist)
+    if version is None or _forced(onion, dist):
+        return None
+    try:
+        if not req.specifier.contains(Version(version), prereleases=True):
+            return None
+    except InvalidVersion:
+        if req.specifier:
+            return None
+    return dist
+
+
+def is_satisfied(onion: Onion) -> bool:
+    """
+    Whether `onion` is satisfied without installing anything.
+
+    Standard-library modules are; a bare onion (no onion comment) is
+    if its module can be found; otherwise the requirement's
+    distribution must be visible (`installed_view()`) at a version in
+    its specifier (pre-releases included), with no option that forces
+    a reinstall or upgrade. VCS, URL, path and editable requirements
+    never are.
+    """
+    if onion.install_name in sys.stdlib_module_names:
+        return True
+    if _is_bare(onion):
+        return importlib.util.find_spec(onion.install_name.partition(".")[0]) is not None
+    return _satisfied_dist(onion, installed_view()) is not None
+
+
+def _is_bare(onion: Onion) -> bool:
+    """Whether `onion` stands for a smuggle without an onion comment."""
+    return onion.args_str == ""
+
+
+# ----------------------------------------------------------------------
+# installers
+# ----------------------------------------------------------------------
+def _unusable_reason(name: InstallerName, target: InstallTarget) -> str:
+    """Why installer `name` can't install into `target` (`""` if it can)."""
+    reason = get_installer(name).unavailable_reason()
+    if reason:
+        return reason
+    if name in _CONDA_INSTALLERS and target.kind != "conda":
+        return f"{target.prefix} is not a conda environment"
+    return ""
+
+
+def _option_args(onion: Onion) -> tuple[str, ...]:
+    """The onion's parsed options as installer arguments (`--editable <path>` included)."""
+    editable = ("--editable", onion.requirement) if onion.is_editable else ()
+    return (*editable, *onion.option_args())
+
+
+def select_installer(onion: Onion, target: InstallTarget) -> tuple[Installer, tuple[str, ...], str]:
+    """
+    The installer for `onion`, the arguments to forward and the requirement.
+
+    The requested installer if it is usable; otherwise the first usable
+    fallback (`FALLBACKS`), which is given only the requirement (a conda
+    spec translated to PEP 440), with an `InstallerFallbackWarning`
+    once per (requested, fallback) pair per process. An onion with any
+    option never falls back. Raises `InstallerUnavailableError` (naming
+    every installer tried and why it is not usable) otherwise.
+    """
+    requested = onion.installer
+    reason = _unusable_reason(requested, target)
+    if not reason:
+        args = _option_args(onion)
+        if onion.is_editable:
+            # `-e <path>` is the requirement: it is passed as an option
+            return get_installer(requested), args, ""
+        return get_installer(requested), args, onion.requirement
+    options = _option_args(onion)
+    if options:
+        raise InstallerUnavailableError(
+            requested,
+            reason,
+            f"{requested} is not usable here ({reason}); davos does not install "
+            f"{onion.requirement} with another installer because the onion comment "
+            f"has {requested} options ({' '.join(options)})",
+        )
+    tried = [f"{requested}: {reason}"]
+    for fallback in FALLBACKS[requested]:
+        fallback_reason = _unusable_reason(fallback, target)
+        if fallback_reason:
+            tried.append(f"{fallback}: {fallback_reason}")
+            continue
+        requirement = onion.requirement
+        if requested in _CONDA_INSTALLERS and fallback not in _CONDA_INSTALLERS:
+            try:
+                requirement = str(conda_to_pep440(requirement))
+            except OnionArgumentError as e:
+                tried.append(f"{fallback}: the conda spec has no {fallback} equivalent ({e})")
+                continue
+        if (requested, fallback) not in _warned_fallbacks:
+            _warned_fallbacks.add((requested, fallback))
+            warnings.warn(
+                f"{requested} is not usable here ({reason}); installing {requirement} "
+                f"with {fallback} instead",
+                InstallerFallbackWarning,
+                stacklevel=4,  # the caller of smuggle()
+            )
+        return get_installer(fallback), (), requirement
+    raise InstallerUnavailableError(
+        requested,
+        reason,
+        f"no installer can install {onion.requirement} here; tried " + "; ".join(tried),
+    )
+
+
+def _same_version(a: str, b: str) -> bool:
+    """Whether versions `a` and `b` are equal (as PEP 440 versions when they are)."""
+    try:
+        return Version(a) == Version(b)
+    except InvalidVersion:
+        return a == b
+
+
+def _conda_meta_versions(prefix: Path) -> dict[str, set[str]]:
+    """Package name -> versions recorded in `prefix/conda-meta`."""
+    found: dict[str, set[str]] = {}
+    for meta in (prefix / "conda-meta").glob("*.json"):
+        try:
+            document: object = json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(document, dict):
+            name, version = document.get("name"), document.get("version")
+            if isinstance(name, str) and isinstance(version, str):
+                found.setdefault(canonicalize_name(name), set()).add(version)
+    return found
+
+
+_DIST_INFO_RE = re.compile(r"(?:^|/)site-packages/([^/-]+)-[^/]*\.(?:dist|egg)-info(?:/|$)")
+
+
+def _conda_python_dists(conda_name: str, prefixes: Iterable[Path]) -> set[str]:
+    """
+    The Python distributions conda package `conda_name` installed in
+    `prefixes` (from the `files` of its `conda-meta` record), e.g.
+    `msgpack-python` -> `{"msgpack"}`.
+    """
+    dists: set[str] = set()
+    for prefix in prefixes:
+        for meta in (prefix / "conda-meta").glob(f"{conda_name}-*.json"):
+            try:
+                document: object = json.loads(meta.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(document, dict):
+                continue
+            name: object = document.get("name")
+            if name != conda_name:
+                continue
+            files: object = document.get("files")
+            for file in files if isinstance(files, list) else ():
+                match = _DIST_INFO_RE.search(str(file).replace("\\", "/"))
+                if match is not None:
+                    dists.add(canonicalize_name(match.group(1)))
+    return dists
+
+
+def _with_python_names(plan: InstallPlan, target: InstallTarget) -> InstallPlan:
+    """
+    `plan` (of conda or mamba) plus a change for each Python distribution
+    whose conda package name differs (e.g. conda `pytorch` is `torch`),
+    as far as the target's or the running environment's conda records
+    tell.
+    """
+    running = Path(sys.prefix)
+    prefixes = [target.prefix] if target.prefix == running else [target.prefix, running]
+    extra = [
+        PlannedChange(dist, None, change.new_version)
+        for change in plan.changes
+        for dist in sorted(_conda_python_dists(change.name, prefixes) - {change.name})
+    ]
+    return InstallPlan(plan.changes + tuple(extra))
+
+
+def _check_landed(installer: Installer, plan: InstallPlan, target: InstallTarget) -> None:
+    """
+    Raise `UnsafeTargetError` unless every planned change is installed in
+    `target` (at its planned version, when the plan knows it).
+    """
+    missing = []
+    if installer.name in _CONDA_INSTALLERS:
+        recorded = _conda_meta_versions(target.prefix)
+        for change in plan.changes:
+            versions = recorded.get(change.name, set())
+            known = change.new_version
+            if not versions or (known is not None and known not in versions):
+                missing.append(change)
+    else:
+        # only the target's own site-packages: a package visible through
+        # `_davos_parent.pth` (e.g. the user site) was not installed into it
+        present = installed_versions(target, own_only=True)
+        for change in plan.changes:
+            version = present.get(change.name)
+            if version is None or (
+                change.new_version is not None and not _same_version(version, change.new_version)
+            ):
+                missing.append(change)
+    if missing:
+        listed = ", ".join(f"{c.name} {c.new_version or ''}".rstrip() for c in missing)
+        raise UnsafeTargetError(
+            f"{installer.name} reported success, but {listed} is not installed in "
+            f"{target.prefix}: the install may have gone somewhere else (e.g. a "
+            f"{installer.name} configuration file that sets a target or prefix). "
+            "Check the configuration of the installer."
+        )
+
+
+# ----------------------------------------------------------------------
+# smuggle
+# ----------------------------------------------------------------------
+def _parse(name: str, onion: str | None) -> Onion:
+    if onion is None:
+        return Onion.bare(name.partition(".")[0])
+    return Onion.parse(onion)
+
+
+def _imported_parent_pins(target: InstallTarget, onion: Onion) -> dict[str, str]:
+    """
+    The imported distributions `target` sees only through its parent
+    environment (`_davos_parent.pth`), at their loaded versions; the
+    requested distribution is left out (changing it must stay a
+    conflict). For an installer that doesn't see the parent (uv), so it
+    resolves around them instead of planning to replace them.
+    """
+    if target.kind == "interpreter":
+        return {}  # the installer sees everything the interpreter does
+    own = installed_versions(target, own_only=True)
+    req = _requirement(onion)
+    requested = {canonicalize_name(onion.install_name)}
+    if req is not None:
+        requested.add(canonicalize_name(req.name))
+    by_dist = _modules_by_dist()
+    pins = {}
+    for dist in installed_versions(target):
+        if dist in own or dist in requested:
+            continue
+        loaded = _loaded_version(dist, by_dist)[1]
+        if loaded is None:
+            continue
+        try:
+            Version(loaded)
+        except InvalidVersion:
+            continue  # can't be written as `name==version`
+        pins[dist] = loaded
+    return pins
+
+
+def _note_pins(error: InstallerError, installer: Installer, pins: dict[str, str] | None) -> None:
+    """Explain the pins named in `error` (the installer's output), if any."""
+    text = str(error)
+    named = [f"{name}=={version}" for name, version in sorted((pins or {}).items())
+             if f"{name}=={version}" in text]
+    if named:
+        error.add_note(
+            f"davos asked {installer.name} to keep {', '.join(named)}: already imported, at "
+            "that version, from the environment running this code (which "
+            f"{installer.name} does not see)."
+        )
+
+
+def _where(target: InstallTarget) -> str:
+    from davos import config
+
+    project = config.project
+    if project is None:
+        return f"the running environment ({target.prefix})"
+    return f"Project {project.name!r} ({target.prefix})"
+
+
+def _install(request: SmuggleRequest) -> InstallPlan | None:
+    """Steps 4-7: consent, plan, conflict check, confirmation, install. The plan installed."""
+    # the core module is looked up at call time, so tests (and front-ends)
+    # that replace `core.prompt_input` are honored
+    from davos import config
+    from davos.core import core
+
+    onion = request.onion
+    if config.project is None:
+        consent.ensure_outside_project_allowed()
+    target = current_target(create=True)
+    assert target is not None  # create=True
+    installer, args, requirement = select_installer(onion, target)
+    requirements = [requirement] if requirement else []
+    pins = _imported_parent_pins(target, onion) if installer.takes_pins else None
+    try:
+        plan = installer.dry_run(requirements, target, args, pins=pins)
+    except InstallerError as e:
+        _note_pins(e, installer, pins)
+        raise
+    checked = _with_python_names(plan, target) if installer.name in _CONDA_INSTALLERS else plan
+    conflicts = find_conflicts(checked)
+    if conflicts:
+        raise _conflict_error(request.name, conflicts)
+    if plan.is_noop:
+        return None
+    if config.confirm_install:
+        prompt = f"davos will install into {_where(target)}:\n{plan.describe()}\nProceed?"
+        if not core.prompt_input(prompt, default="y"):
+            raise SmugglerError(f"package {request.top_name!r} not installed")
+    installer.install(requirements, target, args, live=not config.suppress_stdout, pins=pins)
+    _check_landed(installer, plan, target)
+    if config.project is not None:
+        config.project.refresh_site()
+    return plan
+
+
+def smuggle(name: str, onion: str | None = None, *, top_level: bool = False) -> object:
+    """
+    Import `name`, installing it into the active Project first if needed.
+
+    Parameters
+    ----------
+    name : str
+        The qualified name of the module (or object) to smuggle.
+    onion : str, optional
+        The onion comment's text (e.g. `"pip: numpy==2.1"`); without
+        one, the top-level package is installed by name with pip if it
+        can't be found.
+    top_level : bool, optional
+        Return the top-level package of `name` (the name `smuggle a.b`
+        binds) rather than `name` itself.
+
+    Returns
+    -------
+    object
+        The smuggled module or object.
+
+    Raises
+    ------
+    davos.core.exceptions.ImportedPackageConflictError
+        If installing would change an already-imported package (nothing
+        is installed).
+    davos.core.exceptions.InstallerUnavailableError
+        If no usable installer can install the package.
+    davos.core.exceptions.OutsideProjectError
+        If Projects are off and installing outside a Project wasn't
+        allowed.
+    davos.core.exceptions.ProjectEnvironmentError
+        If the Project's environment can't be created or used.
+    """
+    from davos import config
+
+    top = name.partition(".")[0]
+    if top == "davos":
+        raise TheNightIsDarkAndFullOfErrors("Don't do that.")
+    if top in sys.stdlib_module_names:
+        return get_loader().load(SmuggleRequest(name, Onion.bare(top), top_level), None)
+    parsed = _parse(name, onion)
+    request = SmuggleRequest(name, parsed, top_level)
+    smuggled = config.smuggled
+    plan = None
+    if not (smuggled.get(top) == parsed.cache_key and top in sys.modules):
+        if _is_bare(parsed):
+            satisfied, dist, view = is_satisfied(parsed), None, {}
+        else:
+            view = installed_view()
+            dist = _satisfied_dist(parsed, view)
+            satisfied = dist is not None
+        if not satisfied:
+            plan = _install(request)
+        elif dist is not None:
+            loaded = loaded_version(dist)
+            if loaded is not None and not _same_version(loaded, view[dist]):
+                raise _conflict_error(name, (PlannedChange(dist, loaded, view[dist]),))
+    obj = get_loader().load(request, plan)
+    if not (_is_bare(parsed) and top in smuggled):
+        smuggled[top] = parsed.cache_key
+    return obj

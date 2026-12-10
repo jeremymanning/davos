@@ -1,0 +1,354 @@
+"""Common installer interface, install targets and plans."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import sysconfig
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from importlib.metadata import distributions
+from pathlib import Path, PurePath
+from typing import ClassVar, Literal
+
+from packaging.utils import canonicalize_name
+from packaging.version import Version
+
+from davos.core.exceptions import InstallerError
+from davos.core.onion import InstallerName
+from davos.core.process import run_command
+
+__all__ = [
+    "InstallPlan",
+    "InstallTarget",
+    "Installer",
+    "PlannedChange",
+    "conda_python_version",
+    "installed_versions",
+    "installer_env",
+    "same_path",
+]
+
+PARENT_PTH = "_davos_parent.pth"
+
+
+def installer_env(drop: Iterable[str]) -> dict[str, str]:
+    """A copy of `os.environ` without the variables in `drop` (case-insensitive).
+
+    Used for every installer subprocess: location-steering variables (e.g.
+    `PIP_TARGET`) must never move an install out of the Project environment.
+    """
+    dropped = {d.upper() for d in drop}
+    return {k: v for k, v in os.environ.items() if k.upper() not in dropped}
+
+
+def _site_packages(
+    prefix: Path, python_version: str | None = None, key: Literal["purelib", "platlib"] = "purelib"
+) -> Path:
+    """The purelib (or `key`) directory below `prefix`.
+
+    `python_version` (`"X.Y"`) is the environment's Python; by default the
+    running interpreter's.
+    """
+    if "venv" in sysconfig.get_scheme_names():
+        scheme = "venv"
+    else:
+        scheme = "nt" if os.name == "nt" else "posix_prefix"
+    base = str(prefix)
+    path_vars = {"base": base, "platbase": base}
+    if python_version is not None:
+        path_vars["py_version_short"] = python_version
+        path_vars["py_version_nodot"] = python_version.replace(".", "")
+    return Path(sysconfig.get_path(key, scheme=scheme, vars=path_vars))
+
+
+def same_path(a: str | os.PathLike[str], b: str | os.PathLike[str]) -> bool:
+    """Whether `a` and `b` are the same existing file or directory (links, case-insensitive FS)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:  # one of them does not exist: it cannot be the other
+        return False
+
+
+def conda_python_version(prefix: Path) -> str | None:
+    """The `X.Y.Z` of the `python` package recorded in `prefix/conda-meta` (`None` if none)."""
+    for meta in sorted((prefix / "conda-meta").glob("python-*.json")):
+        try:
+            document: object = json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(document, dict) and document.get("name") == "python":
+            version = document.get("version")
+            if isinstance(version, str) and version:
+                return version
+    return None
+
+
+def _python_relative_path(kind: Literal["venv", "conda"], os_name: str) -> PurePath:
+    """The interpreter's path below a prefix: conda puts `python.exe` at the root on Windows."""
+    if os_name != "nt":
+        return PurePath("bin", "python")
+    return PurePath("python.exe") if kind == "conda" else PurePath("Scripts", "python.exe")
+
+
+@dataclass(frozen=True)
+class InstallTarget:
+    """The environment an installer installs into."""
+
+    python: Path
+    prefix: Path
+    site_packages: Path
+    kind: Literal["venv", "conda", "interpreter"]
+
+    @classmethod
+    def running_interpreter(cls) -> InstallTarget:
+        """The interpreter running davos (`conda` kind if it is a conda Python)."""
+        prefix = Path(sys.prefix)
+        is_conda = (prefix / "conda-meta").exists()
+        kind: Literal["conda", "interpreter"] = "conda" if is_conda else "interpreter"
+        return cls(
+            python=Path(sys.executable),
+            prefix=prefix,
+            site_packages=Path(sysconfig.get_path("purelib")),
+            kind=kind,
+        )
+
+    @classmethod
+    def from_prefix(
+        cls, prefix: Path, kind: Literal["venv", "conda"], python_version: str | None = None
+    ) -> InstallTarget:
+        """The environment at `prefix`, with its interpreter and site-packages derived.
+
+        `python_version` (`"X.Y"`) is the environment's Python when it is not
+        the running interpreter's (it decides the site-packages path).
+        """
+        python = prefix / _python_relative_path(kind, os.name)
+        site_packages = _site_packages(prefix, python_version)
+        return cls(python=python, prefix=prefix, site_packages=site_packages, kind=kind)
+
+
+@dataclass(frozen=True)
+class PlannedChange:
+    """One package an install would add (`old_version is None`) or change.
+
+    `new_version` is `None` when the installer can only tell after the
+    install (e.g. uv for an editable, path or URL requirement).
+    """
+
+    name: str
+    old_version: str | None
+    new_version: str | None
+
+    def __post_init__(self) -> None:
+        """Canonicalize `name`."""
+        object.__setattr__(self, "name", canonicalize_name(self.name))
+
+
+@dataclass(frozen=True)
+class InstallPlan:
+    """The changes an install would make to a target."""
+
+    changes: tuple[PlannedChange, ...]
+
+    @property
+    def is_noop(self) -> bool:
+        """Whether the install would change nothing."""
+        return not self.changes
+
+    def describe(self) -> str:
+        """One line per change, e.g. `tabulate 0.8.10 -> 0.9.0`."""
+        lines = []
+        for c in self.changes:
+            old = "(new)" if c.old_version is None else c.old_version
+            if c.new_version is None:
+                lines.append(f"{c.name} {old} -> (version known after install)")
+                continue
+            note = " (reinstall)" if c.old_version == c.new_version else ""
+            lines.append(f"{c.name} {old} -> {c.new_version}{note}")
+        return "\n".join(lines)
+
+
+def _parent_paths(site_packages: Path) -> list[Path]:
+    pth = site_packages / PARENT_PTH
+    if not pth.is_file():
+        return []
+    paths = []
+    for raw in pth.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.rstrip()
+        # site.py skips blank lines, comments and `import ` / `import\t` lines
+        if not line.strip() or line.startswith("#") or line.startswith(("import ", "import\t")):
+            continue
+        # relative entries are relative to the .pth file's directory
+        paths.append(Path(os.path.join(site_packages, line)))
+    return paths
+
+
+def _own_site_dirs(target: InstallTarget) -> list[str]:
+    """The site-packages directories of `target` itself (purelib and platlib)."""
+    if target.kind == "interpreter":
+        return list(dict.fromkeys([sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]))
+    version = next(
+        (m.group(1) for part in target.site_packages.parts
+         if (m := re.fullmatch(r"python(\d+\.\d+)t?", part)) is not None),
+        None,
+    )
+    platlib = _site_packages(target.prefix, version, "platlib")
+    return list(dict.fromkeys([str(target.site_packages), str(platlib)]))
+
+
+def installed_versions(target: InstallTarget, *, own_only: bool = False) -> dict[str, str]:
+    """Canonical distribution name -> version visible in `target` (first path entry wins).
+
+    With `own_only`, only distributions installed in `target`'s own
+    site-packages count (not those it sees through `_davos_parent.pth`,
+    the user site or other `sys.path` entries).
+    """
+    if own_only:
+        paths = _own_site_dirs(target)
+    elif target.kind == "interpreter":
+        paths = [p for p in sys.path if p]
+    else:
+        paths = [str(p) for p in (target.site_packages, *_parent_paths(target.site_packages))]
+    found: dict[str, str] = {}
+    for dist in distributions(path=paths):
+        name = dist.metadata["Name"]
+        if name:
+            found.setdefault(canonicalize_name(name), dist.version)
+    return found
+
+
+class Installer(ABC):
+    """A package manager davos can install with."""
+
+    name: ClassVar[InstallerName]
+    #: environment variables removed from every subprocess (location-steering
+    #: ones and ones that turn installs into no-ops); required, never empty
+    drop_env: ClassVar[tuple[str, ...]]
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        """Refuse a concrete installer (sets `name` or `drop_env`) without a valid `drop_env`."""
+        super().__init_subclass__(**kwargs)
+        if "name" not in cls.__dict__ and "drop_env" not in cls.__dict__:
+            return
+        drop = getattr(cls, "drop_env", None)
+        if not (
+            isinstance(drop, tuple) and drop and all(isinstance(v, str) and v for v in drop)
+        ):
+            raise TypeError(f"{cls.__name__} must set `drop_env` to a non-empty tuple of str")
+
+    def available(self) -> bool:
+        """Whether this installer can run here."""
+        return self.unavailable_reason() == ""
+
+    @abstractmethod
+    def unavailable_reason(self) -> str:
+        """Why `available()` is false (`""` when it is available)."""
+
+    def _require_available(self) -> None:
+        """Raise `InstallerError` carrying `unavailable_reason()` unless `available()`."""
+        reason = self.unavailable_reason()
+        if reason:
+            raise InstallerError(returncode=1, cmd=self.name, stderr=reason, show_output=True)
+
+    def _run(self, cmd: list[str], *, live: bool) -> subprocess.CompletedProcess[str]:
+        """Run an installer command with `drop_env` removed; failures raise `InstallerError`.
+
+        Unless the output was shown live, the error message ends with the
+        tail of the tool's output, where it states why it failed.
+        """
+        try:
+            return run_command(cmd, live=live, env=installer_env(self.drop_env))
+        except subprocess.CalledProcessError as e:
+            raise InstallerError.from_error(e, show_output=not live) from e
+        except OSError as e:
+            raise InstallerError(
+                returncode=1,
+                cmd=" ".join(cmd),
+                stderr=f"could not run {self.name}: {e}",
+                show_output=True,
+            ) from e
+
+    def _probe_version(
+        self,
+        cmd: list[str],
+        parse: Callable[[str], Version],
+        cache: dict[tuple[str, ...], Version],
+    ) -> tuple[Version | None, str]:
+        """(the tool's version, "") or (None, why not); cached per `cmd`, failures never."""
+        key = tuple(cmd)
+        if key in cache:
+            return cache[key], ""
+        try:
+            version = parse(run_command(cmd, live=False, env=installer_env(self.drop_env)).stdout)
+        except (OSError, subprocess.CalledProcessError, ValueError) as e:
+            return None, f"`{' '.join(cmd)}` failed: {e}"
+        cache[key] = version
+        return version, ""
+
+    def _unreadable_output(
+        self, cmd: Sequence[str], what: str, version: Version | None, error: Exception
+    ) -> InstallerError:
+        """The `InstallerError` for output (`what`) of the tool that could not be parsed."""
+        return InstallerError(
+            returncode=1,
+            cmd=" ".join(cmd),
+            stderr=f"could not read the {what} of {self.name} {version}: {error!r}",
+            show_output=True,
+        )
+
+    #: whether the installer is given `pins`: the imported packages the
+    #: target sees through `_davos_parent.pth`, for an installer that
+    #: doesn't see them itself (so it resolves around them instead of
+    #: replacing them). pip sees them; conda and mamba solve from conda's
+    #: own records and are not given any.
+    takes_pins: ClassVar[bool] = False
+
+    @abstractmethod
+    def dry_run(
+        self,
+        requirements: Sequence[str],
+        target: InstallTarget,
+        args: Sequence[str],
+        *,
+        pins: Mapping[str, str] | None = None,
+    ) -> InstallPlan:
+        """What installing `requirements` into `target` would change (installs nothing).
+
+        `pins` (distribution -> version) must not be resolved to another
+        version; only installers with `takes_pins` are given any.
+        """
+
+    @abstractmethod
+    def install(
+        self,
+        requirements: Sequence[str],
+        target: InstallTarget,
+        args: Sequence[str],
+        *,
+        live: bool,
+        pins: Mapping[str, str] | None = None,
+    ) -> None:
+        """Install `requirements` into `target`; failures raise `InstallerError`.
+
+        `pins` as for `dry_run`.
+        """
+
+    def _plan_from_new_versions(
+        self, new: Mapping[str, str | None], target: InstallTarget
+    ) -> InstallPlan:
+        """Turn {name: new version} into a plan, with old versions read from `target`.
+
+        A new version of `None` means it is known only after the install.
+        """
+        old = installed_versions(target)
+        # keep every entry the installer says it will install, even when the
+        # version is unchanged (e.g. --force-reinstall)
+        changes = [
+            PlannedChange(canonicalize_name(name), old.get(canonicalize_name(name)), version)
+            for name, version in new.items()
+        ]
+        return InstallPlan(tuple(sorted(changes, key=lambda c: c.name)))

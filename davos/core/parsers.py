@@ -2,14 +2,29 @@
 Command line parser reimplementations for Onion comments.
 
 This module reimplements the command line parsers for installer programs
-supported by `davos` (currently, just `pip`). The reimplementations are
-slightly modified to parse arguments supplied via Onion comments.
+supported by `davos` (`pip`, `uv`, `conda`, and `mamba`). The
+reimplementations are slightly modified to parse arguments supplied via
+Onion comments. Each installer's option table is derived from the real
+tool's `install --help` (see `PINNED_VERSIONS`).
 """
 
 
-__all__ = ['EditableAction', 'OnionParser', 'pip_parser', 'SubtractAction']
+__all__ = [
+    'conda_parser',
+    'EditableAction',
+    'get_parser',
+    'mamba_parser',
+    'OnionParser',
+    'pip_parser',
+    'PINNED_VERSIONS',
+    'RESERVED_OPTIONS',
+    'ReservedAction',
+    'SubtractAction',
+    'uv_parser'
+]
 
 
+import re
 import sys
 from argparse import (
     Action,
@@ -18,9 +33,8 @@ from argparse import (
     ArgumentParser,
     SUPPRESS
 )
-from textwrap import dedent, indent
 
-from davos.core.exceptions import OnionArgumentError
+from davos.core.exceptions import OnionArgumentError, OnionParserError
 
 
 class OnionParser(ArgumentParser):
@@ -48,10 +62,69 @@ class OnionParser(ArgumentParser):
 
     Notes
     -----
-    Currently supported arguments are based on `pip` v21.1.3, regardless
-    of the user's local `pip` version. However, the vast majority of
-    arguments are consistent across versions.
+    The accepted options of each installer's parser are based on the
+    versions in `PINNED_VERSIONS`, regardless of the user's local
+    version. However, the vast majority of options are consistent across
+    versions.
     """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._args = None
+        # option string -> arity kind ('flag', 'value', 'multi', ...)
+        self.kinds = {}
+        # canonical option strings whose values are filesystem paths
+        self.path_options = frozenset()
+        # canonical option strings that are accepted but never forwarded
+        self.dropped = frozenset()
+
+    def long_option_strings(self):
+        """All accepted (non-reserved) `--long` option strings."""
+        return frozenset(
+            opt
+            for action in self._actions
+            if not isinstance(action, ReservedAction)
+            for opt in action.option_strings
+            if opt.startswith('--')
+        )
+
+    def option_tokens(self, options):
+        """
+        Canonical (option, value) pairs for parsed `options`.
+
+        Pairs are in parser definition order, use the first long form of
+        each option, and have `None` as the value for flags. Counted
+        flags repeat (`-vv` -> two `--verbose`), repeatable options
+        yield one pair per value, and options in `self.dropped` are
+        omitted. The spec and `-e/--editable` are not included.
+        """
+        tokens = []
+        for action in self._actions:
+            if (
+                    not action.option_strings or
+                    isinstance(action, (ReservedAction, EditableAction))
+            ):
+                continue
+            value = options.get(action.dest)
+            if value is None:
+                continue
+            opt = next((s for s in action.option_strings
+                        if s.startswith('--')), action.option_strings[0])
+            if opt in self.dropped:
+                continue
+            kind = self.kinds[action.option_strings[0]]
+            if kind == 'flag':
+                if value:
+                    tokens.append((opt, None))
+            elif kind == 'count':
+                tokens.extend([(opt, None)] * max(value, 0))
+            elif kind == 'subtract':
+                tokens.extend([(opt, None)] * max(-value, 0))
+            elif kind == 'multi':
+                tokens.extend((opt, str(v)) for v in value)
+            else:
+                tokens.append((opt, str(value)))
+        return tuple(tokens)
 
     # pylint: disable=signature-differs
     def parse_args(self, args, namespace=None):
@@ -82,12 +155,22 @@ class OnionParser(ArgumentParser):
             if isinstance(e, OnionArgumentError):
                 raise
             if isinstance(e, ArgumentError):
-                raise OnionArgumentError(msg=e.message,
+                msg = e.message
+                # Python 3.13+ raises a missing required (positional /
+                # editable) group as an `ArgumentError` instead of
+                # calling `self.error()`, so word it the same way
+                if (
+                        msg.startswith('one of the arguments ') and
+                        msg.endswith(' is required')
+                ):
+                    msg = 'Onion comment must specify a package name'
+                raise OnionArgumentError(msg=msg,
                                          argument=e.argument_name,
                                          onion_txt=self._args) from None
             raise OnionArgumentError(msg=e.args[0],
                                      onion_txt=self._args) from None
         else:
+            self._reject_dash_values(ns)
             if extras:
                 msg = f"Unrecognized arguments: {' '.join(extras)}"
                 raise OnionArgumentError(msg=msg,
@@ -97,6 +180,26 @@ class OnionParser(ArgumentParser):
         finally:
             # noinspection PyAttributeOutsideInit
             self._args = None
+
+    def _reject_dash_values(self, ns):
+        """
+        Reject requirements and option values that start with '-'.
+
+        Such values (`-- --target=/x`, `'--user'`, `--index=--system`,
+        `-e=--prefix=/x`) would be read as options by the real installer,
+        bypassing the reserved-option checks.
+        """
+        for dest, value in vars(ns).items():
+            values = value if isinstance(value, list) else [value]
+            for val in values:
+                if isinstance(val, str) and val.strip('\'"').startswith('-'):
+                    what = 'requirement' if dest == 'spec' else f'value of {dest}'
+                    raise OnionArgumentError(
+                        msg=f"The {what} {val!r} cannot start with '-': it "
+                            "would be read as an installer option",
+                        argument=val,
+                        onion_txt=self._args
+                    )
 
     def error(self, message):
         """
@@ -118,7 +221,10 @@ class OnionParser(ArgumentParser):
         """
         if sys.exc_info()[1] is not None:
             raise    # pylint: disable=misplaced-bare-raise
-        if message == 'one of the arguments -e/--editable is required':
+        if (
+                message.startswith('one of the arguments ') and
+                message.endswith(' is required')
+        ):
             message = 'Onion comment must specify a package name'
         raise OnionArgumentError(msg=message, onion_txt=self._args)
 
@@ -241,466 +347,312 @@ class SubtractAction(Action):
         setattr(namespace, self.dest, curr_count - 1)
 
 
-# does not include usage for `pip install [options] -r
-# <requirements file> [package-index-options] ...` since it's not
-# relevant to `davos` usage
-_pip_install_usage = indent(    # noqa: E124 pylint: disable=invalid-name
-    dedent("""\
-        pip install [options] <requirement specifier> [package-index-options] ...
-        pip install [options] [-e] <vcs project url> ...
-        pip install [options] [-e] <local project path> ...
-        pip install [options] <archive url/path> ..."""
-    ), '  '
-)
+class ReservedAction(Action):
+    """
+    `argparse.Action` subclass for options that `davos` reserves.
 
-pip_parser = OnionParser(usage=_pip_install_usage,
-                         add_help=False,
-                         argument_default=SUPPRESS)
+    Reserved options are registered with the same arity as the real
+    installer's option (so that `-t /x` and `--target=/x` are consumed
+    correctly), but raise an error as soon as they are encountered. The
+    option strings are collected in `RESERVED_OPTIONS`.
+    """
 
+    # noinspection PyShadowingBuiltins
+    def __init__(
+            self,
+            option_strings,
+            dest,
+            *,
+            nargs=None,
+            reason='',
+            default=None,
+            help=None
+    ):
+        super().__init__(option_strings=option_strings, dest=dest, nargs=nargs,
+                         default=default, help=help)
+        self.reason = reason
 
-# ======== Install Options ========
-pip_install_opts = pip_parser.add_argument_group(title="Install Options")
-pip_install_opts.add_argument(
-    '-c',
-    '--constraint',
-    metavar='<file>',
-    help="Constrain versions using the given constraints file. This option "
-         "can be used multiple times."
-)
-pip_install_opts.add_argument(
-    '--no-deps',
-    action='store_true',
-    help="Don't install package dependencies."
-)
-pip_install_opts.add_argument(
-    '--pre',
-    action='store_true',
-    help="Include pre-release and development versions. By default, pip only "
-         "finds stable versions."
-)
-
-spec_or_editable = pip_install_opts.add_mutually_exclusive_group(required=True)
-spec_or_editable.add_argument('spec', nargs='?', help=SUPPRESS)
-spec_or_editable.add_argument(
-    '-e',
-    '--editable',
-    action=EditableAction,
-    default=False,
-    metavar='<path/url>',
-    help='Install a project in editable mode (i.e. setuptools "develop mode") '
-         'from a local project path or a VCS url.'
-)
-
-pip_install_opts.add_argument(
-    '-t',
-    '--target',
-    metavar='<dir>',
-    help="Install packages into <dir>. By default this will not replace "
-         "existing files/folders in <dir>. Use --upgrade to replace existing "
-         "packages in <dir> with new versions."
-)
-pip_install_opts.add_argument(
-    '--platform',
-    metavar='<platform>',
-    help="Only use wheels compatible with <platform>. Defaults to the "
-         "platform of the running system. Use this option multiple times to "
-         "specify multiple platforms supported by the target interpreter."
-)
-pip_install_opts.add_argument(
-    '--python-version',
-    metavar='<python_version>',
-    help='The Python interpreter version to use for wheel and '
-         '"Requires-Python" compatibility checks. Defaults to a version '
-         'derived from the running interpreter. The version can be specified '
-         'using up to three dot-separated integers (e.g. "3" for 3.0.0, "3.7" '
-         'for 3.7.0, or "3.7.3"). A major-minor version can also be given as '
-         'a string without dots (e.g. "37" for 3.7.0).'
-)
-pip_install_opts.add_argument(
-    '--implementation',
-    metavar='<implementation>',
-    help="Only use wheels compatible with Python implementation "
-         "<implementation>, e.g. 'pp', 'jy', 'cp', or 'ip'. If not specified, "
-         "then the current interpreter implementation is used. Use 'py' to "
-         "force implementation-agnostic wheels."
-)
-pip_install_opts.add_argument(
-    '--abi',
-    metavar='<abi>',
-    help="Only use wheels compatible with Python abi <abi>, e.g. 'pypy_41'. "
-         "If not specified, then the current interpreter abi tag is used. Use "
-         "this option multiple times to specify multiple abis supported by "
-         "the target interpreter. Generally you will need to specify "
-         "--implementation, --platform, and --python-version when using this "
-         "option."
-)
-pip_install_opts.add_argument(
-    '--user',
-    action='store_true',
-    help="Install to the Python user install directory for your platform. "
-         "Typically ~/.local/, or %%APPDATA%%Python on Windows. (See the Python "
-         "documentation for site.USER_BASE for full details.)"
-)
-pip_install_opts.add_argument(
-    '--root',
-    metavar='<dir>',
-    help="Install everything relative to this alternate root directory."
-)
-pip_install_opts.add_argument(
-    '--prefix',
-    metavar='<dir>',
-    help="Installation prefix where lib, bin and other top-level folders are "
-         "placed"
-)
-pip_install_opts.add_argument(
-    '--src',
-    metavar='<dir>',
-    help='Directory to check out editable projects into. The default in a '
-         'virtualenv is "<venv path>/src". The default for global installs is '
-         '"<current dir>/src".'
-)
-pip_install_opts.add_argument(
-    '-U',
-    '--upgrade',
-    action='store_true',
-    help="Upgrade all specified packages to the newest available version. The "
-         "handling of dependencies depends on the upgrade-strategy used."
-)
-pip_install_opts.add_argument(
-    '--upgrade-strategy',
-    metavar='<upgrade_strategy>',
-    help='Determines how dependency upgrading should be handled [default: '
-         'only-if-needed]. "eager" - dependencies are upgraded regardless of '
-         'whether the currently installed version satisfies the requirements '
-         'of the upgraded package(s). "only-if-needed" - are upgraded only '
-         'when they do not satisfy the requirements of the upgraded '
-         'package(s).'
-)
-pip_install_opts.add_argument(
-    '--force-reinstall',
-    action='store_true',
-    help="Reinstall all packages even if they are already up-to-date."
-)
-pip_install_opts.add_argument(
-    '-I',
-    '--ignore-installed',
-    action='store_true',
-    help="Ignore the installed packages, overwriting them. This can break "
-         "your system if the existing package is of a different version or "
-         "was installed with a different package manager!"
-)
-pip_install_opts.add_argument(
-    '--ignore-requires-python',
-    action='store_true',
-    help="Ignore the Requires-Python information."
-)
-pip_install_opts.add_argument(
-    '--no-build-isolation',
-    action='store_true',
-    help="Disable isolation when building a modern source distribution. Build "
-         "dependencies specified by PEP 518 must be already installed if this "
-         "option is used."
-)
-
-pep_517_subgroup = pip_install_opts.add_mutually_exclusive_group()
-pep_517_subgroup.add_argument(
-    '--use-pep517',
-    action='store_true',
-    help="Use PEP 517 for building source distributions (use --no-use-pep517 "
-         "to force legacy behaviour)."
-)
-pep_517_subgroup.add_argument(
-    '--no-use-pep517',
-    action='store_true',
-    help=SUPPRESS
-)
-
-pip_install_opts.add_argument(
-    '--check-build-dependencies',
-    action='store_true',
-    help="Check the build dependencies when PEP517 is used."
-)
-
-# see PEP 668: https://peps.python.org/pep-0668/
-pip_install_opts.add_argument(
-    '--break-system-packages',
-    action='store_true',
-    help="Allow pip to modify an EXTERNALLY-MANAGED Python installation."
-)
-
-pip_install_opts.add_argument(
-    '-C',
-    '--config-settings',
-    action='append',
-    metavar='<settings>',
-    help="Configuration settings to be passed to the PEP 517 build backend. "
-         "Settings take the form KEY=VALUE. Use multiple --config-settings "
-         "options to pass multiple keys to the backend."
-)
-
-# NOTE: this option was deprecated in pip v22.3 and removed in v23.1.
-# davos is continuing to support it for now to maintain compatibility
-# with older `pip` versions, but it will be removed in a future release.
-pip_install_opts.add_argument(
-    '--install-option',
-    action='append',
-    metavar='<options>',
-    help='Extra arguments to be supplied to the setup.py install command (use '
-         'like --install-option="--install-scripts=/usr/local/bin"). Use '
-         'multiple --install-option options to pass multiple options to '
-         'setup.py install. If you are using an option with a directory path, '
-         'be sure to use absolute path.'
-)
-
-pip_install_opts.add_argument(
-    '--global-option',
-    action='append',
-    metavar='<options>',
-    help="Extra global options to be supplied to the setup.py call before the "
-         "install command."
-)
-
-compile_subgroup = pip_install_opts.add_mutually_exclusive_group()
-compile_subgroup.add_argument(
-    '--compile',
-    action='store_true',
-    help="Compile Python source files to bytecode"
-)
-compile_subgroup.add_argument(
-    '--no-compile',
-    action='store_true',
-    help="Do not compile Python source files to bytecode"
-)
-
-pip_install_opts.add_argument(
-    '--no-warn-script-location',
-    action='store_true',
-    help="Do not warn when installing scripts outside PATH"
-)
-pip_install_opts.add_argument(
-    '--no-warn-conflicts',
-    action='store_true',
-    help="Do not warn about broken dependencies"
-)
-# note: in the actual pip-install implementation, `--no-binary`,
-#  `--only-binary`, and `--prefer-binary` triggers a fairly complex
-#  callback. But fortunately, we can just store all invocations and
-#  forward them to the real pip-install parser
-pip_install_opts.add_argument(
-    '--no-binary',
-    action='append',
-    metavar='<format_control>',
-    help='Do not use binary packages. Can be supplied multiple times, and '
-         'each time adds to the existing value. Accepts either ":all:" to '
-         'disable all binary packages, ":none:" to empty the set (notice the '
-         'colons), or one or more package names with commas between them (no '
-         'colons). Note that some packages are tricky to compile and may fail '
-         'to install when this option is used on them.'
-)
-pip_install_opts.add_argument(
-    '--only-binary',
-    action='append',
-    metavar='<format_control>',
-    help='Do not use source packages. Can be supplied multiple times, and '
-         'each time adds to the existing value. Accepts either ":all:" to '
-         'disable all source packages, ":none:" to empty the set, or one or '
-         'more package names with commas between them. Packages without '
-         'binary distributions will fail to install when this option is used '
-         'on them.'
-)
-pip_install_opts.add_argument(
-    '--prefer-binary',
-    action='store_true',
-    help="Prefer older binary packages over newer source packages."
-)
-pip_install_opts.add_argument(
-    '--require-hashes',
-    action='store_true',
-    help="Require a hash to check each requirement against, for repeatable "
-         "installs. This option is implied when any package in a requirements "
-         "file has a --hash option."
-)
-
-# NOTE: recent pip versions support only "off" and "on" for this option
-pip_install_opts.add_argument(
-    '--progress-bar',
-    choices=('off', 'on', 'ascii', 'pretty', 'emoji'),
-    metavar='<progress_bar>',
-    help="Specify type of progress to be displayed "
-         "[off|on|ascii|pretty|emoji] (default: on)"
-)
-
-pip_install_opts.add_argument(
-    '--root-user-action',
-    choices=('warn', 'ignore'),
-    metavar='<root_user_action>',
-    help="Action if pip is run as a root user. By default, a warning message "
-         "is shown."
-)
-
-pip_install_opts.add_argument(
-    '--no-clean',
-    action='store_true',
-    help="Don’t clean up build directories."
-)
+    def __call__(self, parser, namespace, values, option_string=None):
+        opt = option_string or self.option_strings[0]
+        raise ArgumentError(self, f"'{opt}' is reserved by davos: {self.reason}")
 
 
-# ======== Package Index Options ========
-pip_index_opts = pip_parser.add_argument_group(title="Package Index Options")
-pip_index_opts.add_argument(
-    '-i',
-    '--index-url',
-    metavar='<url>',
-    help="Base URL of the Python Package Index (default "
-         "https://pypi.org/simple). This should point to a repository "
-         "compliant with PEP 503 (the simple repository API) or a local "
-         "directory laid out in the same format."
-)
-pip_index_opts.add_argument(
-    '--extra-index-url',
-    action='append',
-    metavar='<url>',
-    help="Extra URLs of package indexes to use in addition to --index-url. "
-         "Should follow the same rules as --index-url."
-)
-pip_index_opts.add_argument(
-    '--no-index',
-    action='store_true',
-    help="Ignore package index (only looking at --find-links URLs instead)."
-)
-pip_index_opts.add_argument(
-    '-f',
-    '--find-links',
-    action='append',
-    metavar='<url>',
-    help="If a URL or path to an html file, then parse for links to archives "
-         "such as sdist (.tar.gz) or wheel (.whl) files. If a local path or "
-         "file:// URL that’s a directory, then look for archives in the "
-         "directory listing. Links to VCS project URLs are not supported."
-)
+# ======== Per-installer option tables ========
+# Each table is derived from the output of the real tool's
+# `install --help` at the version pinned in `PINNED_VERSIONS`. In a
+# table, "A/B" is one option with aliases A and B (the first long form
+# is canonical), and whitespace separates distinct options. Arity:
+#   flag     - takes no value
+#   value    - takes exactly one value (last occurrence wins)
+#   multi    - takes exactly one value, may be repeated (all are kept)
+#   count    - flag that may be repeated (-vv)
+#   subtract - flag whose occurrences subtract from the `verbosity` count
+# Options that take several values at once (e.g. `mamba --category A B`)
+# are registered as `multi`: a repeated flag is accepted, but the
+# requirement can never be swallowed as an extra value.
+PINNED_VERSIONS = {
+    'pip': '26.3',
+    'uv': '0.13.13',
+    'conda': '26.9.4',
+    'mamba': '2.9.0'
+}
 
+_OPTIONS = {
+    'pip': {
+        'flag': (
+            '--no-deps --pre -U/--upgrade --force-reinstall '
+            '-I/--ignore-installed --ignore-requires-python '
+            '--no-build-isolation --check-build-dependencies '
+            '--break-system-packages --compile --no-compile '
+            '--no-warn-script-location --no-warn-conflicts --require-hashes '
+            '--no-require-hashes --no-clean --prefer-binary --no-index '
+            '--debug --isolated --require-virtualenv --no-input '
+            '--no-proxy-env --no-cache-dir --disable-pip-version-check '
+            '--no-color'
+        ),
+        'value': (
+            '--upgrade-strategy --progress-bar --root-user-action --log '
+            '--keyring-provider --proxy --retries --timeout --exists-action '
+            '--trusted-host --cert --client-cert --cache-dir -i/--index-url '
+            '--uploaded-prior-to --use-feature --use-deprecated '
+            '--resume-retries'
+        ),
+        'multi': (
+            '-c/--constraint --build-constraint -C/--config-settings '
+            '--all-releases --only-final --no-binary --only-binary '
+            '--extra-index-url -f/--find-links --refresh-package'
+        ),
+        'count': '-v/--verbose',
+        'subtract': '-q/--quiet',
+    },
+    'uv': {
+        'flag': (
+            '--no-editable --all-extras --no-deps --require-hashes '
+            '--no-verify-hashes --require-build-hashes '
+            '--break-system-packages --no-break-system-packages --no-build '
+            '--exact --strict --no-index -U/--upgrade --no-sources '
+            '--reinstall --compile-bytecode --no-build-isolation '
+            '-n/--no-cache --refresh --managed-python --no-managed-python '
+            '--no-python-downloads --system-certs --offline --no-progress '
+            '--no-config'
+        ),
+        'value': (
+            '--cert --torch-backend --default-index -i/--index-url '
+            '--index-strategy --keyring-provider --resolution --prerelease '
+            '--fork-strategy --exclude-newer --link-mode --cache-dir '
+            '--color'
+        ),
+        'multi': (
+            '--no-editable-package -c/--constraints --overrides --excludes '
+            '-b/--build-constraints --extra --no-binary --only-binary '
+            '--index --extra-index-url -f/--find-links '
+            '-P/--upgrade-package --upgrade-group --prerelease-package '
+            '--exclude-newer-package --no-sources-package '
+            '--reinstall-package -C/--config-setting '
+            '--config-settings-package --no-build-isolation-package '
+            '--refresh-package --allow-insecure-host'
+        ),
+        'count': '-q/--quiet -v/--verbose',
+    },
+    'conda': {
+        'flag': (
+            '--override-frozen --dev --use-local -O/--override-channels '
+            '--no-lock --repodata-use-zst --no-repodata-use-zst '
+            '--repodata-use-shards --no-repodata-use-shards '
+            '--strict-channel-priority --no-channel-priority --no-deps '
+            '--no-pin --force-reinstall '
+            '--freeze-installed/--no-update-deps --update-deps '
+            '-S/--satisfied-skip-solve --update-specs --copy '
+            '--no-shortcuts --clobber -C/--use-index-cache -k/--insecure '
+            '--offline -q/--quiet -y/--yes --show-channel-urls'
+        ),
+        'value': (
+            '--environment-specifier/--env-spec --format '
+            '--exclude-newer --solver'
+        ),
+        'multi': '-c/--channel --repodata-fn --experimental --shortcuts-only',
+        'count': '-v/--verbose',
+    },
+    'mamba': {
+        'flag': (
+            '--override-channels --strict-channel-priority '
+            '--no-channel-priority --skip-run-link-scripts '
+            '--run-link-scripts --no-pin --pin --no-py-pin --py-pin --pyc '
+            '--no-pyc --allow-uninstall --no-allow-uninstall '
+            '--allow-downgrade --no-allow-downgrade --allow-softlinks '
+            '--no-allow-softlinks --always-softlink --no-always-softlink '
+            '--always-copy/--copy --no-always-copy --shortcuts '
+            '--no-shortcuts --extra-safety-checks '
+            '--no-extra-safety-checks --verify-artifacts '
+            '--mamba-repodata-parsing --no-mamba-repodata-parsing '
+            '--no-deps --freeze-installed --force-reinstall --no-rc '
+            '--no-env -q/--quiet -y/--yes --offline --use-uv '
+            '--ssl-no-revoke --retry-clean-cache'
+        ),
+        'value': (
+            '--channel-priority --channel-alias --lock-timeout '
+            '--safety-checks --log-level --ssl-verify --cacert-path '
+            '--repodata-ttl'
+        ),
+        'multi': '-c/--channel --trusted-channels --category --rc-file',
+        'count': '-v/--verbose',
+    },
+}
 
-# ======== General Options ========
-pip_general_opts = pip_parser.add_argument_group(title='General Options')
-pip_general_opts.add_argument(
-    '--isolated',
-    action='store_true',
-    help="Run pip in an isolated mode, ignoring environment variables and "
-         "user configuration."
-)
-# verbose and quiet should theoretically be mutally exclusive, but pip
-# itself doesn't seem to implement them as such, so not worth doing so
-# here
-pip_general_opts.add_argument(
-    '-v',
-    '--verbose',
-    action='count',
-    dest='verbosity',
-    help="Give more output. Option is additive, and can be used up to 3 times."
-)
-pip_general_opts.add_argument(
-    '-q',
-    '--quiet',
-    action=SubtractAction,
-    dest='verbosity',
-    help="Give less output. Option is additive, and can be used up to 3 times "
-         "(corresponding to WARNING, ERROR, and CRITICAL logging levels)."
-)
-pip_general_opts.add_argument(
-    '--log',
-    metavar='<path>',
-    help="Path to a verbose appending log."
-)
-pip_general_opts.add_argument(
-    '--no-input',
-    action='store_true',
-    help="Disable prompting for input."
-)
-pip_general_opts.add_argument(
-    '--retries',
-    type=int,
-    metavar='<retries>',
-    help="Maximum number of retries each connection should attempt (default 5 "
-         "times)."
-)
-pip_general_opts.add_argument(
-    '--timeout',
-    type=float,
-    metavar='<sec>',
-    help="Set the socket timeout (default 15 seconds)."
-)
-pip_general_opts.add_argument(
-    '--exists-action',
-    choices=(
-        's',
-        'switch',
-        'i',
-        'ignore',
-        'w',
-        'wipe',
-        'b',
-        'backup',
-        'a',
-        'abort'
+_LOCATION = "davos installs only into the active Project environment"
+_INTERNAL = "davos uses this option internally"
+_SOURCE = "an onion comment names exactly one package"
+_ONLY_DEPS = "the smuggled package itself would not be installed"
+_PLATFORM = "only valid with a different install target"
+
+# (reason, arity, options) rows, in the same notation as `_OPTIONS`
+_RESERVED = {
+    'pip': (
+        (_LOCATION, 'flag', '--user'),
+        (_LOCATION, 'value', '-t/--target --root --prefix --src --python'),
+        (_INTERNAL, 'flag', '--dry-run'),
+        (_INTERNAL, 'value', '--report'),
+        (_ONLY_DEPS, 'flag', '--only-deps'),
+        (_SOURCE, 'value', '-r/--requirement --requirements-from-script '
+                           '--group'),
+        (_PLATFORM, 'value', '--platform --python-version --implementation '
+                             '--abi'),
     ),
-    metavar='<action>',
-    help="Default action when a path already exists: (s)witch, (i)gnore, "
-         "(w)ipe, (b)ackup, (a)bort."
-)
-pip_general_opts.add_argument(
-    '--trusted-host',
-    metavar='<hostname>',
-    help="Mark this host or host:port pair as trusted, even though it does "
-         "not have valid or any HTTPS."
-)
-pip_general_opts.add_argument(
-    '--cert',
-    metavar='<path>',
-    help="Path to alternate CA bundle."
-)
-pip_general_opts.add_argument(
-    '--client-cert',
-    metavar='<path>',
-    help="Path to SSL client certificate, a single file containing the "
-         "private key and the certificate in PEM format."
-)
+    'uv': (
+        (_LOCATION, 'flag', '--system --user'),
+        (_LOCATION, 'value', '-t/--target --prefix -p/--python --directory '
+                             '--project --config-file'),
+        (_INTERNAL, 'flag', '--dry-run --check'),
+        (_INTERNAL, 'value', '--output-format'),
+        (_SOURCE, 'value', '-r/--requirements --group'),
+        (_PLATFORM, 'value', '--python-version --python-platform'),
+    ),
+    'conda': (
+        (_LOCATION, 'value', '-n/--name -p/--prefix --revision'),
+        (_INTERNAL, 'flag', '-d/--dry-run --json --download-only'),
+        (_INTERNAL, 'value', '--console'),
+        (_SOURCE, 'flag', '--update-all/--all --only-deps'),
+        (_SOURCE, 'value', '-f/--file'),
+    ),
+    'mamba': (
+        (_LOCATION, 'value', '-n/--name -p/--prefix -r/--root-prefix '
+                             '--relocate-prefix --revision'),
+        (_INTERNAL, 'flag', '--dry-run --json --download-only'),
+        (_SOURCE, 'flag', '--only-deps'),
+        (_SOURCE, 'value', '-f/--file'),
+        (_PLATFORM, 'value', '--platform'),
+    ),
+}
 
-cache_dir_subgroup = pip_general_opts.add_mutually_exclusive_group()
-cache_dir_subgroup.add_argument(
-    '--cache-dir',
-    metavar='<dir>',
-    help="Store the cache data in <dir>."
-)
-cache_dir_subgroup.add_argument(
-    '--no-cache-dir',
-    action='store_true',
-    help="Disable the cache."
-)
+# per-option argparse keywords where the real tool validates the value
+_VALUE_TYPES = {'--retries': int, '--timeout': float,
+                '--resume-retries': int}
+_VALUE_CHOICES = {
+    '--root-user-action': ('warn', 'ignore'),
+    '--exists-action': ('s', 'switch', 'i', 'ignore', 'w', 'wipe', 'b',
+                        'backup', 'a', 'abort'),
+}
 
-pip_general_opts.add_argument(
-    '--disable-pip-version-check',
-    action='store_true',
-    help="Don't periodically check PyPI to determine whether a new version of "
-         "pip is available for download. Implied with --no-index."
-)
+# options whose values are filesystem paths: resolved for the cache key
+_PATH_OPTIONS = {
+    'pip': ('--constraint --build-constraint --log --cert --client-cert '
+            '--cache-dir'),
+    'uv': ('--cert --cache-dir --constraints --overrides --excludes '
+           '--build-constraints'),
+    'conda': '',
+    'mamba': '--cacert-path --rc-file',
+}
 
-pip_general_opts.add_argument(
-    '--no-color',
-    action='store_true',
-    help="Suppress colored output."
-)
-pip_general_opts.add_argument(
-    '--no-python-version-warning',
-    action='store_true',
-    help="Silence deprecation warnings for upcoming unsupported Pythons."
-)
-pip_general_opts.add_argument(
-    '--use-feature',
-    metavar='<feature>',
-    help="Enable new functionality, that may be backward incompatible."
-)
-pip_general_opts.add_argument(
-    '--use-deprecated',
-    metavar='<feature>',
-    help="Enable deprecated functionality, that will be removed in the future."
-)
+RESERVED_OPTIONS = {
+    installer: {
+        opt: reason
+        for reason, _arity, opts in rows
+        for opt in re.split(r'[/\s]+', opts)
+    }
+    for installer, rows in _RESERVED.items()
+}
+
+
+# `-y/--yes` is accepted but never forwarded (davos always passes it)
+_DROPPED_OPTIONS = {'conda': ('--yes',), 'mamba': ('--yes',)}
+
+
+def _build_parser(installer):
+    """Build the `OnionParser` for `installer` from the option tables."""
+    parser = OnionParser(
+        prog=f'{installer} install',
+        usage=f'{installer} install [options] <requirement specifier> ...',
+        add_help=False,
+        argument_default=SUPPRESS,
+        allow_abbrev=False
+    )
+    parser.path_options = frozenset(_PATH_OPTIONS[installer].split())
+    parser.dropped = frozenset(_DROPPED_OPTIONS.get(installer, ()))
+    install_opts = parser.add_argument_group(title='Install Options')
+    spec_or_editable = install_opts.add_mutually_exclusive_group(required=True)
+    spec_or_editable.add_argument('spec', nargs='?', help=SUPPRESS)
+    if installer in ('pip', 'uv'):
+        spec_or_editable.add_argument(
+            '-e',
+            '--editable',
+            action=EditableAction,
+            default=False,
+            metavar='<path/url>',
+            help='Install a project in editable mode from a local project '
+                 'path or a VCS url.'
+        )
+    for kind, entries in _OPTIONS[installer].items():
+        for entry in entries.split():
+            names = entry.split('/')
+            kwargs = {}
+            if kind == 'flag':
+                kwargs['action'] = 'store_true'
+            elif kind == 'value':
+                kwargs['action'] = 'store'
+                if names[-1] in _VALUE_TYPES:
+                    kwargs['type'] = _VALUE_TYPES[names[-1]]
+                if names[-1] in _VALUE_CHOICES:
+                    kwargs['choices'] = _VALUE_CHOICES[names[-1]]
+            elif kind == 'multi':
+                kwargs['action'] = 'append'
+            elif kind == 'count':
+                kwargs['action'] = 'count'
+            else:
+                kwargs['action'] = SubtractAction
+            if installer == 'pip' and kind in ('count', 'subtract'):
+                kwargs['dest'] = 'verbosity'
+            parser.add_argument(*names, **kwargs)
+            parser.kinds[names[0]] = kind
+    for reason, arity, entries in _RESERVED[installer]:
+        for entry in entries.split():
+            install_opts.add_argument(
+                *entry.split('/'),
+                action=ReservedAction,
+                nargs=0 if arity == 'flag' else None,
+                reason=reason
+            )
+    return parser
+
+
+pip_parser = _build_parser('pip')
+uv_parser = _build_parser('uv')
+conda_parser = _build_parser('conda')
+mamba_parser = _build_parser('mamba')
+
+_PARSERS = {
+    'pip': pip_parser,
+    'uv': uv_parser,
+    'conda': conda_parser,
+    'mamba': mamba_parser
+}
+
+
+def get_parser(installer):
+    """Return the `OnionParser` for `installer` ('pip', 'uv', 'conda', 'mamba')."""
+    try:
+        return _PARSERS[installer]
+    except KeyError:
+        raise OnionParserError(
+            f"Unsupported installer: {installer!r}. Supported installers "
+            f"are: {', '.join(map(repr, _PARSERS))}"
+        ) from None

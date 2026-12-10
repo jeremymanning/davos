@@ -1,0 +1,217 @@
+"""pip, driven through `--python <target>` and `--report -` JSON."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+import tempfile
+from pathlib import Path
+from collections.abc import Mapping, Sequence
+from typing import ClassVar, Final
+
+from packaging.version import InvalidVersion, Version
+
+from davos.core.exceptions import UnsafeTargetError
+from davos.core.installers.base import InstallPlan, Installer, InstallTarget
+from davos.core.onion import InstallerName
+
+__all__ = ["PIP_LOCATION_ENV", "PipInstaller", "location_settings"]
+
+MIN_PIP_VERSION: Final = Version("22.3")  # first pip with the `--python` option
+
+# pip maps every long option to `PIP_<OPTION>`; these would move an install
+# (or add requirements) outside the target environment.
+PIP_LOCATION_ENV: Final[tuple[str, ...]] = (
+    "PIP_TARGET",
+    "PIP_PREFIX",
+    "PIP_ROOT",
+    "PIP_USER",
+    "PIP_SRC",
+    "PIP_PYTHON",
+    "PIP_REQUIREMENT",
+    "PIP_EDITABLE",
+    # `_PIP_RUNNING_IN_SUBPROCESS` makes pip ignore `--python` entirely
+    # (pip/_internal/cli/main_parser.py); the others would stop the install
+    # (`PIP_DRY_RUN`) or collide with davos's own `--report`.
+    "_PIP_RUNNING_IN_SUBPROCESS",
+    "PIP_DRY_RUN",
+    "PIP_REPORT",
+)
+
+
+_version_cache: dict[tuple[str, ...], Version] = {}
+
+# pip configuration keys that move an install (or, `src`, the checkouts of
+# editable VCS requirements) out of the target environment; `user` only
+# when true (pip's own truth values)
+LOCATION_KEYS: Final[frozenset[str]] = frozenset({"target", "prefix", "root", "src", "user"})
+_FALSE_VALUES: Final[frozenset[str]] = frozenset({"0", "false", "f", "no", "n", "off", ""})
+
+
+def _moves_install(key: str, value: str) -> bool:
+    """Whether pip setting `key` (normalized) with `value` moves the install."""
+    if key not in LOCATION_KEYS:
+        return False
+    return key != "user" or value.strip().strip("'\"").lower() not in _FALSE_VALUES
+# `pip config debug` lines: a variant (`env_var:`, `env:`, `global:`, ...),
+# then per file `  <path>, exists: <bool>` and its `    <section>.<key>: <value>`
+_DEBUG_FILE_RE: Final = re.compile(r"  (\S.*), exists: (?:True|False)")
+_DEBUG_SETTING_RE: Final = re.compile(r"    ([^.\s]+)\.([^:\s]+): (.*)")
+_DEBUG_ENV_VAR_RE: Final = re.compile(r"  PIP_(\w+)=(.*)")
+
+
+def location_settings(debug_output: str) -> list[tuple[str, str, str]]:
+    """`(setting, value, where it is set)` per location setting in `pip config debug` output."""
+    found = []
+    source = ""
+    for line in debug_output.splitlines():
+        if not line.startswith(" "):
+            source = ""
+            continue
+        env_var = _DEBUG_ENV_VAR_RE.fullmatch(line)
+        if env_var is not None:
+            key = env_var.group(1).lower().replace("_", "-")
+            if _moves_install(key, env_var.group(2)):
+                found.append((f"PIP_{env_var.group(1)}", env_var.group(2), "environment variable"))
+            continue
+        file_line = _DEBUG_FILE_RE.fullmatch(line)
+        if file_line is not None:
+            source = file_line.group(1)
+            continue
+        setting = _DEBUG_SETTING_RE.fullmatch(line)
+        if setting is not None and source:
+            key = setting.group(2).lower().replace("_", "-")
+            if _moves_install(key, setting.group(3)):
+                found.append((f"{setting.group(1)}.{setting.group(2)}", setting.group(3), source))
+    return found
+
+
+def _pip_command() -> list[str]:
+    from davos import config
+
+    if config.pip_executable_explicit and config.pip_executable is not None:
+        return [config.pip_executable]
+    return [sys.executable, "-m", "pip"]
+
+
+def _parse_pip_version(text: str) -> Version:
+    match = re.match(r"pip (\S+)", text)
+    if match is None:
+        raise ValueError(f"could not read the pip version from {text!r}")
+    try:
+        return Version(match.group(1))
+    except InvalidVersion as e:
+        raise ValueError(f"could not parse the pip version {match.group(1)!r}") from e
+
+
+class PipInstaller(Installer):
+    """pip, run as `pip --python <target python> install ...`."""
+
+    name: ClassVar[InstallerName] = "pip"
+    drop_env: ClassVar[tuple[str, ...]] = PIP_LOCATION_ENV
+
+    def _version(self) -> tuple[Version | None, str]:
+        """(pip's version, "") or (None, why it could not be determined).
+
+        Cached per pip command, so a changed `config.pip_executable` re-probes;
+        failures are not cached (pip may be installed later).
+        """
+        cmd = [*_pip_command(), "--version"]
+        return self._probe_version(cmd, _parse_pip_version, _version_cache)
+
+    def unavailable_reason(self) -> str:
+        version, reason = self._version()
+        if version is None:
+            return f"pip is not usable: {reason}"
+        if version < MIN_PIP_VERSION:
+            return (
+                f"pip {version} is too old: davos needs pip >= {MIN_PIP_VERSION} "
+                "for the `--python` option"
+            )
+        return ""
+
+    def _command(
+        self,
+        requirements: Sequence[str],
+        target: InstallTarget,
+        args: Sequence[str],
+        extra: Sequence[str],
+    ) -> list[str]:
+        from davos import config
+
+        # `--src`: pip checks editable VCS requirements out into
+        # `sys.prefix/src` only in a virtualenv; anywhere else (e.g. a conda
+        # environment) into `<cwd>/src`. Users can't pass `--src` (reserved).
+        return [
+            *_pip_command(),
+            "--python",
+            str(target.python),
+            "install",
+            "--disable-pip-version-check",
+            "--src",
+            str(target.prefix / "src"),
+            *(["--no-input"] if config.noninteractive else []),
+            *args,
+            *extra,
+            "--",
+            *requirements,
+        ]
+
+    def _check_configuration(self, target: InstallTarget) -> None:
+        """Refuse a pip configuration that would install outside `target`.
+
+        pip reads configuration files (and `PIP_CONFIG_FILE`) for every run;
+        `target`, `prefix`, `root`, `src` or a true `user` in any of them
+        would move (part of) the install out of the target environment.
+        `pip config debug` is run exactly as the install would run pip
+        (same pip, `--python`, environment).
+        """
+        cmd = [*_pip_command(), "--python", str(target.python), "config", "debug"]
+        settings = location_settings(self._run(cmd, live=False).stdout)
+        if settings:
+            listed = "; ".join(f"{key} = {value} (in {where})" for key, value, where in settings)
+            raise UnsafeTargetError(
+                f"pip's configuration sets {listed}, so pip would install outside "
+                f"{target.prefix}. davos installs only into it: remove the setting (or "
+                "point PIP_CONFIG_FILE at a configuration without it) and smuggle again."
+            )
+
+    # pip sees the parent's packages (through `_davos_parent.pth`), so it
+    # is never given `pins`
+    def dry_run(
+        self,
+        requirements: Sequence[str],
+        target: InstallTarget,
+        args: Sequence[str],
+        *,
+        pins: Mapping[str, str] | None = None,
+    ) -> InstallPlan:
+        self._check_configuration(target)
+        with tempfile.TemporaryDirectory(prefix="davos-pip-") as tmp:
+            report_file = Path(tmp) / "report.json"
+            extra = ["--dry-run", "--quiet", "--report", str(report_file)]
+            cmd = self._command(requirements, target, args, extra)
+            self._run(cmd, live=False)
+            try:
+                report = json.loads(report_file.read_text(encoding="utf-8"))
+                new = {
+                    item["metadata"]["name"]: item["metadata"]["version"]
+                    for item in report["install"]
+                }
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                version, _ = self._version()
+                raise self._unreadable_output(cmd, "installation report", version, e) from e
+        return self._plan_from_new_versions(new, target)
+
+    def install(
+        self,
+        requirements: Sequence[str],
+        target: InstallTarget,
+        args: Sequence[str],
+        *,
+        live: bool,
+        pins: Mapping[str, str] | None = None,
+    ) -> None:
+        self._check_configuration(target)
+        self._run(self._command(requirements, target, args, []), live=live)

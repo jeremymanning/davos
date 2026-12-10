@@ -4,9 +4,8 @@
 __all__ = ['generate_parser_func']
 
 
-from IPython.core.inputtransformer import assemble_python_lines
-
 from davos import config
+from davos.core.transform import transform_lines
 
 
 def _activate_helper(smuggle_func, parser_func):
@@ -23,7 +22,7 @@ def _activate_helper(smuggle_func, parser_func):
     ----------
     smuggle_func : callable
         Function to be added to the `IPython` user namespace under the
-        name "`smuggle`" (typically, `davos.core.core.smuggle`).
+        name "`smuggle`" (typically, `davos.core.engine.smuggle`).
     parser_func : callable
         Function to be registered as an `IPython` input transformer (for
         `IPython>=7.0.0`, the return value of
@@ -31,7 +30,7 @@ def _activate_helper(smuggle_func, parser_func):
 
     See Also
     --------
-    davos.core.core.smuggle : The `smuggle` function.
+    davos.core.engine.smuggle : The `smuggle` function.
     generate_parser_func : Function that creates the `davos` parser.
     """
     ipy_shell = config._ipython_shell
@@ -59,7 +58,7 @@ def _deactivate_helper(smuggle_func, parser_func):
     smuggle_func : callable
         Function expected to be the value of "`smuggle`" in the
         `IPython` user namespace. Used to confirm that variable should
-        be deleted (typically, `davos.core.core.smuggle`).
+        be deleted (typically, `davos.core.engine.smuggle`).
     parser_func : callable
         Function that should be removed from the set of `IPython` input
         transformers (for `IPython>=7.0.0`, the return value of
@@ -67,7 +66,7 @@ def _deactivate_helper(smuggle_func, parser_func):
 
     See Also
     --------
-    davos.core.core.smuggle : The `smuggle` function.
+    davos.core.engine.smuggle : The `smuggle` function.
     generate_parser_func : Function that creates the `davos` parser.
 
     Notes
@@ -150,8 +149,11 @@ def generate_parser_func(line_parser):
        or interactive shell prompt) and are passed the full input,
        rather being called on each individual line. The `IPython>=7.0.0`
        implementation of the `davos` parser handles this by tokenizing
-       the and assembling logical lines from the full input before
-       passing each to the `line_parser` function. While this adds some
+       the and assembling logical lines from the full input (with
+       `davos.core.transform.transform_lines`, which uses the standard
+       library `tokenize` module and so does not depend on any
+       `IPython` input-transformer internals) before passing each to
+       the `line_parser` function. While this adds some
        additional overhead compared to the `IPython<7.0.0` `davos`
        parser, the difference is functionally de minimis, and in fact
        outweighed by the new parser's ability to skip parsing cells that
@@ -165,55 +167,12 @@ def generate_parser_func(line_parser):
        statement/code block?). In `IPython<7.17`, this will have no
        effect.
     """
-    pyline_assembler = assemble_python_lines()
-
     def full_parser(lines):
         if 'smuggle ' not in ''.join(lines):
             # if cell contains no potential smuggle statements, don't
-            # bother parsing line-by-line
+            # bother tokenizing
             return lines
-
-        parsed_lines = []
-        curr_buff = []
-        for raw_line in lines:
-            # don't include trailing '\n'
-            python_line = pyline_assembler.push(raw_line[:-1])
-            if python_line is None:
-                # currently accumulating multiline logical line
-                curr_buff.append(raw_line)
-                continue
-
-            # pass single-line parser full logical lines -- may be
-            # single physical line or fully accumulated multiline
-            # statement
-            parsed_line = line_parser(python_line)
-            if curr_buff:
-                # logical line consists of multiple physical lines
-                if parsed_line == python_line:
-                    # multiline statement is not a smuggle statement;
-                    # don't combine physical lines in output
-                    parsed_lines.extend(curr_buff)
-                    # last line isn't in curr_buff; add it separately
-                    parsed_lines.append(raw_line)
-                else:
-                    # logical line is a multiline smuggle statement
-                    parsed_lines.append(f'{parsed_line}\n')
-                # reset partially accumulated lines
-                curr_buff.clear()
-            else:
-                # logical line consists of a single physical line
-                parsed_lines.append(f'{parsed_line}\n')
-
-        # .reset() clears pyline_assembler's .buf & .tokenizer for next
-        # cell. Returns ''.join(pyline_assembler.buf) if .buf list is
-        # not empty, otherwise None
-        if pyline_assembler.reset():
-            # Presence of an incomplete logical line after parsing the
-            # last physical line means there's a SyntaxError somewhere.
-            # Include remaining physical lines to let IPython/Python
-            # deal with raising the SyntaxError from the proper location
-            parsed_lines.extend(curr_buff)
-        return parsed_lines
+        return transform_lines(lines, line_parser)
 
     # prevents transformer from being run multiple times when IPython
     # parses partial line to determine whether input is complete

@@ -1,10 +1,15 @@
 from argparse import ArgumentError
 from subprocess import CalledProcessError
-from typing import Literal
+from typing import Final, Literal
+from davos.core.installers.base import PlannedChange
 
 __all__ = list[Literal['DavosError', 'DavosConfigError', 'DavosParserError', 'DavosProjectError', 'InstallerError',
-                       'OnionParserError', 'OnionArgumentError', 'ParserNotImplementedError',
-                       'ProjectNotebookNotFoundError', 'SmugglerError']]
+                       'OnionParserError', 'OnionArgumentError',
+                       'ProjectEnvironmentError', 'ProjectNotebookNotFoundError', 'SmugglerError',
+                       'ImportedPackageConflictError', 'InstallerFallbackWarning', 'InstallerUnavailableError',
+                       'OutsideProjectError', 'OutsideProjectWarning']]
+
+OUTPUT_TAIL_LINES: Final[int]
 
 class DavosError(Exception): ...
 
@@ -21,15 +26,33 @@ class OnionParserError(DavosParserError): ...
 class OnionArgumentError(ArgumentError, OnionParserError):
     def __init__(self, msg: str | None = ..., argument: str | None = ..., onion_txt: str | None = ...) -> None: ...
 
-class ParserNotImplementedError(OnionParserError, NotImplementedError): ...
 
 class DavosProjectError(DavosError): ...
 
 class ProjectNotebookNotFoundError(DavosProjectError, FileNotFoundError): ...
 
+class ProjectEnvironmentError(DavosProjectError): ...
+
 class SmugglerError(DavosError): ...
 
 class TheNightIsDarkAndFullOfErrors(SmugglerError): ...
+
+class UnsafeTargetError(SmugglerError): ...
+
+class OutsideProjectError(SmugglerError): ...
+
+class OutsideProjectWarning(UserWarning): ...
+
+class InstallerUnavailableError(SmugglerError):
+    installer: str
+    reason: str
+    def __init__(self, installer: str, reason: str, msg: str | None = ...) -> None: ...
+
+class ImportedPackageConflictError(SmugglerError):
+    conflicts: tuple[PlannedChange, ...]
+    def __init__(self, msg: str, conflicts: tuple[PlannedChange, ...]) -> None: ...
+
+class InstallerFallbackWarning(UserWarning): ...
 
 class InstallerError(SmugglerError, CalledProcessError):
     show_output: bool
@@ -38,3 +61,5 @@ class InstallerError(SmugglerError, CalledProcessError):
     def __init__(self, returncode: int, cmd: str, output: str | None = ..., stderr: str | None = ...,
                  show_output: bool | None = ...) -> None: ...
     def __str__(self) -> str: ...
+
+def _tail(text: str) -> str: ...

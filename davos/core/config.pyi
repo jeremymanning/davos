@@ -1,15 +1,13 @@
-from collections.abc import Callable, Iterable
 from pathlib import PosixPath
 from pprint import PrettyPrinter
 from typing import ClassVar, Generic, Literal, NoReturn, Protocol, Type, TypeVar
 from google.colab._shell import Shell    # type: ignore
-from IPython.core.interactiveshell import InteractiveShell    # type: ignore
+from IPython.core.interactiveshell import InteractiveShell
 from davos.core.project import AbstractProject, ConcreteProject
 
 __all__ = list[Literal['DavosConfig']]
 
-_Environment = Literal['Colaboratory', 'IPython<7.0', 'IPython>=7.0', 'Python']
-_I= TypeVar('_I', bound=Iterable)
+_Environment = Literal['Colaboratory', 'IPython>=7.0', 'Python']
 _DC = TypeVar('_DC', bound=DavosConfig)
 IpythonShell = InteractiveShell | Shell
 
@@ -20,32 +18,29 @@ class _IpyShowSyntaxErrorPost7(Protocol):
     def __call__(self, filename: str | None = ..., running_compile_code: bool = ...) -> None: ...
 
 class SingletonConfig(type, Generic[_DC]):
-    # ignoring an overly strict mypy check that doesn't account for this
-    # use case. see https://github.com/python/mypy/issues/5144
-    __instance: ClassVar[_DC | None]    # type: ignore[misc]
+    __instance: ClassVar[_DC | None]
     def __call__(cls: Type[_DC], *args: object, **kwargs: object) -> _DC: ...    # type: ignore[misc]
 
 class DavosConfig(metaclass=SingletonConfig):
     _active: bool
+    _allow_outside_project: bool
+    _outside_project_consent: bool | None
     _auto_rerun: bool
-    _conda_avail: bool | None
-    _conda_env: str | None
-    _conda_envs_dirs: dict[str, str] | None
+    _bubbles: bool
     _confirm_install: bool
-    _default_pip_executable: str
+    _default_pip_executable: str | None
     _environment: _Environment
     _ipy_showsyntaxerror_orig: _IpyShowSyntaxErrorPre7 | _IpyShowSyntaxErrorPost7 | None
     _ipython_shell: IpythonShell | None
     _jupyter_interface: Literal['notebook', 'lab']
     _noninteractive: bool
-    _pip_executable: str
+    _pip_executable: str | None
+    _pip_executable_explicit: bool
     _project: AbstractProject | ConcreteProject | None
     _repr_formatter: PrettyPrinter
     _smuggled: dict[str, str]
     _stdlib_modules: frozenset[str]
     _suppress_stdout: bool
-    @staticmethod
-    def __mock_sorted(__iterable: _I, key: Callable | None = ..., reverse: bool = ...) -> _I: ...
     def __init__(self) -> None: ...
     def __repr__(self) -> str: ...
     @property
@@ -57,17 +52,13 @@ class DavosConfig(metaclass=SingletonConfig):
     @auto_rerun.setter
     def auto_rerun(self, value: bool) -> None: ...
     @property
+    def bubbles(self) -> bool: ...
+    @bubbles.setter
+    def bubbles(self, value: bool) -> None: ...
+    @property
     def conda_avail(self) -> bool: ...
     @conda_avail.setter
     def conda_avail(self, _: object) -> NoReturn: ...
-    @property
-    def conda_env(self) -> str | None: ...
-    @conda_env.setter
-    def conda_env(self, new_env: str) -> None: ...
-    @property
-    def conda_envs_dirs(self) -> dict[str, str] | None: ...
-    @conda_envs_dirs.setter
-    def conda_envs_dirs(self, _: object) -> NoReturn: ...
     @property
     def confirm_install(self) -> bool: ...
     @confirm_install.setter
@@ -85,11 +76,17 @@ class DavosConfig(metaclass=SingletonConfig):
     @noninteractive.setter
     def noninteractive(self, value: bool) -> None: ...
     @property
-    def pip_executable(self) -> str: ...
+    def pip_executable(self) -> str | None: ...
     @pip_executable.setter
     def pip_executable(self, exe_path: PosixPath | str) -> None: ...
     @property
-    def project(self) -> AbstractProject | ConcreteProject: ...
+    def pip_executable_explicit(self) -> bool: ...
+    @property
+    def allow_outside_project(self) -> bool: ...
+    @allow_outside_project.setter
+    def allow_outside_project(self, value: bool) -> None: ...
+    @property
+    def project(self) -> ConcreteProject | None: ...
     @project.setter
     def project(self, proj: AbstractProject | ConcreteProject | PosixPath | str | None) -> None: ...
     @property
@@ -100,8 +97,7 @@ class DavosConfig(metaclass=SingletonConfig):
     def suppress_stdout(self) -> bool: ...
     @suppress_stdout.setter
     def suppress_stdout(self, value: bool) -> None: ...
-    def _find_default_pip_executable(self) -> str: ...
+    def _find_default_pip_executable(self) -> str | None: ...
 
 def _block_greedy_ipython_completer() -> None: ...
 def _get_jupyter_interface() -> Literal['notebook', 'lab']: ...
-def _get_stdlib_modules() -> frozenset[str]: ...

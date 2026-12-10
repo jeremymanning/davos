@@ -1,26 +1,36 @@
 """davos-specific exception classes."""
 
 
+from __future__ import annotations
+
+
 __all__ = [
     'DavosError',
     'DavosConfigError',
     'DavosParserError',
     'OnionParserError',
     'OnionArgumentError',
-    'ParserNotImplementedError',
     'DavosProjectError',
+    'ProjectEnvironmentError',
     'ProjectNotebookNotFoundError',
     'SmugglerError',
+    'ImportedPackageConflictError',
+    'InstallerFallbackWarning',
+    'InstallerUnavailableError',
+    'OutsideProjectError',
+    'OutsideProjectWarning',
     'InstallerError'
 ]
 
 
 from argparse import ArgumentError
-from shutil import get_terminal_size
 from subprocess import CalledProcessError
-from textwrap import fill, indent
+from textwrap import indent
+from typing import TYPE_CHECKING
 
-import IPython
+if TYPE_CHECKING:
+    # (only for annotations: `installers.base` imports this module)
+    from davos.core.installers.base import PlannedChange
 
 
 class DavosError(Exception):
@@ -65,8 +75,8 @@ class DavosParserError(SyntaxError, DavosError):
     def __init__(
             self,
             msg=None,
-            target_text=None,
-            target_offset=1
+            target_text=None,    # pylint: disable=unused-argument
+            target_offset=1    # pylint: disable=unused-argument
     ):
         """
         Parameters
@@ -85,32 +95,12 @@ class DavosParserError(SyntaxError, DavosError):
             `target_text` where the error occurred. Defaults to `1` (the
             first character in `target_text`).
         """
-        if target_text is None or IPython.version_info[0] >= 7:
-            # flot is a 4-tuple of (filename, lineno, offset, text)
-            # passed to the SyntaxError constructor.
-            flot = (None, None, None, None)
-        else:
-            from davos import config
-            xform_manager = config.ipython_shell.input_transformer_manager
-            # number of "real" lines in the current cell before the
-            # start of the current "chunk" (potentially multi-line
-            # python statement) being parsed
-            n_prev_lines = len(xform_manager.source.splitlines())
-            all_cell_lines = xform_manager.source_raw.splitlines()
-            # remaining cell lines starting with the beginning of the
-            # current "chunk" (no way to isolate just the current chunk)
-            rest_cell_lines = all_cell_lines[n_prev_lines:]
-            for ix, line in enumerate(rest_cell_lines, start=1):
-                if target_text in line:
-                    lineno = n_prev_lines + ix
-                    offset = line.index(target_text) + target_offset
-                    break
-            else:
-                offset = None
-                lineno = None
-            # leave lineno as None so IPython will fill it in as
-            # "<ipython-input-...>"
-            flot = (None, lineno, offset, target_text)
+        # IPython >= 7 (the supported floor) fills in the location
+        # itself, so `target_text` and `target_offset` are accepted for
+        # API compatibility but unused. `flot` is a 4-tuple of
+        # (filename, lineno, offset, text) passed to the SyntaxError
+        # constructor.
+        flot = (None, None, None, None)
         super().__init__(msg, flot)
 
 
@@ -176,19 +166,6 @@ class OnionArgumentError(ArgumentError, OnionParserError):
         self.argument_name = argument
 
 
-class ParserNotImplementedError(OnionParserError, NotImplementedError):
-    """
-    Class for errors related to yet-to-be-implemented onion parsers.
-
-    This exception is an onion comment-specific subclass of the built-in
-    `NotImplementedError` that also inherits from `OnionParserError`,
-    allowing it to be raised during IPython's pre-execution phase (due
-    to inheriting from `DavosParserError`). This error is specifically
-    raised when a user specifies an installer program (via an onion
-    comment) whose command line parser has not yet been added to `davos`
-    """
-
-
 class DavosProjectError(DavosError):
     """Base class for errors related to `davos.Project` objects."""
 
@@ -197,12 +174,77 @@ class ProjectNotebookNotFoundError(DavosProjectError, FileNotFoundError):
     """Class for errors related to projects missing associated notebooks."""
 
 
+class ProjectEnvironmentError(DavosProjectError):
+    """
+    A Project's environment can't be created or used.
+
+    Raised, e.g., when `DAVOS_HOME` is not a writable directory, when
+    creating the environment fails, or when the environment was created
+    by a different Python minor version than the running interpreter.
+    """
+
+
 class SmugglerError(DavosError):
     """Base class for errors raised during the smuggle phase."""
 
 
 class TheNightIsDarkAndFullOfErrors(SmugglerError):
     """A little Easter egg for anyone who tries to `smuggle davos`."""
+
+
+class UnsafeTargetError(SmugglerError):
+    """An install target davos refuses to touch (e.g. a conda base environment)."""
+
+
+class OutsideProjectError(SmugglerError):
+    """Packages may not be installed outside a Project without the user's consent."""
+
+
+class OutsideProjectWarning(UserWarning):
+    """davos Projects are turned off: installs would change the running environment."""
+
+
+class InstallerUnavailableError(SmugglerError):
+    """
+    No installer that can install a smuggled package is usable here.
+
+    Attributes
+    ----------
+    installer : str
+        The installer the onion comment asked for.
+    reason : str
+        Why it is not usable here (the message also covers any
+        fallback installers that were tried).
+    """
+
+    def __init__(self, installer, reason, msg=None):
+        self.installer = installer
+        self.reason = reason
+        super().__init__(reason if msg is None else msg)
+
+
+class ImportedPackageConflictError(SmugglerError):
+    """
+    Smuggling would change a package that is already imported.
+
+    An imported package can't be replaced in a running interpreter, so
+    nothing is installed.
+
+    Attributes
+    ----------
+    conflicts : tuple of davos.core.installers.base.PlannedChange
+        Each imported distribution, with the version that is loaded
+        (`old_version`) and the version smuggling would give it
+        (`new_version`).
+    """
+
+    def __init__(self, msg, conflicts):
+        self.conflicts: tuple[PlannedChange, ...] = tuple(conflicts)
+        super().__init__(msg)
+
+
+class InstallerFallbackWarning(UserWarning):
+    """The requested installer is not usable, so another one installs the package."""
 
 
 class InstallerError(SmugglerError, CalledProcessError):
@@ -287,11 +329,21 @@ class InstallerError(SmugglerError, CalledProcessError):
         msg = super().__str__()
         if self.show_output and (self.output or self.stderr):
             msg = f"{msg} See below for details."
-            textwidth = min(get_terminal_size().columns, 85)
             if self.output:
-                text = fill(self.output, textwidth, replace_whitespace=False)
-                msg = f"{msg}\n\nstdout:\n{indent(text, '    ')}"
+                msg = f"{msg}\n\nstdout:\n{indent(_tail(self.output), '    ')}"
             if self.stderr:
-                text = fill(self.stderr, textwidth, replace_whitespace=False)
-                msg = f"{msg}\n\nstderr:\n{indent(text, '    ')}"
+                msg = f"{msg}\n\nstderr:\n{indent(_tail(self.stderr), '    ')}"
         return msg
+
+
+#: lines of a failed command's stdout/stderr shown in an `InstallerError`
+OUTPUT_TAIL_LINES = 30
+
+
+def _tail(text):
+    """The last `OUTPUT_TAIL_LINES` lines of `text`, unwrapped (the reason is usually last)."""
+    lines = text.rstrip().splitlines()
+    if len(lines) <= OUTPUT_TAIL_LINES:
+        return '\n'.join(lines)
+    skipped = len(lines) - OUTPUT_TAIL_LINES
+    return '\n'.join([f'[... {skipped} earlier lines ...]', *lines[-OUTPUT_TAIL_LINES:]])

@@ -2,6 +2,7 @@ from pathlib import PosixPath
 from types import ModuleType
 from typing import Final, Literal
 from davos.core.config import DavosConfig
+from davos.core.engine import smuggle as smuggle
 from davos.core.project import AbstractProject, ConcreteProject
 
 __all__ = list[Literal['DAVOS_CONFIG_DIR', 'DAVOS_PROJECT_DIR', 'config', 'configure', 'get_project', 'Project',
@@ -15,7 +16,8 @@ class ConfigProxyModule(ModuleType, DavosConfig):
     @property
     def all_projects(self) -> list[AbstractProject | ConcreteProject]: ...
 
-def configure(*, active: bool = ..., auto_rerun: bool = ..., confirm_install: bool = ..., noninteractive: bool = ...,
+def configure(*, active: bool = ..., allow_outside_project: bool = ..., auto_rerun: bool = ..., bubbles: bool = ...,
+              confirm_install: bool = ..., noninteractive: bool = ...,
               pip_executable: PosixPath | str = ..., project: ConcreteProject | PosixPath | str | None = ...,
               suppress_stdout: bool = ...) -> None: ...
 def require_pip(version_spec: str, warn: bool | None = ..., extra_msg: str | None = ...,

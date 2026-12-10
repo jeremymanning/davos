@@ -19,9 +19,6 @@ davos.egg-info/
 # Mypy daemon status file
 .dmypy.json
 
-# Firefox WebDriver & log file for tests
-geckodriver
-**/geckodriver.log
 
 # scripts & notebooks for scratch/debugging
 scratch/
@@ -39,3 +36,14 @@ paper/**/*.synctex.gz
 paper/figs/*.ai
 paper/main.fdb_latexmk
 paper/main.fls
+.venv*/
+.opencode/
+.specify/
+expand-support/
+specs/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# agent working files (subagent briefs and reports)
+.superpowers/

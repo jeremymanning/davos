@@ -1,0 +1,460 @@
+"""The engine pipeline behind `davos.smuggle()`: real installs into real Projects."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from importlib import metadata
+from pathlib import Path
+
+import pytest
+
+from davos.core.engine import _check_landed, find_conflicts, is_satisfied
+from davos.core.exceptions import TheNightIsDarkAndFullOfErrors, UnsafeTargetError
+from davos.core.installers import get_installer
+from davos.core.installers.base import InstallPlan, PlannedChange
+from davos.core.onion import Onion
+
+from .helpers import REPO, git_project, parent_version
+
+
+def test_function_installs_into_script_project(run_script, tmp_path):
+    r = run_script("import davos\nm = davos.smuggle('tabulate', 'pip: tabulate==0.9.0')\n"
+                   "print(m.__version__); print(m.__file__); print(davos.config.project.name)")
+    version, file, name = r.stdout.strip().splitlines()[-3:]
+    assert version == "0.9.0" and file.startswith(str(tmp_path / "davos-home" / "projects"))
+    assert name == str((tmp_path / "script.py").resolve())
+
+
+def test_running_environment_untouched(run_script):
+    before = parent_version("tqdm")
+    assert run_script("import davos\ndavos.smuggle('tqdm', 'pip: tqdm==4.66.4')").returncode == 0
+    assert parent_version("tqdm") == before
+
+
+def test_second_run_installs_nothing(run_script):
+    code = "import davos\ndavos.smuggle('tabulate', 'pip: tabulate==0.9.0')"
+    assert "Successfully installed tabulate-0.9.0" in run_script(code).stdout
+    assert "Successfully installed" not in run_script(code).stdout
+
+
+def test_conflict_with_imported_package(run_script):
+    r = run_script("import tqdm, davos\nfrom davos.core.exceptions import ImportedPackageConflictError\n"
+                   "try:\n    davos.smuggle('tqdm', 'pip: tqdm==4.66.4')\n"
+                   "except ImportedPackageConflictError as e:\n    print('CONFLICT', e.conflicts[0])\n"
+                   "p = davos.config.project\nprint(dict(p.installed_packages).get('tqdm') if p.env_exists() else None)")
+    v = metadata.version("tqdm")
+    assert f"CONFLICT PlannedChange(name='tqdm', old_version='{v}', new_version='4.66.4')" in r.stdout
+    assert r.stdout.strip().splitlines()[-1] == "None"
+
+
+@pytest.mark.parametrize(
+    ("code", "advice"),
+    [
+        # imported after davos: smuggling first is possible
+        ("import davos\nimport tqdm\nname, onion = 'tqdm', 'pip: tqdm==4.66.4'\n",
+         "Restart the interpreter, or smuggle this before importing tqdm."),
+        # imported by davos itself while `import davos` ran
+        ("import davos\nname, onion = 'packaging', 'pip: packaging==24.0'\n",
+         "packaging was imported before davos was (by davos itself, IPython, or code that ran first), "
+         "so it can't be smuggled before importing packaging: change packaging in the environment that "
+         "runs this code."),
+    ],
+)
+def test_conflict_message_advice(run_script, code, advice):
+    r = run_script(code + "from davos.core.exceptions import ImportedPackageConflictError\n"
+                   "try:\n    davos.smuggle(name, onion)\n"
+                   "except ImportedPackageConflictError as e:\n    print('MESSAGE', e)\n")
+    assert r.returncode == 0, r.stderr
+    assert "MESSAGE" in r.stdout and advice in r.stdout, r.stdout
+    other = "smuggle this before importing" if "Restart" not in advice else "was imported before davos was"
+    assert other not in r.stdout
+
+
+def test_find_conflicts_same_version_is_not_conflict():
+    import tqdm  # noqa: F401  (loaded in this process at the kernel-requirements version)
+    v = metadata.version("tqdm")
+    assert find_conflicts(InstallPlan((PlannedChange("tqdm", None, v),))) == ()
+    assert find_conflicts(InstallPlan((PlannedChange("tqdm", v, "4.66.4"),))) == (PlannedChange("tqdm", v, "4.66.4"),)
+
+
+def test_bare_smuggle_does_not_overwrite_cache_key(run_script):
+    r = run_script("import davos\ndavos.smuggle('tabulate', 'pip: tabulate==0.9.0')\ndavos.smuggle('tabulate')\n"
+                   "print(davos.config.smuggled['tabulate'])")
+    assert r.stdout.strip().splitlines()[-1] == "pip;tabulate==0.9.0"
+
+
+def test_is_satisfied_cases():
+    v = metadata.version("tqdm")
+    assert is_satisfied(Onion.bare("os"))                                       # stdlib
+    assert is_satisfied(Onion.parse(f"pip: tqdm=={v}"))                         # matching version
+    assert not is_satisfied(Onion.parse("pip: tqdm==0.0.1"))                    # non-matching version
+    for opt in ("--force-reinstall", "--ignore-installed", "--upgrade"):
+        assert not is_satisfied(Onion.parse(f"pip: {opt} tqdm=={v}"))           # force options
+    assert not is_satisfied(Onion.parse("pip: git+https://github.com/ContextLab/davos.git#egg=davos"))   # VCS never satisfied
+
+
+def test_editable_install_is_importable(run_script, tmp_path):
+    src = tmp_path / "src"; (src / "davos_editable_probe").mkdir(parents=True)
+    (src / "davos_editable_probe" / "__init__.py").write_text("VALUE = 7\n")
+    (src / "pyproject.toml").write_text('[project]\nname = "davos-editable-probe"\nversion = "0.1"\n'
+                                        '[build-system]\nrequires = ["setuptools>=77"]\nbuild-backend = "setuptools.build_meta"\n')
+    r = run_script(f"import davos\nm = davos.smuggle('davos_editable_probe', 'pip: -e {src}')\nprint(m.VALUE)")
+    assert r.stdout.strip().splitlines()[-1] == "7"                              # needs refresh_site() after install (F11a)
+
+
+def test_cache_hit_skips_resolution(run_script):
+    r = run_script("import shutil, davos\ndavos.smuggle('tabulate', 'pip: tabulate==0.9.0 -v')\n"
+                   "shutil.rmtree(davos.config.project.env_dir)\n"
+                   "davos.smuggle('tabulate', 'pip: --verbose tabulate==0.9.0')\n"
+                   "print(davos.config.project.env_exists(), davos.config.smuggled['tabulate'])")
+    assert r.stdout.strip().splitlines()[-1] == "False pip;tabulate==0.9.0;--verbose"
+
+
+def test_dist_name_differs_from_import_name(run_script):
+    # 2.8.2 differs from the python-dateutil that jupyter_client pulls into .venv, so run 1 must install
+    code = "import davos\nprint(davos.smuggle('dateutil', 'pip: python-dateutil==2.8.2').__name__)"
+    first = run_script(code)
+    assert "Successfully installed" in first.stdout and first.stdout.strip().endswith("dateutil")
+    assert "Successfully installed" not in run_script(code).stdout
+
+
+def test_onion_with_quotes_extras_and_operators(scratch_venv, run_script):
+    # scratch_venv has no wcwidth (the .venv has it via IPython), so the extra must land in the Project
+    r = run_script("import davos\nm = davos.smuggle('tabulate', \"pip: 'tabulate[widechars]>=0.8,<0.10'\")\n"
+                   "print(m.__version__, [n for n, _ in davos.config.project.installed_packages])", python=scratch_venv)
+    assert r.stdout.strip().splitlines()[-1] == "0.9.0 ['tabulate', 'wcwidth']"
+
+
+def test_fallback_pip_to_uv_without_pip(uv_exe, plain_venv, run_script):
+    r = run_script("import davos\nprint(davos.smuggle('tabulate', 'pip: tabulate==0.9.0').__version__)", python=plain_venv)
+    assert r.stdout.strip().endswith("0.9.0") and "InstallerFallbackWarning" in r.stderr
+
+
+def test_fallback_refused_when_options_present(plain_venv, run_script):
+    r = run_script("import davos\ndavos.smuggle('tabulate', 'pip: --no-deps tabulate==0.9.0')", python=plain_venv)
+    assert "InstallerUnavailableError" in r.stderr and "--no-deps" in r.stderr
+
+
+def test_no_installer_available(plain_venv, run_script):
+    r = run_script("import davos\ndavos.smuggle('tabulate')", python=plain_venv, env={"PATH": ""})
+    assert "InstallerUnavailableError" in r.stderr and "pip" in r.stderr and "uv" in r.stderr
+
+
+def test_install_with_unusable_home_raises(run_script, tmp_path):
+    bad = tmp_path / "f"; bad.write_text("")
+    r = run_script("import davos\ndavos.smuggle('tabulate', 'pip: tabulate==0.9.0')", env={"DAVOS_HOME": str(bad)})
+    assert "ProjectEnvironmentError" in r.stderr and str(bad) in r.stderr
+
+
+def test_projects_off_install_after_opt_in(scratch_venv, run_script):
+    r = run_script("import davos\ndavos.config.allow_outside_project = True\ndavos.project = None\n"
+                   "print(davos.smuggle('tabulate', 'pip: tabulate==0.9.0').__file__)", python=scratch_venv)
+    assert r.stdout.strip().splitlines()[-1].startswith(str(Path(scratch_venv).parents[1]))
+
+
+def test_submodule_and_top_level():
+    import os, davos
+    assert davos.smuggle("os.path") is os.path and davos.smuggle("os.path", top_level=True) is os
+
+
+def test_smuggle_davos_raises():
+    import davos
+    with pytest.raises(TheNightIsDarkAndFullOfErrors):
+        davos.smuggle("davos")
+
+
+def test_bubbles_setting_exists_and_is_inert(run_script):
+    r = run_script("import davos\ndavos.config.bubbles = False\nprint(davos.config.bubbles, type(davos.core.loaders.get_loader()).__name__)")
+    assert r.stdout.strip() == "False UnbubbledLoader"
+
+
+# ---------------------------------------------------------------------------
+# carried from earlier task reviews
+# ---------------------------------------------------------------------------
+
+
+def test_uv_reinstall_of_imported_dependency_is_not_a_conflict(uv_exe, run_script):
+    # uv does not see the parent environment through `_davos_parent.pth`, so its
+    # plan for python-dateutil also lists six at the parent's (already imported)
+    # version; that reinstall must not count as a conflict
+    six_version = metadata.version("six")
+    r = run_script("import six, davos\n"
+                   "m = davos.smuggle('dateutil', 'uv: python-dateutil==2.8.2')\n"
+                   "from importlib import metadata\n"
+                   "print(metadata.version('python-dateutil'), six.__version__, m.__file__)")
+    assert r.returncode == 0, r.stderr
+    version, six_loaded, file = r.stdout.strip().splitlines()[-1].split()
+    assert (version, six_loaded) == ("2.8.2", six_version)
+    assert "davos-home" in file
+
+
+def test_failed_dry_run_reports_the_installers_reason(run_script):
+    r = run_script("import davos\ndavos.smuggle('tabulate', 'pip: tabulate==0.0.0.999')")
+    assert r.returncode != 0
+    assert "InstallerError" in r.stderr
+    assert "No matching distribution found for tabulate==0.0.0.999" in r.stderr
+
+
+def test_failed_uv_dry_run_reports_the_installers_reason(uv_exe, run_script):
+    r = run_script("import davos\ndavos.smuggle('tabulate', 'uv: tabulate==0.0.0.999')")
+    assert r.returncode != 0
+    assert "InstallerError" in r.stderr
+    assert "tabulate==0.0.0.999" in r.stderr and "unsatisfiable" in r.stderr
+
+
+def test_pip_config_that_installs_outside_the_project_is_refused_first(run_script, tmp_path):
+    # `target` in a pip configuration file (not an environment variable davos
+    # can drop) would move the install out of the Project: refused before
+    # pip writes anything
+    outside = tmp_path / "outside"
+    conf = tmp_path / "pip.conf"
+    conf.write_text(f"[install]\ntarget = {outside}\n")
+    r = run_script("import davos\ntry:\n    davos.smuggle('tabulate', 'pip: tabulate==0.9.0')\n"
+                   "finally:\n    p = davos.config.project\n"
+                   "    print(dict(p.installed_packages).get('tabulate') if p.env_exists() else None)\n",
+                   env={"PIP_CONFIG_FILE": str(conf)})
+    assert "UnsafeTargetError" in r.stderr and f"install.target = {outside}" in r.stderr and str(conf) in r.stderr
+    assert r.stdout.strip().splitlines()[-1] == "None"
+    assert not outside.exists()
+
+
+def test_check_landed_names_what_is_missing(venv_target):
+    # the backstop after every install, on a real environment
+    pip = get_installer("pip")
+    pip.install(["tabulate==0.9.0"], venv_target, (), live=False)
+    _check_landed(pip, InstallPlan((PlannedChange("tabulate", None, "0.9.0"),)), venv_target)
+    _check_landed(pip, InstallPlan((PlannedChange("tabulate", None, None),)), venv_target)  # presence only
+    with pytest.raises(UnsafeTargetError) as exc:
+        _check_landed(pip, InstallPlan((PlannedChange("tabulate", None, "0.8.10"),
+                                        PlannedChange("wcwidth", None, None))), venv_target)
+    assert "tabulate 0.8.10, wcwidth is not installed" in str(exc.value)
+
+
+def _local_project(root: Path, name: str) -> Path:
+    src = root / f"{name}-src"
+    (src / name).mkdir(parents=True)
+    (src / name / "__init__.py").write_text("VALUE = 7\n")
+    (src / "pyproject.toml").write_text(f'[project]\nname = "{name.replace("_", "-")}"\nversion = "0.1"\n'
+                                        '[build-system]\nrequires = ["setuptools>=77"]\n'
+                                        'build-backend = "setuptools.build_meta"\n')
+    return src
+
+
+def test_uv_editable_install_is_importable(uv_exe, run_script, tmp_path):
+    # uv's dry run has no version for an editable requirement
+    src = _local_project(tmp_path, "davos_uv_editable_probe")
+    r = run_script(f"import davos\nm = davos.smuggle('davos_uv_editable_probe', 'uv: -e {src}')\n"
+                   "print(m.VALUE, m.__file__)")
+    assert r.returncode == 0, r.stderr
+    value, file = r.stdout.strip().splitlines()[-1].split()
+    assert value == "7" and file == str(src / "davos_uv_editable_probe" / "__init__.py")
+
+
+def test_uv_local_path_install_is_importable(uv_exe, run_script, tmp_path):
+    # ... nor for a local path
+    src = _local_project(tmp_path, "davos_uv_path_probe")
+    r = run_script(f"import davos\nm = davos.smuggle('davos_uv_path_probe', 'uv: {src}')\n"
+                   "print(m.VALUE, m.__file__)")
+    assert r.returncode == 0, r.stderr
+    value, file = r.stdout.strip().splitlines()[-1].split()
+    assert value == "7" and file.startswith(str(tmp_path / "davos-home" / "projects"))
+
+
+def test_unknown_new_version_of_imported_package_is_a_conflict():
+    import tqdm  # noqa: F401
+    v = metadata.version("tqdm")
+    assert find_conflicts(InstallPlan((PlannedChange("tqdm", v, None),))) == (PlannedChange("tqdm", v, None),)
+    assert find_conflicts(InstallPlan((PlannedChange("davos-not-imported-probe", None, None),))) == ()
+
+
+def test_namespace_package_counts_only_where_the_dist_is_installed(run_script, tmp_path):
+    # `nspkg` is a namespace package imported from dir1 (dist nsa 1.0). nsc's
+    # metadata (dir3) also claims `nspkg`, but no portion of the imported
+    # namespace comes from dir3, so changing nsc changes nothing imported.
+    portion = tmp_path / "dir1" / "nspkg"
+    portion.mkdir(parents=True)
+    (portion / "a.py").write_text("")
+    for root, dist in ((tmp_path / "dir1", "nsa"), (tmp_path / "dir3", "nsc")):
+        info = root / f"{dist}-1.0.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {dist}\nVersion: 1.0\n")
+        (info / "top_level.txt").write_text("nspkg\n")
+    r = run_script(f"import sys\nsys.path[:0] = [{str(tmp_path / 'dir1')!r}, {str(tmp_path / 'dir3')!r}]\n"
+                   "import nspkg.a\n"
+                   "from davos.core.engine import find_conflicts\n"
+                   "from davos.core.installers.base import InstallPlan, PlannedChange\n"
+                   "print(find_conflicts(InstallPlan((PlannedChange('nsc', None, '2.0'),))))\n"
+                   "print(find_conflicts(InstallPlan((PlannedChange('nsa', '1.0', '2.0'),))))")
+    assert r.stdout.strip().splitlines()[-2:] == [
+        "()", "(PlannedChange(name='nsa', old_version='1.0', new_version='2.0'),)"], r.stderr
+
+
+# ---------------------------------------------------------------------------
+# Task 12 fix round 1
+# ---------------------------------------------------------------------------
+
+
+def test_check_landed_ignores_parent_visible_packages(venv_target, tmp_path):
+    # a package the target only sees through `_davos_parent.pth` (as pip's
+    # `user = true` would leave it in the user site) was not installed into it
+    parent = tmp_path / "parent-site"
+    info = parent / "fake_a-1.0.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: fake-a\nVersion: 1.0\n")
+    (venv_target.site_packages / "_davos_parent.pth").write_text(f"{parent}\n")
+    pip = get_installer("pip")
+    with pytest.raises(UnsafeTargetError, match="fake-a 1.0 is not installed"):
+        _check_landed(pip, InstallPlan((PlannedChange("fake-a", None, "1.0"),)), venv_target)
+    with pytest.raises(UnsafeTargetError, match="fake-a is not installed"):
+        _check_landed(pip, InstallPlan((PlannedChange("fake-a", None, None),)), venv_target)
+
+
+@pytest.fixture(scope="module")
+def conda_davos_python(tmp_path_factory, conda_exe):
+    """A conda-forge Python 3.11 (with pip and msgpack-python) that has davos installed."""
+    prefix = tmp_path_factory.mktemp("conda-davos") / "env"
+    subprocess.run([str(conda_exe), "create", "--prefix", str(prefix), "--yes", "--quiet", "--override-channels",
+                    "--channel", "conda-forge", "python=3.11", "pip", "msgpack-python"],
+                   check=True, capture_output=True, text=True)
+    python = prefix / ("python.exe" if os.name == "nt" else "bin/python")
+    subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", str(REPO)],
+                   check=True, capture_output=True, text=True)
+    return python
+
+
+def test_pip_user_config_refused_in_conda_project(conda_davos_python, run_script, tmp_path):
+    # a conda Project (unlike a venv) lets pip install with `--user`: `user =
+    # true` in pip's configuration must be refused before anything is written
+    userbase = tmp_path / "userbase"
+    conf = tmp_path / "pip.conf"
+    conf.write_text("[install]\nuser = true\n")
+    r = run_script("import davos\ntry:\n    davos.smuggle('tabulate', 'pip: tabulate==0.9.0')\n"
+                   "finally:\n    p = davos.config.project\n"
+                   "    print(p.kind, dict(p.installed_packages).get('tabulate') if p.env_exists() else None)\n",
+                   python=conda_davos_python,
+                   env={"PIP_CONFIG_FILE": str(conf), "PYTHONUSERBASE": str(userbase)})
+    assert "UnsafeTargetError" in r.stderr and "install.user = true" in r.stderr and str(conf) in r.stderr
+    assert r.stdout.strip().splitlines()[-1] == "conda None"
+    assert not userbase.exists()
+
+
+def test_editable_vcs_checkout_stays_in_conda_project(conda_davos_python, run_script, tmp_path):
+    # outside a virtualenv pip checks editable VCS requirements out into
+    # `<cwd>/src`: in a conda Project the checkout must stay in the Project
+    repo = git_project(tmp_path, "davos_vcs_probe")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    r = run_script("import davos\n"
+                   f"m = davos.smuggle('davos_vcs_probe', 'pip: -e git+{repo.as_uri()}#egg=davos-vcs-probe')\n"
+                   "p = davos.config.project\nprint(m.VALUE); print(m.__file__); print(p.kind); print(p.env_dir)",
+                   python=conda_davos_python, cwd=cwd)
+    assert r.returncode == 0, r.stderr
+    value, file, kind, env_dir = r.stdout.strip().splitlines()[-4:]
+    assert (value, kind) == ("7", "conda")
+    assert Path(file).resolve().is_relative_to(Path(env_dir).resolve() / "src")
+    assert list(cwd.iterdir()) == []
+
+
+def test_conda_package_named_unlike_its_python_dist_conflicts(conda_davos_python, run_script):
+    # conda's `msgpack-python` is the Python distribution `msgpack`: changing it
+    # while `msgpack` is imported is a conflict, though the names differ
+    r = run_script("import msgpack, davos\n"
+                   "from davos.core.exceptions import ImportedPackageConflictError\n"
+                   "try:\n    davos.smuggle('msgpack', 'conda: msgpack-python=1.0.7')\n"
+                   "except ImportedPackageConflictError as e:\n"
+                   "    print('CONFLICT', [c.name for c in e.conflicts])\n"
+                   "print(msgpack.version)",
+                   python=conda_davos_python)
+    assert "CONFLICT ['msgpack']" in r.stdout, r.stderr
+    assert "(1, 0, 7)" not in r.stdout.strip().splitlines()[-1]
+
+
+def test_conda_spec_without_pip_equivalent_is_not_a_usable_fallback(run_script):
+    # the running .venv is no conda environment, so conda and mamba are not
+    # usable; the pip fallback can't take a `|` spec: no installer, clear error
+    r = run_script("import davos\ndavos.smuggle('numpy', 'conda: numpy|pandas')")
+    assert "InstallerUnavailableError" in r.stderr
+    assert "pip: the conda spec has no pip equivalent" in r.stderr and "OnionArgumentError" not in r.stderr
+
+
+def test_installer_unavailable_error_reason_is_only_the_reason(plain_venv, run_script):
+    r = run_script("import davos\nfrom davos.core.exceptions import InstallerUnavailableError\n"
+                   "try:\n    davos.smuggle('tabulate')\n"
+                   "except InstallerUnavailableError as e:\n"
+                   "    print(e.installer); print(e.reason); print(str(e))",
+                   python=plain_venv, env={"PATH": ""})
+    installer, reason, message = r.stdout.strip().splitlines()[-3:]
+    assert installer == "pip" and reason.startswith("pip is not usable") and "uv" not in reason
+    assert reason in message and "uv: " in message
+
+
+def test_conflict_message_for_a_startup_dependency():
+    """A dependency (not the smuggled package) imported before davos: both ways out are named."""
+    from davos.core.engine import _conflict_error
+
+    err = _conflict_error("deprecation", (PlannedChange("packaging", "26.4", "24.0"),))
+    assert str(err) == (
+        "packaging 26.4 is already imported; smuggling deprecation would change it to 24.0. "
+        "packaging was imported before davos was (by davos itself, IPython, or code that ran first), "
+        "so it can't be smuggled before importing packaging: change packaging in the environment that "
+        "runs this code, or smuggle a version of deprecation that works with packaging 26.4."
+    )
+
+
+# ---------------------------------------------------------------------------
+# uv and the parent environment's imported packages (final review)
+# ---------------------------------------------------------------------------
+_UV_REPRO = (
+    "import davos, packaging\n"
+    "from davos.core.exceptions import ImportedPackageConflictError, InstallerError\n"
+    "def attempt(name, onion=None):\n"
+    "    try:\n"
+    "        m = davos.smuggle(name, onion)\n"
+    "    except (ImportedPackageConflictError, InstallerError) as e:\n"
+    "        print('ERR', onion, type(e).__name__, str(e).replace(chr(10), ' '))\n"
+    "    else:\n"
+    "        print('OK', onion, m.__file__)\n"
+)
+
+
+def test_uv_resolves_around_imported_parent_packages(ipython_venv, run_script):
+    """A kernel without pip: uv must not plan to replace the imported packaging (davos imports it)."""
+    python = ipython_venv("packaging==24.0")  # a `uv venv` (no pip) with davos and packaging 24.0
+    r = run_script(_UV_REPRO + "for onion in (None, 'uv: deprecation==2.1.0', 'pip: deprecation==2.1.0'):\n"
+                   "    attempt('deprecation', onion)\n"
+                   "print('LOADED', packaging.__version__)", python=python)
+    assert r.returncode == 0, r.stderr
+    lines = r.stdout.strip().splitlines()
+    results = [line for line in lines if line.startswith(("OK", "ERR"))]
+    assert len(results) == 3 and all(line.startswith("OK") and "davos-home" in line for line in results), r.stdout
+    assert lines[-1] == "LOADED 24.0"
+
+
+def test_uv_requested_change_of_imported_package_is_still_a_conflict(ipython_venv, run_script):
+    python = ipython_venv("packaging==24.0")
+    r = run_script(_UV_REPRO + "attempt('packaging', 'uv: packaging==25.0')\n", python=python)
+    assert "ERR uv: packaging==25.0 ImportedPackageConflictError packaging 24.0 is already imported" in r.stdout, (
+        r.stdout + r.stderr)
+
+
+def test_uv_dependency_needing_another_imported_version_fails_with_the_resolvers_reason(
+    ipython_venv, run_script, tmp_path
+):
+    python = ipython_venv("packaging==24.0")
+    src = _local_project(tmp_path, "davos_needs_new_packaging")
+    pyproject = src / "pyproject.toml"
+    pyproject.write_text(pyproject.read_text().replace('version = "0.1"\n',
+                                                       'version = "0.1"\ndependencies = ["packaging>=25"]\n'))
+    r = run_script(_UV_REPRO + f"attempt('davos_needs_new_packaging', 'uv: {src}')\n"
+                   "try:\n"
+                   f"    davos.smuggle('davos_needs_new_packaging', 'uv: {src}')\n"
+                   "except InstallerError as e:\n"
+                   "    print('NOTES', e.__notes__)\n"
+                   "p = davos.config.project\n"
+                   "print('INSTALLED', dict(p.installed_packages) if p.env_exists() else {})", python=python)
+    err = next(line for line in r.stdout.splitlines() if line.startswith("ERR"))
+    assert "InstallerError" in err and "packaging" in err and "24.0" in err, r.stdout
+    assert ("NOTES ['davos asked uv to keep packaging==24.0: already imported, at that version, from the "
+            "environment running this code (which uv does not see).']") in r.stdout
+    assert "davos-needs-new-packaging" not in r.stdout.strip().splitlines()[-1]

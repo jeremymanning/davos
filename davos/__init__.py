@@ -30,25 +30,25 @@ __all__ = [
 
 import sys
 import warnings
+from importlib import metadata
 from types import ModuleType
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
-if sys.version_info < (3, 8):
-    import importlib_metadata as metadata
-else:
-    from importlib import metadata
 
 from davos.core.config import DavosConfig
 
 
-__version__ = metadata.version('davos')
+try:
+    __version__ = metadata.version('davos')
+except metadata.PackageNotFoundError:
+    __version__ = '0.0.0+unknown'
 
 # config must be instantiated before importing implementations module
 config = DavosConfig()
 
 
 import davos.implementations
-from davos.core.core import smuggle
+from davos.core.engine import smuggle
 from davos.core.exceptions import DavosConfigError, DavosError
 from davos.core.project import (
     DAVOS_CONFIG_DIR,
@@ -113,19 +113,24 @@ class ConfigProxyModule(ModuleType):
         -------
         list of AbstractProject or ConcreteProject
             A list of projects found in `DAVOS_PROJECT_DIR`.
+
+        Raises
+        ------
+        davos.core.exceptions.ProjectEnvironmentError
+            If `DAVOS_PROJECT_DIR` can't be read (e.g., `DAVOS_HOME` is
+            a file).
         """
-        projects_list = []
-        for path in DAVOS_PROJECT_DIR.iterdir():
-            if path.is_dir():
-                projects_list.append(Project(path.name))
-        return projects_list
+        from davos.core.project import _project_dirs
+        return [Project(path.name) for path in _project_dirs()]
 
 
 # pylint: disable=unused-argument
 def configure(
         *,
         active=...,
+        allow_outside_project=...,
         auto_rerun=...,
+        bubbles=...,
         confirm_install=...,
         noninteractive=...,
         pip_executable=...,
@@ -139,9 +144,14 @@ def configure(
     ----------
     active : bool, optional
         Value to assign to "`active`" field.
+    allow_outside_project : bool, optional
+        Value to assign to "`allow_outside_project`" field.
     auto_rerun : bool, optional
         Value to assign to "`auto_rerun`" field. Must be `False`
         (default) in Colaboratory notebooks.
+    bubbles : bool, optional
+        Value to assign to "`bubbles`" field (no effect in 0.3.0.dev0:
+        every smuggle is unbubbled).
     confirm_install : bool, optional
         Value to assign to "`confirm_install`" field.
     noninteractive : bool, optional
@@ -182,7 +192,7 @@ def configure(
                 'confirm_install',
                 "confirm_install=True is incompatible with noninteractive=True"
             )
-        if config._noninteractive:
+        if config.noninteractive:
             if kwargs['noninteractive'] is False:
                 # if simultaneously disabling non-interactive mode and
                 # enabling the confirm_install option (i.e.,
@@ -292,7 +302,21 @@ def require_pip(version_spec, warn=False, extra_msg=None, prereleases=None):
             )
 
     version_constraint = SpecifierSet(version_spec, prereleases=prereleases)
-    pip_version = metadata.version('pip')
+    try:
+        pip_version = metadata.version('pip')
+    except metadata.PackageNotFoundError:
+        msg = (
+            "pip is not installed in this environment "
+            f"({sys.executable}), so it cannot satisfy the constraint "
+            f"'{version_constraint}'. To install it, run\n\t"
+            f"`{sys.executable} -m ensurepip`"
+        )
+        if extra_msg is not None:
+            msg = f"{msg}.\n{extra_msg}"
+        if warn:
+            warnings.warn(msg, category=RuntimeWarning)
+            return
+        raise DavosError(msg) from None
     if pip_version not in version_constraint:
         msg = (
             "The version of pip installed in the environment "
@@ -405,6 +429,21 @@ sys.modules[__name__].__class__ = ConfigProxyModule
 
 config.active = True
 
-DAVOS_PROJECT_DIR.mkdir(parents=True, exist_ok=True)
+try:
+    DAVOS_PROJECT_DIR.mkdir(parents=True, exist_ok=True)
+except OSError as _e:
+    # `import davos` must never raise. Smuggling will fail with a clear
+    # error when it first needs the directory.
+    warnings.warn(
+        f"davos could not create its projects directory {DAVOS_PROJECT_DIR} "
+        f"({type(_e).__name__}: {_e}). Set the DAVOS_HOME environment "
+        "variable to a writable directory; installing packages will fail "
+        "until then.",
+        category=UserWarning
+    )
 
 use_default_project()
+
+# what is imported by now can't be smuggled "before importing it" (see
+# `davos.core.engine._conflict_error`)
+davos.core.engine.record_startup_modules()
