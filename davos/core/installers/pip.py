@@ -7,7 +7,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import ClassVar, Final
 
 from packaging.version import InvalidVersion, Version
@@ -177,8 +177,15 @@ class PipInstaller(Installer):
                 "point PIP_CONFIG_FILE at a configuration without it) and smuggle again."
             )
 
+    # pip sees the parent's packages (through `_davos_parent.pth`), so it
+    # is never given `pins`
     def dry_run(
-        self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str]
+        self,
+        requirements: Sequence[str],
+        target: InstallTarget,
+        args: Sequence[str],
+        *,
+        pins: Mapping[str, str] | None = None,
     ) -> InstallPlan:
         self._check_configuration(target)
         with tempfile.TemporaryDirectory(prefix="davos-pip-") as tmp:
@@ -198,7 +205,13 @@ class PipInstaller(Installer):
         return self._plan_from_new_versions(new, target)
 
     def install(
-        self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str], *, live: bool
+        self,
+        requirements: Sequence[str],
+        target: InstallTarget,
+        args: Sequence[str],
+        *,
+        live: bool,
+        pins: Mapping[str, str] | None = None,
     ) -> None:
         self._check_configuration(target)
         self._run(self._command(requirements, target, args, []), live=live)

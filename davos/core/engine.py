@@ -29,6 +29,7 @@ from packaging.version import InvalidVersion, Version
 from davos.core import consent
 from davos.core.exceptions import (
     ImportedPackageConflictError,
+    InstallerError,
     InstallerFallbackWarning,
     InstallerUnavailableError,
     OnionArgumentError,
@@ -519,6 +520,50 @@ def _parse(name: str, onion: str | None) -> Onion:
     return Onion.parse(onion)
 
 
+def _imported_parent_pins(target: InstallTarget, onion: Onion) -> dict[str, str]:
+    """
+    The imported distributions `target` sees only through its parent
+    environment (`_davos_parent.pth`), at their loaded versions; the
+    requested distribution is left out (changing it must stay a
+    conflict). For an installer that doesn't see the parent (uv), so it
+    resolves around them instead of planning to replace them.
+    """
+    if target.kind == "interpreter":
+        return {}  # the installer sees everything the interpreter does
+    own = installed_versions(target, own_only=True)
+    req = _requirement(onion)
+    requested = {canonicalize_name(onion.install_name)}
+    if req is not None:
+        requested.add(canonicalize_name(req.name))
+    by_dist = _modules_by_dist()
+    pins = {}
+    for dist in installed_versions(target):
+        if dist in own or dist in requested:
+            continue
+        loaded = _loaded_version(dist, by_dist)[1]
+        if loaded is None:
+            continue
+        try:
+            Version(loaded)
+        except InvalidVersion:
+            continue  # can't be written as `name==version`
+        pins[dist] = loaded
+    return pins
+
+
+def _note_pins(error: InstallerError, installer: Installer, pins: dict[str, str] | None) -> None:
+    """Explain the pins named in `error` (the installer's output), if any."""
+    text = str(error)
+    named = [f"{name}=={version}" for name, version in sorted((pins or {}).items())
+             if f"{name}=={version}" in text]
+    if named:
+        error.add_note(
+            f"davos asked {installer.name} to keep {', '.join(named)}: already imported, at "
+            "that version, from the environment running this code (which "
+            f"{installer.name} does not see)."
+        )
+
+
 def _where(target: InstallTarget) -> str:
     from davos import config
 
@@ -542,7 +587,12 @@ def _install(request: SmuggleRequest) -> InstallPlan | None:
     assert target is not None  # create=True
     installer, args, requirement = select_installer(onion, target)
     requirements = [requirement] if requirement else []
-    plan = installer.dry_run(requirements, target, args)
+    pins = _imported_parent_pins(target, onion) if installer.takes_pins else None
+    try:
+        plan = installer.dry_run(requirements, target, args, pins=pins)
+    except InstallerError as e:
+        _note_pins(e, installer, pins)
+        raise
     checked = _with_python_names(plan, target) if installer.name in _CONDA_INSTALLERS else plan
     conflicts = find_conflicts(checked)
     if conflicts:
@@ -553,7 +603,7 @@ def _install(request: SmuggleRequest) -> InstallPlan | None:
         prompt = f"davos will install into {_where(target)}:\n{plan.describe()}\nProceed?"
         if not core.prompt_input(prompt, default="y"):
             raise SmugglerError(f"package {request.top_name!r} not installed")
-    installer.install(requirements, target, args, live=not config.suppress_stdout)
+    installer.install(requirements, target, args, live=not config.suppress_stdout, pins=pins)
     _check_landed(installer, plan, target)
     if config.project is not None:
         config.project.refresh_site()

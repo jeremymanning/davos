@@ -7,7 +7,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import ClassVar, Final, Literal
 
@@ -220,8 +220,15 @@ class CondaInstaller(Installer):
             *requirements,
         ]
 
+    # `pins` are for installers that don't see the parent's packages; the
+    # conda solver works from conda's own records, so it is never given any
     def dry_run(
-        self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str]
+        self,
+        requirements: Sequence[str],
+        target: InstallTarget,
+        args: Sequence[str],
+        *,
+        pins: Mapping[str, str] | None = None,
     ) -> InstallPlan:
         exe = self._executable()
         self._check_target(exe, target)
@@ -283,7 +290,13 @@ class CondaInstaller(Installer):
         return self._plan_from_new_versions(new, target)
 
     def install(
-        self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str], *, live: bool
+        self,
+        requirements: Sequence[str],
+        target: InstallTarget,
+        args: Sequence[str],
+        *,
+        live: bool,
+        pins: Mapping[str, str] | None = None,
     ) -> None:
         exe = self._executable()
         self._check_target(exe, target)

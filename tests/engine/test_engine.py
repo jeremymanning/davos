@@ -400,3 +400,61 @@ def test_conflict_message_for_a_startup_dependency():
         "so it can't be smuggled before importing packaging: change packaging in the environment that "
         "runs this code, or smuggle a version of deprecation that works with packaging 26.4."
     )
+
+
+# ---------------------------------------------------------------------------
+# uv and the parent environment's imported packages (final review)
+# ---------------------------------------------------------------------------
+_UV_REPRO = (
+    "import davos, packaging\n"
+    "from davos.core.exceptions import ImportedPackageConflictError, InstallerError\n"
+    "def attempt(name, onion=None):\n"
+    "    try:\n"
+    "        m = davos.smuggle(name, onion)\n"
+    "    except (ImportedPackageConflictError, InstallerError) as e:\n"
+    "        print('ERR', onion, type(e).__name__, str(e).replace(chr(10), ' '))\n"
+    "    else:\n"
+    "        print('OK', onion, m.__file__)\n"
+)
+
+
+def test_uv_resolves_around_imported_parent_packages(ipython_venv, run_script):
+    """A kernel without pip: uv must not plan to replace the imported packaging (davos imports it)."""
+    python = ipython_venv("packaging==24.0")  # a `uv venv` (no pip) with davos and packaging 24.0
+    r = run_script(_UV_REPRO + "for onion in (None, 'uv: deprecation==2.1.0', 'pip: deprecation==2.1.0'):\n"
+                   "    attempt('deprecation', onion)\n"
+                   "print('LOADED', packaging.__version__)", python=python)
+    assert r.returncode == 0, r.stderr
+    lines = r.stdout.strip().splitlines()
+    results = [line for line in lines if line.startswith(("OK", "ERR"))]
+    assert len(results) == 3 and all(line.startswith("OK") and "davos-home" in line for line in results), r.stdout
+    assert lines[-1] == "LOADED 24.0"
+
+
+def test_uv_requested_change_of_imported_package_is_still_a_conflict(ipython_venv, run_script):
+    python = ipython_venv("packaging==24.0")
+    r = run_script(_UV_REPRO + "attempt('packaging', 'uv: packaging==25.0')\n", python=python)
+    assert "ERR uv: packaging==25.0 ImportedPackageConflictError packaging 24.0 is already imported" in r.stdout, (
+        r.stdout + r.stderr)
+
+
+def test_uv_dependency_needing_another_imported_version_fails_with_the_resolvers_reason(
+    ipython_venv, run_script, tmp_path
+):
+    python = ipython_venv("packaging==24.0")
+    src = _local_project(tmp_path, "davos_needs_new_packaging")
+    pyproject = src / "pyproject.toml"
+    pyproject.write_text(pyproject.read_text().replace('version = "0.1"\n',
+                                                       'version = "0.1"\ndependencies = ["packaging>=25"]\n'))
+    r = run_script(_UV_REPRO + f"attempt('davos_needs_new_packaging', 'uv: {src}')\n"
+                   "try:\n"
+                   f"    davos.smuggle('davos_needs_new_packaging', 'uv: {src}')\n"
+                   "except InstallerError as e:\n"
+                   "    print('NOTES', e.__notes__)\n"
+                   "p = davos.config.project\n"
+                   "print('INSTALLED', dict(p.installed_packages) if p.env_exists() else {})", python=python)
+    err = next(line for line in r.stdout.splitlines() if line.startswith("ERR"))
+    assert "InstallerError" in err and "packaging" in err and "24.0" in err, r.stdout
+    assert ("NOTES ['davos asked uv to keep packaging==24.0: already imported, at that version, from the "
+            "environment running this code (which uv does not see).']") in r.stdout
+    assert "davos-needs-new-packaging" not in r.stdout.strip().splitlines()[-1]

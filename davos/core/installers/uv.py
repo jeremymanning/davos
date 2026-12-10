@@ -7,7 +7,9 @@ import re
 import shutil
 import os
 import sysconfig
-from collections.abc import Sequence
+import tempfile
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import ClassVar, Final
 
@@ -72,11 +74,32 @@ def _without_quiet(args: Sequence[str]) -> list[str]:
     return [arg for arg in args if _QUIET_RE.fullmatch(arg) is None]
 
 
+@contextmanager
+def _constraint_args(pins: Mapping[str, str] | None) -> Iterator[list[str]]:
+    """`["--constraints", <file pinning name==version per pin>]` (`[]` without pins).
+
+    The file is deleted on exit.
+    """
+    if not pins:
+        yield []
+        return
+    with tempfile.TemporaryDirectory(prefix="davos-uv-") as tmp:
+        path = Path(tmp) / "constraints.txt"
+        path.write_text(
+            "".join(f"{name}=={version}\n" for name, version in sorted(pins.items())),
+            encoding="utf-8",
+        )
+        yield ["--constraints", str(path)]
+
+
 class UvInstaller(Installer):
     """uv, run as `uv pip install --python <target python> ...`."""
 
     name: ClassVar[InstallerName] = "uv"
     drop_env: ClassVar[tuple[str, ...]] = UV_LOCATION_ENV
+    # uv does not read `_davos_parent.pth`: without pins it would plan to
+    # replace parent packages that are already imported
+    takes_pins: ClassVar[bool] = True
 
     def _version(self, exe: Path) -> tuple[Version | None, str]:
         cmd = [str(exe), "--version"]
@@ -124,12 +147,18 @@ class UvInstaller(Installer):
         return exe
 
     def dry_run(
-        self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str]
+        self,
+        requirements: Sequence[str],
+        target: InstallTarget,
+        args: Sequence[str],
+        *,
+        pins: Mapping[str, str] | None = None,
     ) -> InstallPlan:
         exe = self._executable()
-        extra = ["--dry-run", "--output-format", "json"]
-        cmd = self._command(exe, requirements, target, _without_quiet(args), extra)
-        stdout = self._run(cmd, live=False).stdout
+        with _constraint_args(pins) as constraints:
+            extra = [*constraints, "--dry-run", "--output-format", "json"]
+            cmd = self._command(exe, requirements, target, _without_quiet(args), extra)
+            stdout = self._run(cmd, live=False).stdout
         try:
             document: object = json.loads(stdout)
             if not isinstance(document, dict):
@@ -150,6 +179,14 @@ class UvInstaller(Installer):
         return self._plan_from_new_versions(new, target)
 
     def install(
-        self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str], *, live: bool
+        self,
+        requirements: Sequence[str],
+        target: InstallTarget,
+        args: Sequence[str],
+        *,
+        live: bool,
+        pins: Mapping[str, str] | None = None,
     ) -> None:
-        self._run(self._command(self._executable(), requirements, target, args, []), live=live)
+        exe = self._executable()
+        with _constraint_args(pins) as constraints:
+            self._run(self._command(exe, requirements, target, args, constraints), live=live)

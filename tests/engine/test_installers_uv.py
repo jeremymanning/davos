@@ -216,3 +216,34 @@ def test_uv_dry_run_without_version_for_editable_and_path(uv_exe, venv_target, t
     assert uv.dry_run([str(src)], venv_target, ()).changes == expected
     uv.install([str(src)], venv_target, (), live=False)
     assert installed_versions(venv_target) == {"davos-uv-plan-probe": "0.1"}
+
+
+def test_uv_pins_hold_parent_versions_and_the_file_is_removed(uv_exe, venv_target, tmp_path):
+    """`pins` reach uv as a constraints file (deleted afterwards) that holds the planned version."""
+    from davos.core.installers.uv import _constraint_args
+
+    with _constraint_args({"wcwidth": "0.2.6", "six": "1.16.0"}) as args:
+        assert args[0] == "--constraints"
+        constraints = Path(args[1])
+        assert constraints.read_text(encoding="utf-8") == "six==1.16.0\nwcwidth==0.2.6\n"
+    assert not constraints.exists() and not constraints.parent.exists()
+    with _constraint_args({}) as args:
+        assert args == []
+    uv = get_installer("uv")
+    plan = uv.dry_run(["prettytable==3.10.0"], venv_target, (), pins={"wcwidth": "0.2.6"})
+    assert PlannedChange("wcwidth", None, "0.2.6") in plan.changes
+    uv.install(["prettytable==3.10.0"], venv_target, (), live=False, pins={"wcwidth": "0.2.6"})
+    assert installed_versions(venv_target)["wcwidth"] == "0.2.6"
+
+
+def test_uv_refuses_editable_git_requirements(uv_exe, venv_target, tmp_path, monkeypatch):
+    """uv has no checkout directory to escape to: it refuses editable VCS requirements (uv 0.13.13)."""
+    from .helpers import git_project
+
+    repo = git_project(tmp_path, "davos_uv_vcs_probe")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    with pytest.raises(InstallerError, match="Git sources cannot be editable"):
+        get_installer("uv").dry_run([], venv_target, ("--editable", f"git+{repo.as_uri()}#egg=davos-uv-vcs-probe"))
+    assert list(cwd.iterdir()) == []

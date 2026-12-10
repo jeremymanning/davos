@@ -1,5 +1,5 @@
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import ClassVar, Final, Literal
 
@@ -42,9 +42,10 @@ class CondaInstaller(Installer):
     @staticmethod
     def _command(exe: Path, requirements: Sequence[str], target: InstallTarget, args: Sequence[str],
                  extra: Sequence[str]) -> list[str]: ...
-    def dry_run(self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str]) -> InstallPlan: ...
+    def dry_run(self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str], *,
+                pins: Mapping[str, str] | None = ...) -> InstallPlan: ...
     def install(self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str], *,
-                live: bool) -> None: ...
+                live: bool, pins: Mapping[str, str] | None = ...) -> None: ...
 
 class MambaInstaller(CondaInstaller):
     name: ClassVar[InstallerName]

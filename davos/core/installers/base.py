@@ -300,17 +300,42 @@ class Installer(ABC):
             show_output=True,
         )
 
+    #: whether the installer is given `pins`: the imported packages the
+    #: target sees through `_davos_parent.pth`, for an installer that
+    #: doesn't see them itself (so it resolves around them instead of
+    #: replacing them). pip sees them; conda and mamba solve from conda's
+    #: own records and are not given any.
+    takes_pins: ClassVar[bool] = False
+
     @abstractmethod
     def dry_run(
-        self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str]
+        self,
+        requirements: Sequence[str],
+        target: InstallTarget,
+        args: Sequence[str],
+        *,
+        pins: Mapping[str, str] | None = None,
     ) -> InstallPlan:
-        """What installing `requirements` into `target` would change (installs nothing)."""
+        """What installing `requirements` into `target` would change (installs nothing).
+
+        `pins` (distribution -> version) must not be resolved to another
+        version; only installers with `takes_pins` are given any.
+        """
 
     @abstractmethod
     def install(
-        self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str], *, live: bool
+        self,
+        requirements: Sequence[str],
+        target: InstallTarget,
+        args: Sequence[str],
+        *,
+        live: bool,
+        pins: Mapping[str, str] | None = None,
     ) -> None:
-        """Install `requirements` into `target`; failures raise `InstallerError`."""
+        """Install `requirements` into `target`; failures raise `InstallerError`.
+
+        `pins` as for `dry_run`.
+        """
 
     def _plan_from_new_versions(
         self, new: Mapping[str, str | None], target: InstallTarget
