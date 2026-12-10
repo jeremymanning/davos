@@ -12,6 +12,8 @@ __all__ = [
     'ProjectEnvironmentError',
     'ProjectNotebookNotFoundError',
     'SmugglerError',
+    'OutsideProjectError',
+    'OutsideProjectWarning',
     'InstallerError'
 ]
 
@@ -196,6 +198,14 @@ class TheNightIsDarkAndFullOfErrors(SmugglerError):
 
 class UnsafeTargetError(SmugglerError):
     """An install target davos refuses to touch (e.g. a conda base environment)."""
+
+
+class OutsideProjectError(SmugglerError):
+    """Packages may not be installed outside a Project without the user's consent."""
+
+
+class OutsideProjectWarning(UserWarning):
+    """davos Projects are turned off: installs would change the running environment."""
 
 
 class InstallerError(SmugglerError, CalledProcessError):

@@ -40,6 +40,12 @@ from davos.core.exceptions import (
 )
 
 
+def _env_allows_outside_project():
+    """Whether `DAVOS_ALLOW_OUTSIDE_PROJECT` pre-answers "yes"."""
+    from davos.core.consent import env_allows_outside_project
+    return env_allows_outside_project()
+
+
 class SingletonConfig(type):
     """Metaclass that enforces singleton behavior for `DavosConfig`"""
 
@@ -211,6 +217,8 @@ class DavosConfig(metaclass=SingletonConfig):
         #          CONFIGURABLE FIELDS         #
         ########################################
         self._active = True
+        self._allow_outside_project = _env_allows_outside_project()
+        self._outside_project_consent = None
         self._auto_rerun = False
         self._confirm_install = False
         self._noninteractive = False
@@ -371,6 +379,17 @@ class DavosConfig(metaclass=SingletonConfig):
         return self._pip_executable_explicit
 
     @property
+    def allow_outside_project(self) -> bool:
+        return self._allow_outside_project
+
+    @allow_outside_project.setter
+    def allow_outside_project(self, value):
+        if not isinstance(value, bool):
+            raise DavosConfigError('allow_outside_project',
+                                   "field may be 'True' or 'False'")
+        self._allow_outside_project = value
+
+    @property
     def project(self):
         return self._project
 
@@ -424,6 +443,13 @@ class DavosConfig(metaclass=SingletonConfig):
                     old_proj.activate()
             raise
         self._project = proj
+        if proj is None:
+            # Projects are off: ask before davos may install into the
+            # running environment (the answer is stored on the config)
+            from davos.core.consent import request_outside_project_consent
+            request_outside_project_consent()
+        else:
+            self._outside_project_consent = None
 
     @property
     def smuggled(self):

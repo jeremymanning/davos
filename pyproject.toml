@@ -114,6 +114,7 @@ exclude-protected = [
     "_active",
     "_ipy_showsyntaxerror_orig",
     "_ipython_shell",
+    "_outside_project_consent",
     "_pip_executable",
     "_smuggled",
     "_stdlib_modules",
@@ -123,7 +124,8 @@ exclude-protected = [
     # IPython custom display method for Exception classes
     "_render_traceback_",
     # ipykernel.ipkernel.IPythonKernel attribute
-    "_parent_ident"
+    "_parent_ident",
+    "_allow_stdin"
 ]
 
 [tool.pylint.design]

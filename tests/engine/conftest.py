@@ -50,6 +50,22 @@ def plain_venv(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.fixture
+def scratch_venv(tmp_path: Path) -> Path:
+    """A throwaway venv WITH pip and davos (non-editable); it may receive installs."""
+    venv = tmp_path / "scratch-venv"
+    subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
+    bindir = "Scripts" if os.name == "nt" else "bin"
+    python = venv / bindir / ("python.exe" if os.name == "nt" else "python")
+    subprocess.run(
+        [str(python), "-m", "pip", "install", "--disable-pip-version-check", str(REPO)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return python
+
+
+@pytest.fixture
 def run_script(tmp_path: Path) -> RunScript:
     """Run source in `<tmp_path>/script.py` with `DAVOS_HOME=<tmp_path>/davos-home`."""
 

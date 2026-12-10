@@ -25,6 +25,8 @@ class SingletonConfig(type, Generic[_DC]):
 
 class DavosConfig(metaclass=SingletonConfig):
     _active: bool
+    _allow_outside_project: bool
+    _outside_project_consent: bool | None
     _auto_rerun: bool
     _confirm_install: bool
     _default_pip_executable: str | None
@@ -78,6 +80,10 @@ class DavosConfig(metaclass=SingletonConfig):
     def pip_executable(self, exe_path: PosixPath | str) -> None: ...
     @property
     def pip_executable_explicit(self) -> bool: ...
+    @property
+    def allow_outside_project(self) -> bool: ...
+    @allow_outside_project.setter
+    def allow_outside_project(self, value: bool) -> None: ...
     @property
     def project(self) -> AbstractProject | ConcreteProject: ...
     @project.setter

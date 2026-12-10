@@ -15,7 +15,7 @@ class ConfigProxyModule(ModuleType, DavosConfig):
     @property
     def all_projects(self) -> list[AbstractProject | ConcreteProject]: ...
 
-def configure(*, active: bool = ..., auto_rerun: bool = ..., confirm_install: bool = ..., noninteractive: bool = ...,
+def configure(*, active: bool = ..., allow_outside_project: bool = ..., auto_rerun: bool = ..., confirm_install: bool = ..., noninteractive: bool = ...,
               pip_executable: PosixPath | str = ..., project: ConcreteProject | PosixPath | str | None = ...,
               suppress_stdout: bool = ...) -> None: ...
 def require_pip(version_spec: str, warn: bool | None = ..., extra_msg: str | None = ...,

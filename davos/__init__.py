@@ -128,6 +128,7 @@ class ConfigProxyModule(ModuleType):
 def configure(
         *,
         active=...,
+        allow_outside_project=...,
         auto_rerun=...,
         confirm_install=...,
         noninteractive=...,
@@ -142,6 +143,8 @@ def configure(
     ----------
     active : bool, optional
         Value to assign to "`active`" field.
+    allow_outside_project : bool, optional
+        Value to assign to "`allow_outside_project`" field.
     auto_rerun : bool, optional
         Value to assign to "`auto_rerun`" field. Must be `False`
         (default) in Colaboratory notebooks.

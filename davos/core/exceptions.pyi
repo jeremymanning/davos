@@ -4,7 +4,8 @@ from typing import Literal
 
 __all__ = list[Literal['DavosError', 'DavosConfigError', 'DavosParserError', 'DavosProjectError', 'InstallerError',
                        'OnionParserError', 'OnionArgumentError', 'ParserNotImplementedError',
-                       'ProjectEnvironmentError', 'ProjectNotebookNotFoundError', 'SmugglerError']]
+                       'ProjectEnvironmentError', 'ProjectNotebookNotFoundError', 'SmugglerError', 'OutsideProjectError',
+                       'OutsideProjectWarning']]
 
 class DavosError(Exception): ...
 
@@ -34,6 +35,10 @@ class SmugglerError(DavosError): ...
 class TheNightIsDarkAndFullOfErrors(SmugglerError): ...
 
 class UnsafeTargetError(SmugglerError): ...
+
+class OutsideProjectError(SmugglerError): ...
+
+class OutsideProjectWarning(UserWarning): ...
 
 class InstallerError(SmugglerError, CalledProcessError):
     show_output: bool

@@ -9,7 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from jupyter_client.manager import start_new_kernel
@@ -116,3 +116,51 @@ def parent_version(dist: str) -> str:
     code = "import importlib.metadata, sys; print(importlib.metadata.version(sys.argv[1]))"
     out = subprocess.run([sys.executable, "-c", code, dist], capture_output=True, text=True, check=True).stdout
     return out.strip()
+
+
+def run_with_pty(cmd: Sequence[str | os.PathLike[str]], answer: str, env: Mapping[str, str], timeout: float = 120) -> str:
+    """Run `cmd` with a pseudo-terminal as its stdin/stdout/stderr; return all output.
+
+    `answer` is written after the first ``[y/N]`` appears. If the prompt never
+    appears, `answer` is not sent; after `timeout` seconds the child is killed
+    and whatever it printed is returned.
+    """
+    import pty
+    import select
+    import time
+
+    primary, secondary = pty.openpty()
+    proc = subprocess.Popen(
+        [os.fspath(c) for c in cmd],
+        stdin=secondary,
+        stdout=secondary,
+        stderr=secondary,
+        env={**os.environ, **env},
+        close_fds=True,
+    )
+    os.close(secondary)
+    chunks: list[bytes] = []
+    answered = False
+    deadline = time.monotonic() + timeout
+    try:
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([primary], [], [], 0.2)
+            if ready:
+                try:
+                    data = os.read(primary, 4096)
+                except OSError:  # the child closed its end (Linux raises EIO)
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+                if not answered and b"[y/N]" in b"".join(chunks):
+                    os.write(primary, answer.encode())
+                    answered = True
+            elif proc.poll() is not None:
+                break
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        os.close(primary)
+    return b"".join(chunks).decode(errors="replace")
