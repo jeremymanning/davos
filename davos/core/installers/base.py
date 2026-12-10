@@ -105,18 +105,27 @@ class InstallPlan:
 
     def describe(self) -> str:
         """One line per change, e.g. `tabulate 0.8.10 -> 0.9.0`."""
-        return "\n".join(
-            f"{c.name} {'(new)' if c.old_version is None else c.old_version} -> {c.new_version}"
-            for c in self.changes
-        )
+        lines = []
+        for c in self.changes:
+            old = "(new)" if c.old_version is None else c.old_version
+            note = " (reinstall)" if c.old_version == c.new_version else ""
+            lines.append(f"{c.name} {old} -> {c.new_version}{note}")
+        return "\n".join(lines)
 
 
 def _parent_paths(site_packages: Path) -> list[Path]:
     pth = site_packages / PARENT_PTH
     if not pth.is_file():
         return []
-    lines = (line.strip() for line in pth.read_text(encoding="utf-8").splitlines())
-    return [Path(line) for line in lines if line and not line.startswith(("#", "import"))]
+    paths = []
+    for raw in pth.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.rstrip()
+        # site.py skips blank lines, comments and `import ` / `import\t` lines
+        if not line.strip() or line.startswith("#") or line.startswith(("import ", "import\t")):
+            continue
+        # relative entries are relative to the .pth file's directory
+        paths.append(Path(os.path.join(site_packages, line)))
+    return paths
 
 
 def installed_versions(target: InstallTarget) -> dict[str, str]:
@@ -163,9 +172,10 @@ class Installer(ABC):
     ) -> InstallPlan:
         """Turn {name: new version} into a plan, with old versions read from `target`."""
         old = installed_versions(target)
-        changes = []
-        for name, version in new.items():
-            canonical = canonicalize_name(name)
-            if old.get(canonical) != version:
-                changes.append(PlannedChange(canonical, old.get(canonical), version))
+        # keep every entry the installer says it will install, even when the
+        # version is unchanged (e.g. --force-reinstall)
+        changes = [
+            PlannedChange(canonicalize_name(name), old.get(canonicalize_name(name)), version)
+            for name, version in new.items()
+        ]
         return InstallPlan(tuple(sorted(changes, key=lambda c: c.name)))

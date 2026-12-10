@@ -139,3 +139,101 @@ def test_pip_executable_explicit():
     from davos import config
 
     assert config.pip_executable_explicit is False
+
+
+def test_pip_ignores_running_in_subprocess_env(venv_target, monkeypatch):
+    # with this variable set, pip ignores `--python` and installs into its own environment
+    before = parent_version("tabulate") if _has_parent("tabulate") else None
+    monkeypatch.setenv("_PIP_RUNNING_IN_SUBPROCESS", "1")
+    monkeypatch.setenv("PIP_DRY_RUN", "1")
+    pip = get_installer("pip")
+    pip.install(["tabulate==0.9.0"], venv_target, (), live=False)
+    assert installed_versions(venv_target)["tabulate"] == "0.9.0"
+    assert (parent_version("tabulate") if _has_parent("tabulate") else None) == before
+
+
+def _has_parent(dist: str) -> bool:
+    code = "import importlib.metadata, sys; importlib.metadata.version(sys.argv[1])"
+    return subprocess.run([sys.executable, "-c", code, dist], capture_output=True, check=False).returncode == 0
+
+
+def test_force_reinstall_is_a_planned_change(venv_target):
+    pip = get_installer("pip")
+    pip.install(["tabulate==0.9.0"], venv_target, (), live=False)
+    plan = pip.dry_run(["tabulate==0.9.0"], venv_target, ("--force-reinstall",))
+    assert plan.changes == (PlannedChange("tabulate", "0.9.0", "0.9.0"),)
+    assert not plan.is_noop
+    assert plan.describe() == "tabulate 0.9.0 -> 0.9.0 (reinstall)"
+    assert pip.dry_run(["tabulate==0.9.0"], venv_target, ()).is_noop
+
+
+def test_dry_run_with_verbose_option(venv_target):
+    plan = get_installer("pip").dry_run(["tabulate==0.9.0"], venv_target, ("-v",))
+    assert plan.changes == (PlannedChange("tabulate", None, "0.9.0"),)
+
+
+def test_dry_run_with_pip_verbose_env(venv_target, monkeypatch):
+    monkeypatch.setenv("PIP_VERBOSE", "1")
+    plan = get_installer("pip").dry_run(["tabulate==0.9.0"], venv_target, ())
+    assert plan.changes == (PlannedChange("tabulate", None, "0.9.0"),)
+
+
+def test_missing_pip_executable_raises_installer_error(venv_target, tmp_path):
+    from davos import config
+    from davos.core.installers.pip import PipInstaller
+
+    gone = tmp_path / "pip-gone"
+    gone.write_text("#!/bin/sh\n")
+    gone.chmod(0o755)
+    saved = (config._pip_executable, config._pip_executable_explicit)  # pylint: disable=protected-access
+    try:
+        config.pip_executable = str(gone)
+        gone.unlink()
+        with pytest.raises(InstallerError):
+            get_installer("pip").install(["tabulate==0.9.0"], venv_target, (), live=False)
+        with pytest.raises(InstallerError):
+            get_installer("pip").dry_run(["tabulate==0.9.0"], venv_target, ())
+        assert not PipInstaller().available()
+    finally:
+        config._pip_executable, config._pip_executable_explicit = saved  # pylint: disable=protected-access
+
+
+def test_explicit_pip_executable_is_used(venv_target, tmp_path):
+    from davos import config
+
+    wrapper = tmp_path / "my-pip"
+    marker = tmp_path / "used-marker"
+    wrapper.write_text(f'#!/bin/sh\ntouch "{marker}"\nexec "{sys.executable}" -m pip "$@"\n')
+    wrapper.chmod(0o755)
+    saved = (config._pip_executable, config._pip_executable_explicit)  # pylint: disable=protected-access
+    try:
+        config.pip_executable = str(wrapper)
+        assert config.pip_executable_explicit is True
+        pip = get_installer("pip")
+        assert pip.available()
+        pip.install(["tabulate==0.9.0"], venv_target, (), live=False)
+        assert marker.exists()
+        assert installed_versions(venv_target)["tabulate"] == "0.9.0"
+    finally:
+        config._pip_executable, config._pip_executable_explicit = saved  # pylint: disable=protected-access
+
+
+def test_version_probe_is_cached():
+    from davos.core.installers import pip as pip_module
+
+    get_installer("pip").available()
+    assert pip_module._version_cache  # pylint: disable=protected-access
+
+
+def test_pth_relative_and_import_lines(venv_target):
+    rel = venv_target.site_packages / "rel-site"
+    (rel / "fake_b-2.0.dist-info").mkdir(parents=True)
+    (rel / "fake_b-2.0.dist-info" / "METADATA").write_text("Metadata-Version: 2.1\nName: fake-b\nVersion: 2.0\n")
+    (venv_target.site_packages / "_davos_parent.pth").write_text("import os\nimport\tsys\nrel-site\n")
+    assert installed_versions(venv_target) == {"fake-b": "2.0"}
+
+
+def test_run_command_utf8_output():
+    code = "print('caf\\u00e9 \\u2713')"
+    assert run_command([sys.executable, "-c", code], live=False).stdout == "café ✓\n"
+    assert run_command([sys.executable, "-c", code], live=True, env={"LC_ALL": "C"}).stdout == "café ✓\n"
