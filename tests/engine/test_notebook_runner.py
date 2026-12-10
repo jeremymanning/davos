@@ -82,9 +82,15 @@ def test_runner_reports_timeout_once_for_every_test(pytester, monkeypatch):
 
 
 def test_required_tool_turns_skip_into_failure(pytester, monkeypatch):
-    pytester.makepyfile("from tests.engine.helpers import require_or_skip\n"
-                        "def test_x():\n    require_or_skip('nosuchtool', 'demo')\n")
-    pytester.syspathinsert(str(REPO))
+    # The helpers are loaded by file path: a package named `tests` that some
+    # environments install (seen with IPython 7.34 in CI) shadows `tests.engine`.
+    pytester.makepyfile(
+        "import importlib.util\n"
+        f"spec = importlib.util.spec_from_file_location('davos_engine_helpers', {str(REPO / 'tests' / 'engine' / 'helpers.py')!r})\n"
+        "helpers = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(helpers)\n"
+        "def test_x():\n    helpers.require_or_skip('nosuchtool', 'demo')\n"
+    )
     pytester.runpytest().assert_outcomes(skipped=1)
     monkeypatch.setenv("DAVOS_REQUIRE_TOOLS", "uv,nosuchtool")
     pytester.runpytest().assert_outcomes(failed=1)
