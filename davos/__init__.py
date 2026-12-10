@@ -30,18 +30,18 @@ __all__ = [
 
 import sys
 import warnings
+from importlib import metadata
 from types import ModuleType
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
-if sys.version_info < (3, 8):
-    import importlib_metadata as metadata
-else:
-    from importlib import metadata
 
 from davos.core.config import DavosConfig
 
 
-__version__ = metadata.version('davos')
+try:
+    __version__ = metadata.version('davos')
+except metadata.PackageNotFoundError:
+    __version__ = '0.0.0+unknown'
 
 # config must be instantiated before importing implementations module
 config = DavosConfig()
@@ -182,7 +182,7 @@ def configure(
                 'confirm_install',
                 "confirm_install=True is incompatible with noninteractive=True"
             )
-        if config._noninteractive:
+        if config.noninteractive:
             if kwargs['noninteractive'] is False:
                 # if simultaneously disabling non-interactive mode and
                 # enabling the confirm_install option (i.e.,

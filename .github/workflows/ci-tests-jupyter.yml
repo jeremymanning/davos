@@ -40,11 +40,7 @@ jobs:
         include:
           # for each Python version, test with earliest and latest supported IPython version
           - python-version: 3.6
-            ipython-version: 5.5.0    # earliest version supported by davos
-          - python-version: 3.6
             ipython-version: 7.16     # latest version to support Python 3.6
-          - python-version: 3.7
-            ipython-version: 5.5.0    # earliest version supported by davos
           - python-version: 3.7
             ipython-version: 7.31     # latest version to support Python 3.7
           - python-version: 3.8

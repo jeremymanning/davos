@@ -116,8 +116,7 @@ class DavosConfig(metaclass=SingletonConfig):
                 If `conda_avail` is `True`, a mapping of conda
                 environment names to their environment directories.
                 Otherwise, `None`.
-            environment : {'Python', 'IPython<7.0', 'IPython>=7.0',
-                          'Colaboratory'}
+            environment : {'Python', 'IPython>=7.0', 'Colaboratory'}
                 The environment in which `davos` is running. Determines
                 which interchangeable implementation functions are used,
                 whether certain config fields are writable, and various
@@ -191,13 +190,10 @@ class DavosConfig(metaclass=SingletonConfig):
                 _msg = ("davos does not officially support IPython terminal "
                         "shells. Some features may not work as expected.")
                 warnings.warn(_msg, category=RuntimeWarning)
-            if IPython.version_info[0] >= 7:
-                if 'google.colab' in str(self._ipython_shell):
-                    self._environment = 'Colaboratory'
-                else:
-                    self._environment = 'IPython>=7.0'
+            if 'google.colab' in str(self._ipython_shell):
+                self._environment = 'Colaboratory'
             else:
-                self._environment = 'IPython<7.0'
+                self._environment = 'IPython>=7.0'
         self._conda_avail = None
         self._conda_envs_dirs = None
         self._default_pip_executable = self._find_default_pip_executable()
@@ -453,7 +449,8 @@ class DavosConfig(metaclass=SingletonConfig):
         # in order to uninstall itself, plus a few additional
         # possibilities to handle edge cases. See:
         #   - https://github.com/pypa/pip/pull/10358
-        #   - https://discuss.python.org/t/proper-way-to-determine-install-location-of-console-scripts/7188
+        #   - python.org discussion thread:
+        # https://discuss.python.org/t/proper-way-to-determine-install-location-of-console-scripts/7188
         #   - https://github.com/pypa/pip/blob/3fe826c/src/pip/_internal/locations.py#L63-L91
         #   - https://github.com/pypa/pip/blob/7ff4da6/src/pip/_internal/locations/__init__.py
         locations_to_check = [

@@ -3,12 +3,12 @@ from pathlib import PosixPath
 from pprint import PrettyPrinter
 from typing import ClassVar, Generic, Literal, NoReturn, Protocol, Type, TypeVar
 from google.colab._shell import Shell    # type: ignore
-from IPython.core.interactiveshell import InteractiveShell    # type: ignore
+from IPython.core.interactiveshell import InteractiveShell
 from davos.core.project import AbstractProject, ConcreteProject
 
 __all__ = list[Literal['DavosConfig']]
 
-_Environment = Literal['Colaboratory', 'IPython<7.0', 'IPython>=7.0', 'Python']
+_Environment = Literal['Colaboratory', 'IPython>=7.0', 'Python']
 _I= TypeVar('_I', bound=Iterable)
 _DC = TypeVar('_DC', bound=DavosConfig)
 IpythonShell = InteractiveShell | Shell
@@ -20,9 +20,7 @@ class _IpyShowSyntaxErrorPost7(Protocol):
     def __call__(self, filename: str | None = ..., running_compile_code: bool = ...) -> None: ...
 
 class SingletonConfig(type, Generic[_DC]):
-    # ignoring an overly strict mypy check that doesn't account for this
-    # use case. see https://github.com/python/mypy/issues/5144
-    __instance: ClassVar[_DC | None]    # type: ignore[misc]
+    __instance: ClassVar[_DC | None]
     def __call__(cls: Type[_DC], *args: object, **kwargs: object) -> _DC: ...    # type: ignore[misc]
 
 class DavosConfig(metaclass=SingletonConfig):

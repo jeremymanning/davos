@@ -4,7 +4,13 @@
 __all__ = ['generate_parser_func']
 
 
-from IPython.core.inputtransformer import assemble_python_lines
+# `IPython.core.inputtransformer` was removed in IPython 9, so the linter
+# (run against the latest IPython) cannot resolve it. The module is still
+# present in the supported IPython 7.34-8.x range; Task 4 of the M1 plan replaces
+# this import.
+from IPython.core.inputtransformer import (    # pylint: disable=import-error,no-name-in-module
+    assemble_python_lines
+)
 
 from davos import config
 

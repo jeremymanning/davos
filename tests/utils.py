@@ -235,26 +235,6 @@ class mark:
         return func
 
     @classmethod
-    def ipython_post7(cls, func: _F) -> _F:
-        """mark a test that should run only if IPython>=7.0.0"""
-        if (
-                cls._IPYTHON_VERSION != 'latest' and
-                int(cls._IPYTHON_VERSION.split('.')[0]) < 7
-        ):
-            cls._set_skiptest_reason(func, "requires IPython>=7.0.0")
-        return func
-
-    @classmethod
-    def ipython_pre7(cls, func: _F) -> _F:
-        """mark a test that should run only if IPython<7.0.0"""
-        if (
-                cls._IPYTHON_VERSION == 'latest' or
-                int(cls._IPYTHON_VERSION.split('.')[0]) >= 7
-        ):
-            cls._set_skiptest_reason(func, "requires IPython<7.0.0")
-        return func
-
-    @classmethod
     def jupyter(cls, func: _F) -> _F:
         """mark a test that should run only in Jupyter notebooks"""
         if cls._NOTEBOOK_TYPE != 'jupyter':

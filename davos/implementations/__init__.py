@@ -71,32 +71,21 @@ else:
 
     _set_custom_showsyntaxerror()
 
-    if import_environment == 'IPython<7.0':
-        from davos.implementations.ipython_pre7 import (
-            _activate_helper,
-            _deactivate_helper,
-            generate_parser_func
-        )
-        from davos.implementations.jupyter import (
+    from davos.implementations.ipython_post7 import (
+        _activate_helper,
+        _deactivate_helper,
+        generate_parser_func
+    )
+    if import_environment == 'Colaboratory':
+        from davos.implementations.colab import (
             auto_restart_rerun,
             prompt_restart_rerun_buttons
         )
     else:
-        from davos.implementations.ipython_post7 import (
-            _activate_helper,
-            _deactivate_helper,
-            generate_parser_func
+        from davos.implementations.jupyter import (
+            auto_restart_rerun,
+            prompt_restart_rerun_buttons
         )
-        if import_environment == 'Colaboratory':
-            from davos.implementations.colab import (
-                auto_restart_rerun,
-                prompt_restart_rerun_buttons
-            )
-        else:
-            from davos.implementations.jupyter import (
-                auto_restart_rerun,
-                prompt_restart_rerun_buttons
-            )
 
 from davos.core.core import check_conda, smuggle, parse_line
 

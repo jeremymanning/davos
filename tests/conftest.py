@@ -658,12 +658,7 @@ def pytest_collect_file(
                 return None
         else:
             driver_cls = JupyterDriver
-            run_ipy_post7_tests = (IPYTHON_VERSION == 'latest' or int(IPYTHON_VERSION.split('.')[0]) >= 7)
-            if (
-                    path.basename == 'test_colab.ipynb'
-                    or (path.basename == 'test_ipython_pre7.ipynb' and run_ipy_post7_tests)
-                    or (path.basename == 'test_ipython_post7.ipynb' and not run_ipy_post7_tests)
-            ):
+            if path.basename == 'test_colab.ipynb':
                 return None
         return NotebookFile.from_parent(parent, fspath=path, driver_cls=driver_cls)
     return None
@@ -693,14 +688,6 @@ def pytest_runtest_setup(item: pytest.Item):
             missing_reqs.append('Google Colab')
         elif mark.name == 'jupyter' and NOTEBOOK_TYPE != 'jupyter':
             missing_reqs.append('Jupyter notebooks')
-        elif (mark.name == 'ipython_pre7' and
-                (IPYTHON_VERSION == 'latest' or
-                 int(IPYTHON_VERSION.split('.')[0]) >= 7)):
-            missing_reqs.append('IPython<7.0.0')
-        elif (mark.name == 'ipython_post7' and
-              IPYTHON_VERSION != 'latest' and
-              int(IPYTHON_VERSION.split('.')[0]) < 7):
-            missing_reqs.append('IPython>=7.0.0')
 
     if missing_reqs:
         pytest.skip(f"Test requires {', '.join(missing_reqs)}")

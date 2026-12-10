@@ -266,7 +266,7 @@ class Project(metaclass=ProjectChecker):
                 print(f"{self.name} not removed")
                 return
         shutil.rmtree(self.project_dir)
-        if self == config._project:
+        if self == config.project:
             self.project_dir.mkdir()
 
     def rename(self, new_name):
@@ -646,7 +646,7 @@ def get_notebook_path():
     kernel_filepath = ipykernel.connect.get_connection_file()
     kernel_id = kernel_filepath.split('/kernel-')[-1].split('.json')[0]
 
-    nbserver_list_cmd = f'jupyter {config._jupyter_interface} list'
+    nbserver_list_cmd = f'jupyter {config._jupyter_interface} list'    # pylint: disable=protected-access
     try:
         running_nbservers_stdout = run_shell_command(nbserver_list_cmd,
                                                      live_stdout=False)
@@ -800,7 +800,7 @@ def prune_projects(yes=False):
     for project_dir in DAVOS_PROJECT_DIR.iterdir():
         if (
                 not project_dir.is_dir()
-                or project_dir.name == config._project.safe_name
+                or project_dir.name == config.project.safe_name
         ):
             # skip .DS_Store files and the project currently in use
             continue
@@ -828,39 +828,39 @@ def prune_projects(yes=False):
             shutil.rmtree(DAVOS_PROJECT_DIR.joinpath(project_dirname))
     elif to_remove:
         # escape codes for styled output
-        ANSI_BOLD = '\033[1m'
-        ANSI_RED = '\033[31m'
-        ANSI_GREEN = '\033[32m'
-        ANSI_BLUE = '\033[34m'
-        ANSI_YELLOW = '\033[93m'
-        ANSI_RESET = '\033[0m'
-        RIGHT_ARROW = '\u2192'
-        CURRENT_PROJECT_INDICATOR = f'{ANSI_BOLD}{ANSI_BLUE}      {RIGHT_ARROW}{ANSI_RESET}'
+        ansi_bold = '\033[1m'
+        ansi_red = '\033[31m'
+        ansi_green = '\033[32m'
+        ansi_blue = '\033[34m'
+        ansi_yellow = '\033[93m'
+        ansi_reset = '\033[0m'
+        right_arrow = '\u2192'
+        current_project_indicator = f'{ansi_bold}{ansi_blue}      {right_arrow}{ansi_reset}'
         # removed/kept/failed to remove/current selection indicators for
         # each project as they're iteratively processed
-        statuses = [CURRENT_PROJECT_INDICATOR] + ["       "] * (len(to_remove) - 1)
-        template = f"{ANSI_BOLD}Found {len(to_remove)} unused projects:{ANSI_RESET}"
+        statuses = [current_project_indicator] + ["       "] * (len(to_remove) - 1)
+        template = f"{ansi_bold}Found {len(to_remove)} unused projects:{ansi_reset}"
         for filepath in to_remove.values():
             template = f"{template}\n{{}} AbstractProject({filepath})"
 
         for i, (project_dirname, as_filepath) in enumerate(to_remove.items()):
             prompt = (
                 f"{template.format(*statuses)}\n\n"
-                f"Remove {ANSI_BOLD}AbstractProject({as_filepath}){ANSI_RESET}?"
+                f"Remove {ansi_bold}AbstractProject({as_filepath}){ansi_reset}?"
             )
             remove = prompt_input(prompt, default='y')
             if remove:
                 try:
                     shutil.rmtree(DAVOS_PROJECT_DIR.joinpath(project_dirname))
-                except Exception:
-                    statuses[i] = f"{ANSI_BOLD}{ANSI_YELLOW}failed to remove{ANSI_RESET}"
+                except OSError:
+                    statuses[i] = f"{ansi_bold}{ansi_yellow}failed to remove{ansi_reset}"
                 else:
-                    statuses[i] = f"{ANSI_BOLD}{ANSI_RED}removed{ANSI_RESET}"
+                    statuses[i] = f"{ansi_bold}{ansi_red}removed{ansi_reset}"
             else:
-                statuses[i] = f"   {ANSI_BOLD}{ANSI_GREEN}kept{ANSI_RESET}"
+                statuses[i] = f"   {ansi_bold}{ansi_green}kept{ansi_reset}"
 
             if i + 1 < len(to_remove):
-                statuses[i + 1] = CURRENT_PROJECT_INDICATOR
+                statuses[i + 1] = current_project_indicator
             # update project removal statuses and prompt in place
             clear_output(wait=False)
         # print final status for all projects processed

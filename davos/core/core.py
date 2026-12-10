@@ -724,10 +724,8 @@ def parse_line(line):
     --------
     regexps.smuggle_statement_regex :
         Regexp for `smuggle` statements.
-    implementations.ipython_pre7.generate_parser_func :
-        Generates full parser wrapper function for `IPython<7.0`.
     implementations.ipython_post7.generate_parser_func :
-        Generates full parser wrapper function for `IPython<7.0`.
+        Generates full parser wrapper function for `IPython>=7.0`.
 
     Notes
     -----
@@ -1047,6 +1045,9 @@ def smuggle(
     onion = Onion(pkg_name, installer=installer,
                   args_str=args_str, **installer_kwargs)
 
+    # always assigned below: by the import in the `try` block or, if the
+    # package needs to be (re)installed, by the import after installation
+    smuggled_obj = None
     if onion.is_installed:
         try:
             # Unlike regular import, can be called on non-module items:
@@ -1209,8 +1210,8 @@ def smuggle(
                 warnings.warn(msg, RuntimeWarning, stacklevel=3)
 
         if (
-                config._project is None and
-                config._pip_executable != config._default_pip_executable
+                config.project is None and
+                config._pip_executable != config._default_pip_executable    # pylint: disable=protected-access
         ):
             # setting `davos.pip_executable` to a non-default value
             # changes the executable used in all cases, but only affects
