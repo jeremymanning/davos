@@ -133,3 +133,63 @@ def uv_exe() -> Path:
     if exe is None:
         pytest.skip("uv is not installed: the uv installer tests cannot run")
     return exe
+
+
+@pytest.fixture(scope="session")
+def conda_exe() -> Path:
+    """The conda executable davos would use (skips if there is none)."""
+    from davos.core.installers.conda import find_conda
+
+    exe = find_conda("conda")
+    if exe is None:
+        pytest.skip("conda is not installed: the conda installer tests cannot run")
+    return exe
+
+
+@pytest.fixture(scope="session")
+def mamba_exe() -> Path:
+    """The mamba executable davos would use (skips if there is none)."""
+    from davos.core.installers.conda import find_conda
+
+    exe = find_conda("mamba")
+    if exe is None:
+        pytest.skip("mamba is not installed: the mamba installer tests cannot run")
+    return exe
+
+
+@pytest.fixture(scope="session")
+def conda_target(
+    tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
+) -> Callable[..., InstallTarget]:
+    """Factory `(flavor, name="main")`: a real conda-forge environment with Python 3.11, cached per key.
+
+    Tests that install into the environment must pass their own `name`.
+    """
+    cache: dict[tuple[str, str], InstallTarget] = {}
+
+    def _make(flavor: str, name: str = "main") -> InstallTarget:
+        key = (flavor, name)
+        if key not in cache:
+            exe = request.getfixturevalue("conda_exe" if flavor == "conda" else "mamba_exe")
+            prefix = tmp_path_factory.mktemp(f"cenv-{flavor}") / name
+            subprocess.run(
+                [
+                    str(exe),
+                    "create",
+                    "--prefix",
+                    str(prefix),
+                    "--yes",
+                    "--quiet",
+                    "--override-channels",
+                    "--channel",
+                    "conda-forge",
+                    "python=3.11",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            cache[key] = InstallTarget.from_prefix(prefix, "conda")
+        return cache[key]
+
+    return _make

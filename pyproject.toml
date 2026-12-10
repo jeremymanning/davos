@@ -112,9 +112,6 @@ disable = [
 exclude-protected = [
     # davos.core.config.DavosConfig attributes
     "_active",
-    "_conda_avail",
-    "_conda_env",
-    "_conda_envs_dirs",
     "_ipy_showsyntaxerror_orig",
     "_ipython_shell",
     "_pip_executable",

@@ -1,0 +1,240 @@
+"""CondaInstaller / MambaInstaller against real conda and mamba environments from conda-forge."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path, PurePath
+
+import pytest
+from packaging.version import Version
+
+from davos.core.exceptions import InstallerError, OnionArgumentError, UnsafeTargetError
+from davos.core.installers import _INSTALLER_CLASSES, get_installer
+from davos.core.installers.base import (
+    Installer,
+    InstallTarget,
+    PlannedChange,
+    _python_relative_path,
+    installer_env,
+)
+from davos.core.installers.conda import (
+    CONDA_DROP_ENV,
+    conda_root_prefix,
+    find_conda,
+    parse_conda_version,
+)
+from davos.core.installers.specs import conda_to_pep440
+
+CF = ("--channel", "conda-forge", "--override-channels")
+
+
+def _tabulate_metas(target: InstallTarget) -> list[Path]:
+    return list((target.prefix / "conda-meta").glob("tabulate-*.json"))
+
+
+@pytest.mark.parametrize(
+    ("spec", "pep440"),
+    [
+        ("numpy", "numpy"),
+        ("numpy=1.26", "numpy==1.26.*"),
+        ("numpy=1.26.4=py311h1", "numpy==1.26.4.*"),
+        ("numpy==1.26.4", "numpy==1.26.4"),
+        ("numpy>=1.26,<2", "numpy<2,>=1.26"),
+        ("numpy~=1.26", "numpy~=1.26"),
+        ("numpy=1.26.*", "numpy==1.26.*"),
+        ("conda-forge::numpy=1.26", "numpy==1.26.*"),
+        ("python-dateutil=2.8", "python-dateutil==2.8.*"),
+    ],
+)
+def test_conda_to_pep440(spec, pep440):
+    assert str(conda_to_pep440(spec)) == pep440
+
+
+@pytest.mark.parametrize(
+    "spec",
+    ["numpy[version='>=1']", "numpy=1.2|1.3", "numpy 1.2", "numpy >=1.2", "=1.2", "numpy=1.2=b=c"],
+)
+def test_conda_to_pep440_rejects(spec):
+    with pytest.raises(OnionArgumentError, match="cannot be used in an onion comment"):
+        conda_to_pep440(spec)
+
+
+def test_parse_conda_version():
+    assert parse_conda_version("conda 26.9.4\n") == Version("26.9.4")
+    assert parse_conda_version("2.9.0\n") == Version("2.9.0")
+    with pytest.raises(ValueError, match="version"):
+        parse_conda_version("nothing here")
+
+
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_find_conda_and_root_prefix(flavor, request):
+    exe = request.getfixturevalue(f"{flavor}_exe")
+    assert find_conda(flavor) == exe
+    root = conda_root_prefix(exe)
+    assert (root / "conda-meta").is_dir()
+    assert get_installer(flavor).available()
+
+
+def test_find_conda_prefers_the_environment_variable(conda_exe, monkeypatch, tmp_path):
+    fake = tmp_path / "my-conda"
+    fake.write_text("")
+    monkeypatch.setenv("CONDA_EXE", str(fake))
+    assert find_conda("conda") == fake
+    monkeypatch.setenv("CONDA_EXE", str(tmp_path / "missing"))
+    assert find_conda("conda") != tmp_path / "missing"
+
+
+def test_conda_unavailable_reason(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.delenv("CONDA_EXE", raising=False)
+    monkeypatch.delenv("MAMBA_EXE", raising=False)
+    assert get_installer("conda").unavailable_reason() == "conda executable not found"
+    with pytest.raises(InstallerError, match="mamba executable not found"):
+        get_installer("mamba").dry_run(["tabulate"], InstallTarget.from_prefix(tmp_path, "conda"), ())
+
+
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_dry_run_then_install(flavor, conda_target):
+    inst, target = get_installer(flavor), conda_target(flavor)
+    assert PlannedChange("tabulate", None, "0.9.0") in inst.dry_run(["tabulate=0.9.0"], target, CF).changes
+    assert not _tabulate_metas(target)
+    inst.install(["tabulate=0.9.0"], target, CF, live=False)
+    assert list((target.prefix / "conda-meta").glob("tabulate-0.9.0-*.json"))
+    assert inst.dry_run(["tabulate=0.9.0"], target, CF).is_noop
+
+
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_refuses_base_and_non_conda_targets(flavor, conda_exe, venv_target, request):
+    request.getfixturevalue(f"{flavor}_exe")
+    inst = get_installer(flavor)
+    base = InstallTarget.from_prefix(conda_root_prefix(conda_exe), "conda")
+    with pytest.raises(UnsafeTargetError, match="base environment"):
+        inst.dry_run(["tabulate"], base, CF)
+    with pytest.raises(UnsafeTargetError, match="base environment"):
+        inst.install(["tabulate"], base, CF, live=False)
+    with pytest.raises(UnsafeTargetError, match="not a conda environment"):
+        inst.dry_run(["tabulate"], venv_target, CF)
+    with pytest.raises(UnsafeTargetError, match="not a conda environment"):
+        inst.install(["tabulate"], venv_target, CF, live=False)
+
+
+def test_conda_refuses_python_change(conda_target):
+    with pytest.raises(UnsafeTargetError, match="would change the Python interpreter"):
+        get_installer("conda").dry_run(["python=3.12"], conda_target("conda"), CF)
+
+
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_unsatisfiable_request_raises(flavor, conda_target):
+    with pytest.raises(InstallerError):
+        get_installer(flavor).dry_run(["davos-no-such-package-0123"], conda_target(flavor), CF)
+
+
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_requirement_after_double_dash_is_not_an_option(flavor, conda_target):
+    # Without `--`, `--dry-run` would be taken as an option and nothing would be installed (exit 0).
+    target = conda_target(flavor, "double-dash")
+    with pytest.raises(InstallerError):
+        get_installer(flavor).install(["tabulate=0.9.0", "--dry-run"], target, CF, live=False)
+    assert not _tabulate_metas(target)
+
+
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_relative_prefix_is_made_absolute(flavor, conda_target, monkeypatch):
+    # mamba reads a relative `--prefix` as an environment name
+    target = conda_target(flavor, "relative")
+    monkeypatch.chdir(target.prefix.parent)
+    relative = InstallTarget(
+        python=target.python,
+        prefix=Path(target.prefix.name),
+        site_packages=target.site_packages,
+        kind="conda",
+    )
+    plan = get_installer(flavor).dry_run(["tabulate=0.9.0"], relative, CF)
+    assert PlannedChange("tabulate", None, "0.9.0") in plan.changes
+
+
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_ignores_redirecting_and_noop_env_vars(flavor, conda_target, monkeypatch, request):
+    """Real tools, a decoy environment as every redirect target (see the comment on CONDA_DROP_ENV)."""
+    exe = request.getfixturevalue(f"{flavor}_exe")
+    target, decoy = conda_target(flavor, "env-target"), conda_target(flavor, "env-decoy")
+    noop = f"{flavor.upper()}_DOWNLOAD_ONLY"
+    # proof that the variable matters: with it, the raw tool exits 0 and installs nothing
+    raw = [str(exe), "install", "--prefix", str(target.prefix), "--yes", *CF, "--", "tabulate=0.9.0"]
+    subprocess.run(raw, check=True, capture_output=True, env={**os.environ, noop: "true"})
+    assert not _tabulate_metas(target)
+    for var in CONDA_DROP_ENV:
+        value = "true" if var.endswith(("_ONLY", "_RUN", "_JSON")) else str(decoy.prefix)
+        monkeypatch.setenv(var, value)
+    inst = get_installer(flavor)
+    assert PlannedChange("tabulate", None, "0.9.0") in inst.dry_run(["tabulate=0.9.0"], target, CF).changes
+    inst.install(["tabulate=0.9.0"], target, CF, live=False)
+    assert _tabulate_metas(target)
+    assert not _tabulate_metas(decoy)
+
+
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_prefix_wins_over_rc_file(flavor, conda_target, monkeypatch, tmp_path, request):
+    """A CONDARC naming other environment locations does not move an install (verified, not assumed)."""
+    request.getfixturevalue(f"{flavor}_exe")
+    target, decoy = conda_target(flavor, "rc-target"), conda_target(flavor, "rc-decoy")
+    rc = tmp_path / "condarc.yml"
+    rc.write_text(
+        f"envs_dirs: ['{(tmp_path / 'decoy-envs').as_posix()}']\n"
+        f"default_activation_env: '{decoy.prefix.as_posix()}'\n"
+        f"pkgs_dirs: ['{(tmp_path / 'decoy-pkgs').as_posix()}']\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CONDARC", str(rc))
+    inst = get_installer(flavor)
+    inst.install(["tabulate=0.9.0"], target, CF, live=False)
+    assert _tabulate_metas(target)
+    assert not _tabulate_metas(decoy)
+    assert not (tmp_path / "decoy-envs").exists()
+
+
+def test_every_registered_installer_drops_something():
+    for name in _INSTALLER_CLASSES:
+        drop = get_installer(name).drop_env
+        assert drop
+        assert all(v and v == v.upper() for v in drop)
+    assert get_installer("mamba").drop_env == get_installer("conda").drop_env == CONDA_DROP_ENV
+    assert set(installer_env(["PATH"])) == {k for k in os.environ if k.upper() != "PATH"}
+
+
+def test_an_installer_without_drop_env_is_refused_at_class_creation():
+    with pytest.raises(TypeError, match="drop_env"):
+
+        class Forgetful(Installer):  # pylint: disable=unused-variable
+            name = "pip"
+
+    with pytest.raises(TypeError, match="drop_env"):
+
+        class Empty(Installer):  # pylint: disable=unused-variable
+            name = "pip"
+            drop_env = ()
+
+
+@pytest.mark.parametrize(
+    ("kind", "os_name", "expected"),
+    [
+        ("conda", "nt", PurePath("python.exe")),
+        ("venv", "nt", PurePath("Scripts", "python.exe")),
+        ("conda", "posix", PurePath("bin", "python")),
+        ("venv", "posix", PurePath("bin", "python")),
+    ],
+)
+def test_python_relative_path(kind, os_name, expected):
+    assert _python_relative_path(kind, os_name) == expected
+
+
+def test_from_prefix_python_is_the_real_interpreter(conda_target):
+    target = conda_target("conda")
+    out = subprocess.run(
+        [str(target.python), "-c", "import sys; print(sys.prefix)"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert Path(out).resolve() == target.prefix.resolve()

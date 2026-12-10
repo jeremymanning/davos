@@ -67,11 +67,6 @@ class DavosConfig(metaclass=SingletonConfig):
                 upon smuggling a package that cannot be dynamically
                 reloaded (Note: currently implemented for Jupyter
                 notebooks only)
-            conda_env: str or None
-                NOTE: NOT CURRENTLY SUPPORTED.
-                The name of the resident conda environment of the
-                current Python interpreter, if running within a `conda`
-                environment. Otherwise, `None`.
             confirm_install : bool
                 If `True` (default: `False`), prompt for user input
                 before installing any smuggled packages not already
@@ -107,14 +102,8 @@ class DavosConfig(metaclass=SingletonConfig):
                 dependencies and therefore generate extensive output.
         **Read-only fields**:
             conda_avail : bool
-                NOTE: NOT CURRENTLY SUPPORTED.
-                Whether or not `conda` is installed and the `conda`
-                executable is accessible from the Python interpreter
-            conda_envs_dirs : dict or None
-                NOTE: NOT CURRENTLY SUPPORTED.
-                If `conda_avail` is `True`, a mapping of conda
-                environment names to their environment directories.
-                Otherwise, `None`.
+                Whether or not `conda` or `mamba` is installed and
+                usable from the Python interpreter
             environment : {'Python', 'IPython>=7.0', 'Colaboratory'}
                 The environment in which `davos` is running. Determines
                 which interchangeable implementation functions are used,
@@ -207,8 +196,6 @@ class DavosConfig(metaclass=SingletonConfig):
                     self._environment = 'Colaboratory'
                 else:
                     self._environment = 'IPython>=7.0'
-        self._conda_avail = None
-        self._conda_envs_dirs = None
         self._default_pip_executable = self._find_default_pip_executable()
         self._ipy_showsyntaxerror_orig = None
         self._jupyter_interface = _get_jupyter_interface()
@@ -224,7 +211,6 @@ class DavosConfig(metaclass=SingletonConfig):
         ########################################
         self._active = True
         self._auto_rerun = False
-        self._conda_env = None
         self._confirm_install = False
         self._noninteractive = False
         self._project = None
@@ -236,10 +222,6 @@ class DavosConfig(metaclass=SingletonConfig):
         cls_name = self.__class__.__name__
         base_indent = len(cls_name) + 1
         attrs_in_repr = ['active', 'auto_rerun']
-        if self._conda_avail is not None:
-            attrs_in_repr.append('conda_avail')
-            if self._conda_avail is True:
-                attrs_in_repr.extend(['conda_env', 'conda_envs_dirs'])
         attrs_in_repr.extend([
             'confirm_install',
             'environment',
@@ -299,6 +281,17 @@ class DavosConfig(metaclass=SingletonConfig):
                 'automatic rerunning of cells not available in Colaboratory'
             )
         self._auto_rerun = value
+
+    @property
+    def conda_avail(self) -> bool:
+        """Whether conda or mamba is available (read-only)."""
+        # imported lazily: the installers import davos.core.exceptions/config
+        from davos.core.installers import get_installer
+        return any(get_installer(name).available() for name in ('conda', 'mamba'))
+
+    @conda_avail.setter
+    def conda_avail(self, _):
+        raise DavosConfigError('conda_avail', 'field is read-only')
 
     @property
     def confirm_install(self):

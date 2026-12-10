@@ -13,7 +13,6 @@ loading them into the user's namespace, and more.
 # pylint: disable=too-many-lines
 __all__ = [
     'capture_stdout',
-    'check_conda',
     'get_previously_imported_pkgs',
     'handle_alternate_pip_executable',
     'import_name',
@@ -45,7 +44,6 @@ else:
 
 from davos import config
 from davos.core.exceptions import (
-    DavosError,
     InstallerError,
     OnionArgumentError,
     OnionParserError,
@@ -60,7 +58,6 @@ from davos.core.regexps import (
 )
 # noinspection PyUnresolvedReferences
 from davos.implementations import (
-    _check_conda_avail_helper,
     _run_shell_command_helper,
     auto_restart_rerun,
     prompt_restart_rerun_buttons
@@ -116,84 +113,6 @@ class capture_stdout:    # pylint: disable=invalid-name
             stream.write(data)
         self.sys_stdout_write(data)
         sys.stdout.flush()
-
-
-def check_conda():
-    """
-    Check whether conda is installed and get environment info, if so.
-
-    Called lazily to set values for `conda_avail`, `conda_env`, and
-    `conda_envs_dirs` config fields. Checks whether the conda executable
-    is available by running `conda list IPython` (via environment-
-    dependent `_check_conda_avail_helper()` function). If successful,
-    parses command output for name of active conda environment. Also
-    parses {env_name: env_path} mapping of all available environments
-    from the output of `conda info --envs`.
-
-    Raises
-    ------
-    DavosError
-        If the environment mapping could be parsed from the output of
-        `conda info --envs`, but the active environment name couldn't be
-        parsed from the output of `conda list IPython`
-    """
-    conda_list_output = _check_conda_avail_helper()
-    if conda_list_output is None:
-        config._conda_avail = False
-        return
-
-    config._conda_avail = True
-    # try to create mapping of environment names to paths to validate
-    # environments used in onion comments or to set config.conda_env.
-    # Want both names and paths so we can check both `-n`/`--name` &
-    # `-p`/`--prefix` when parsing onion comments
-    envs_dict_command = r"conda info --envs | grep -E '^\w' | sed -E 's/ +\*? +/ /g'"
-    # noinspection PyBroadException
-    try:
-        conda_info_output = run_shell_command(envs_dict_command,
-                                              live_stdout=False)
-        # noinspection PyTypeChecker
-        envs_dirs_dict = dict(map(str.split, conda_info_output.splitlines()))
-    except Exception:    # pylint: disable=broad-except
-        # if no environments are found or output can't be parsed for
-        # some reason, just count any conda env provided as valid. This
-        # doesn't cause any major problems, we just can't catch errors
-        # as early and defer to the conda executable to throw an error
-        # when the user actually goes to install a package into an
-        # environment that doesn't exist.
-        # (just set to None so it can be referenced down below)
-        envs_dirs_dict = None
-
-    config._conda_envs_dirs = envs_dirs_dict
-    # format of first line of output seems to reliably be: `# packages
-    # in environment at /path/to/environment/dir:` but can't hurt to
-    # parse more conservatively since output is so short
-    for word in conda_list_output.split():
-        if '/' in word:
-            env_name = word.split('/')[-1].rstrip(':')
-            if (
-                    envs_dirs_dict is not None and
-                    env_name not in envs_dirs_dict.keys()
-            ):
-                continue
-            config._conda_env = env_name
-            return
-
-    if envs_dirs_dict is not None:
-        # if we somehow fail to parse the environment directory path
-        # from the output, but we DID successfully create the
-        # environment mapping, something weird is going on and it's
-        # worth throwing an error with some info now. Otherwise, defer
-        # potential errors to conda executable
-        raise DavosError(
-            "Failed to programmatically determine path to conda environment "
-            "directory. If you want to install smuggled packages using conda, "
-            "you can either:\n\t1. set `davos.conda_env_path` to your "
-            "environment's path (e.g., $CONDA_PREFIX/envs/this_env)\n\t2. "
-            "pass the environment path to `-p`/`--prefix` in each onion "
-            "comment\n\t3. pass your environment's name to `-n`/`--name` in "
-            "each onion comment"
-        )
 
 
 def get_previously_imported_pkgs(install_cmd_stdout, installer):

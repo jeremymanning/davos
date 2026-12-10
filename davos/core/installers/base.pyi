@@ -2,7 +2,7 @@ import subprocess
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import ClassVar, Final, Literal
 
 from packaging.version import Version
@@ -17,6 +17,7 @@ PARENT_PTH: Final[str]
 
 def installer_env(drop: Iterable[str]) -> dict[str, str]: ...
 def _site_packages(prefix: Path) -> Path: ...
+def _python_relative_path(kind: Literal["venv", "conda"], os_name: str) -> PurePath: ...
 
 @dataclass(frozen=True)
 class InstallTarget:
@@ -49,6 +50,7 @@ def installed_versions(target: InstallTarget) -> dict[str, str]: ...
 class Installer(ABC):
     name: ClassVar[InstallerName]
     drop_env: ClassVar[tuple[str, ...]]
+    def __init_subclass__(cls, **kwargs: object) -> None: ...
     def available(self) -> bool: ...
     @abstractmethod
     def unavailable_reason(self) -> str: ...

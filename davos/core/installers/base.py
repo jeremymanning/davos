@@ -10,7 +10,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.metadata import distributions
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import ClassVar, Literal
 
 from packaging.utils import canonicalize_name
@@ -51,6 +51,13 @@ def _site_packages(prefix: Path) -> Path:
     return Path(sysconfig.get_path("purelib", scheme=scheme, vars={"base": base, "platbase": base}))
 
 
+def _python_relative_path(kind: Literal["venv", "conda"], os_name: str) -> PurePath:
+    """The interpreter's path below a prefix: conda puts `python.exe` at the root on Windows."""
+    if os_name != "nt":
+        return PurePath("bin", "python")
+    return PurePath("python.exe") if kind == "conda" else PurePath("Scripts", "python.exe")
+
+
 @dataclass(frozen=True)
 class InstallTarget:
     """The environment an installer installs into."""
@@ -76,10 +83,7 @@ class InstallTarget:
     @classmethod
     def from_prefix(cls, prefix: Path, kind: Literal["venv", "conda"]) -> InstallTarget:
         """The environment at `prefix`, with its interpreter and site-packages derived."""
-        if os.name == "nt":
-            python = prefix / "Scripts" / "python.exe"
-        else:
-            python = prefix / "bin" / "python"
+        python = prefix / _python_relative_path(kind, os.name)
         return cls(python=python, prefix=prefix, site_packages=_site_packages(prefix), kind=kind)
 
 
@@ -150,8 +154,15 @@ class Installer(ABC):
     """A package manager davos can install with."""
 
     name: ClassVar[InstallerName]
-    #: location-steering environment variables removed from every subprocess
-    drop_env: ClassVar[tuple[str, ...]] = ()
+    #: environment variables removed from every subprocess (location-steering
+    #: ones and ones that turn installs into no-ops); required, never empty
+    drop_env: ClassVar[tuple[str, ...]]
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        """Refuse a concrete installer (one that sets `name`) without a non-empty `drop_env`."""
+        super().__init_subclass__(**kwargs)
+        if "name" in cls.__dict__ and not getattr(cls, "drop_env", ()):
+            raise TypeError(f"{cls.__name__} must set a non-empty `drop_env` tuple")
 
     def available(self) -> bool:
         """Whether this installer can run here."""

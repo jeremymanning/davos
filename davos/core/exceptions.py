@@ -183,6 +183,10 @@ class TheNightIsDarkAndFullOfErrors(SmugglerError):
     """A little Easter egg for anyone who tries to `smuggle davos`."""
 
 
+class UnsafeTargetError(SmugglerError):
+    """An install target davos refuses to touch (e.g. a conda base environment)."""
+
+
 class InstallerError(SmugglerError, CalledProcessError):
     """
     Class for errors related to the installer program.

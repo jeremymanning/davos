@@ -26,9 +26,6 @@ class SingletonConfig(type, Generic[_DC]):
 class DavosConfig(metaclass=SingletonConfig):
     _active: bool
     _auto_rerun: bool
-    _conda_avail: bool | None
-    _conda_env: str | None
-    _conda_envs_dirs: dict[str, str] | None
     _confirm_install: bool
     _default_pip_executable: str | None
     _environment: _Environment
@@ -59,14 +56,6 @@ class DavosConfig(metaclass=SingletonConfig):
     def conda_avail(self) -> bool: ...
     @conda_avail.setter
     def conda_avail(self, _: object) -> NoReturn: ...
-    @property
-    def conda_env(self) -> str | None: ...
-    @conda_env.setter
-    def conda_env(self, new_env: str) -> None: ...
-    @property
-    def conda_envs_dirs(self) -> dict[str, str] | None: ...
-    @conda_envs_dirs.setter
-    def conda_envs_dirs(self, _: object) -> NoReturn: ...
     @property
     def confirm_install(self) -> bool: ...
     @confirm_install.setter
