@@ -1,0 +1,37 @@
+name: CI Tests
+
+on:
+  push:
+    paths-ignore:
+      - "paper/**"
+  pull_request:
+    paths-ignore:
+      - "paper/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Install davos and test dependencies
+        # The CI runner's own Python is the throwaway kernel environment, so
+        # install into it directly (--system) rather than into a virtualenv.
+        run: uv pip install --system -e ".[tests]" -r tests/kernel-requirements.txt
+      - name: Run tests
+        run: pytest tests/ -v
+      - name: Type check
+        run: mypy davos/
+      - name: Lint
+        run: pylint davos/

@@ -155,7 +155,16 @@ class OnionParser(ArgumentParser):
             if isinstance(e, OnionArgumentError):
                 raise
             if isinstance(e, ArgumentError):
-                raise OnionArgumentError(msg=e.message,
+                msg = e.message
+                # Python 3.13+ raises a missing required (positional /
+                # editable) group as an `ArgumentError` instead of
+                # calling `self.error()`, so word it the same way
+                if (
+                        msg.startswith('one of the arguments ') and
+                        msg.endswith(' is required')
+                ):
+                    msg = 'Onion comment must specify a package name'
+                raise OnionArgumentError(msg=msg,
                                          argument=e.argument_name,
                                          onion_txt=self._args) from None
             raise OnionArgumentError(msg=e.args[0],
