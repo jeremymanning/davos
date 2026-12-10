@@ -304,16 +304,11 @@ will load [`hypertools`](https://hypertools.readthedocs.io/en/latest/) (aliased 
 [`pip-install`](https://pip.pypa.io/en/stable/topics/vcs-support) command. See the
 [notes on smuggling from VCS](#notes-vcs-smuggle) below for additional info.
 
-If a different version of the package has already been imported, `davos` raises an error instead of installing it (see
-[the notes on already-imported packages](#notes-c-extensions)).
+And with [a few exceptions](#notes-c-extensions), smuggling a specific package version will work _even if the package
+has already been imported_!
 
 **Note**: `davos` supports Python 3.11 and later, and [IPython](https://ipython.readthedocs.io/en/stable/) 7.34
-through 9.x. The `smuggle` statement is available in IPython environments (e.g., [Jupyter](https://jupyter.org/) and
-[Colaboratory](https://colab.research.google.com/) notebooks). In "regular" (i.e., non-interactive) Python scripts, the
-statement is not available, but the function `davos.smuggle(name, onion=None, *, top_level=False)` can be called
-directly: it installs (if needed) and imports `name` (a module path such as `"numpy"` or `"os.path"`) and returns the
-imported object, or the top-level package if `top_level=True`. `onion` is the text of an onion comment without the
-leading `#` (e.g., `davos.smuggle("numpy", "pip: numpy==1.23.1")`).
+through 9.x.
 
 
 ### Use Cases
@@ -659,13 +654,12 @@ fields is available [below](#config-reference):
 | :---: | --- | :---: | :---: | :---: |
 | `active` | Whether or not the `davos` parser should be run on subsequent input (cells, in Jupyter/Colab notebooks). Setting to `True` activates the `davos` parser, enables the `smuggle` keyword, and injects the `smuggle()` function into the user namespace. Setting to `False` deactivates the `davos` parser, disables the `smuggle` keyword, and removes "`smuggle`" from the user namespace (if it holds a reference to the `smuggle()` function). See [How it Works](#how-it-works) for more info. | `bool` | `True` | ✅ |
 | `allow_outside_project` | If `True`, `davos` may install packages outside of a Project (i.e., into the runtime environment when `davos.project` is `None`) without asking for confirmation. Default is `True` if the environment variable `DAVOS_ALLOW_OUTSIDE_PROJECT` is `1`, `true`, or `yes` (case-insensitive) | `bool` | `False` | ✅ |
-| `auto_rerun` | Has no effect in this development version: smuggling a different version of an already-imported package raises an `ImportedPackageConflictError` (see [the notes on already-imported packages](#notes-c-extensions)) instead of restarting the interpreter. | `bool` | `False` | ✅ (**Jupyter notebooks only**) |
-| `bubbles` | Has no effect in this development version: every smuggle is installed into the active Project without a "bubble" | `bool` | `True` | ✅ |
+| `auto_rerun` | If `True`, when smuggling a previously-imported package that cannot be reloaded (see [Smuggling packages with C-extensions](#notes-c-extensions)), `davos` will automatically restart the interpreter and rerun all code up to (and including) the current `smuggle` statement. Otherwise, issues a warning and prompts the user with buttons to either restart/rerun or continue running. | `bool` | `False` | ✅ (**Jupyter notebooks only**) |
 | `conda_avail` | Whether `conda` or `mamba` is available | `bool` | N/A | ❌ |
 | `confirm_install` | Whether or not `davos` should require user confirmation (`[y/n]` input) before installing a smuggled package | `bool` | `False` | ✅ |
 | `environment` | A label describing the environment into which `davos` was running. Checked internally to determine which interchangeable implementation functions are used, whether certain config fields are writable, and various other behaviors | `Literal['Python', 'IPython>=7.0', 'Colaboratory']` | N/A | ❌ |
 | `ipython_shell` | The global IPython interactive shell instance | [`IPython.core`<br>`.interactiveshell`<br>`.InteractiveShell`](https://ipython.readthedocs.io/en/stable/api/generated/IPython.core.interactiveshell.html#IPython.core.interactiveshell.InteractiveShell) | N/A | ❌ |
-| `noninteractive` | Set to `True` to run `davos` in non-interactive mode (all user input and confirmation will be disabled). **NB**:<br>1. Setting to `True` disables `confirm_install` if previously enabled <br>2. An already-imported package is never reloaded; smuggling a different version of one raises an error regardless of this setting | `bool` | `False` | ✅ (**Jupyter notebooks only**) |
+| `noninteractive` | Set to `True` to run `davos` in non-interactive mode (all user input and confirmation will be disabled). **NB**:<br>1. Setting to `True` disables `confirm_install` if previously enabled <br>2. If `auto_rerun` is `False` in non-interactive mode, `davos` will throw an error if a smuggled package cannot be reloaded | `bool` | `False` | ✅ (**Jupyter notebooks only**) |
 | `pip_executable` | The path to the `pip` executable used to install smuggled packages. Must be a path (`str` or [`pathlib.Path`](https://docs.python.org/3/library/pathlib.html#pathlib.Path)) to a real file. Default is programmatically determined from the Python environment, and is `None` if no executable can be found (`davos` then runs `sys.executable -m pip`, or falls back to `uv`). `davos` uses this field only if it has been assigned explicitly | `str` or `None` | `pip` exe path or `None` | ✅ |
 | `smuggled` | A cache of packages smuggled during the current interpreter session. Formatted as a `dict` whose keys are package names and values are the (`.split()` and `';'.join()`ed) onion comments. Implemented this way so that any non-whitespace change to installer arguments  re-installation | `dict[str, str]` | `{}` | ❌ |
 | `suppress_stdout` | If `True`, suppress all unnecessary output issued by both `davos` and the installer program. Useful when smuggling packages that need to install many dependencies and therefore generate extensive output. If the installer program throws an error while output is suppressed, both stdout & stderr will be shown with the traceback | `bool` | `False` | ✅ |
@@ -787,19 +781,43 @@ the namespace causes them to throw `NameError`.
     only into the active Project. For an editable install (`-e`), the checkout is created in the Project's `src`
     folder.
 
-- <a name="notes-c-extensions"></a>**Smuggling a different version of a package that has already been imported**
+- <a name="notes-c-extensions"></a>**Smuggling packages with C-extensions**
 
-  `davos` does not reload packages that have already been imported. Some Python packages that rely heavily on custom
-  data types implemented via [C-extensions](https://docs.python.org/3.9/extending/extending.html) (e.g., `numpy`,
-  `pandas`) cannot be reliably reloaded in a running interpreter, and reloading any package leaves objects created from
-  the old version in place.
+  Some Python packages that rely heavily on custom data types implemented via
+  [C-extensions](https://docs.python.org/3.9/extending/extending.html) (e.g., `numpy`, `pandas`) dynamically generate
+  modules defining various C functions and data structures, and link them to the Python interpreter when they are first
+  imported. Depending on how these objects are initialized, they may not be subject to normal garbage collection, and
+  persist despite their reference count dropping to zero. This can lead to unexpected errors when reloading the Python
+  module that creates them, particularly if their dynamically generated source code has been changed (e.g., because the
+  reloaded package is a newer version).
 
-  Before installing anything, `davos` asks the installer for a dry-run plan of what the `smuggle` statement would
-  install. If the plan would change the version of a package (or one of its dependencies) that is already imported,
-  `davos` raises an `ImportedPackageConflictError` that lists each affected package with its loaded version and the
-  version the plan would install, and nothing is installed. The `conflicts` attribute of the exception holds the same
-  information. If the loaded version already satisfies the onion comment, nothing needs to change and no error is raised.
-  To use a different version, restart the interpreter and `smuggle` the package before importing it.
+  This can occasionally affect `davos`'s ability to `smuggle` a new version of a package (or dependency) that was
+  previously imported. To handle this, `davos` first checks each package it installs against
+  [`sys.modules`](https://docs.python.org/3.9/library/sys.html#sys.modules). If a different version has already been
+  loaded by the interpreter, `davos` will attempt to replace it with the requested version. If this fails, `davos` will
+  restore the old package version _in memory_, while replacing it with the new package version _on disk_. This allows
+  subsequent code that uses the non-reloadable module to still execute in most cases, while dependency checks for other
+  packages run against the updated version. Then, depending on the value of `davos.config.auto_rerun`, `davos` will
+  either either automatically restart the interpreter to load the updated package, prompt you to do so, or raise an
+  exception.
+
+- <a name="notes-from-reload"></a>**_`from` ... `import` ..._ statements and reloading modules**
+
+  The Python docs for [`importlib.reload()`](https://docs.python.org/3/library/importlib.html#importlib.reload) include
+  the following caveat:
+  > If a module imports objects from another module using
+  > [`from`](https://docs.python.org/3/reference/simple_stmts.html#from) …
+  > [`import`](https://docs.python.org/3/reference/simple_stmts.html#import) …, calling
+  > [`reload()`](https://docs.python.org/3/library/importlib.html#importlib.reload) for the other module does
+  > not redefine the objects imported from it — one way around this is to re-execute the `from` statement, another is to
+  > use `import` and qualified names (_module.name_) instead.
+
+  The same applies to smuggling packages or modules from which objects have already been loaded. If object _`name`_ from
+  module _`module`_ was loaded using either _`from module import name`_ or _`from module smuggle name`_, subsequently
+  running _`smuggle module    # pip --upgrade`_ will in fact install and load an upgraded version of _`module`_, but the
+  the _`name`_ object will still be that of the old version! To fix this, you can simply run _`from module smuggle
+  name`_ either instead in lieu of or after _`smuggle module`_.
+
 
 - <a name="notes-vcs-smuggle"></a>**Smuggling packages from version control systems**
 
