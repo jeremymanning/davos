@@ -21,3 +21,59 @@ def test_runner_reports_pass_fail_skip(pytester):
     result = pytester.runpytest("test_selftest.ipynb", "-p", "no:cacheprovider")
     result.assert_outcomes(passed=1, failed=1, skipped=1)
     result.stdout.fnmatch_lines(["*AssertionError: deliberate*"])
+
+
+NB_TYPE = 'NOTEBOOK_TYPE = "$NOTEBOOK_TYPE$"'
+
+
+def _write_nb(pytester, name, sources):
+    nb = nbformat.v4.new_notebook(cells=[nbformat.v4.new_code_cell(s) for s in sources])
+    nbformat.write(nb, pytester.path / name)
+
+
+def test_runner_round_trips_html_special_characters_in_failures(pytester):
+    pytester.makeconftest((TESTS_DIR / "conftest.py").read_text())
+    (pytester.path / "utils.py").write_text((TESTS_DIR / "utils.py").read_text())
+    _write_nb(pytester, "test_html.ipynb", [
+        NB_TYPE,
+        "from utils import run_tests",
+        "def test_html():\n    assert '</div>' == '&amp;', 'got </div> & <b>x</b>'",
+        "run_tests()"])
+    result = pytester.runpytest("test_html.ipynb", "-p", "no:cacheprovider")
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(["*assert '</div>' == '&amp;', 'got </div> & <b>x</b>'*",
+                                 "*AssertionError: got </div> & <b>x</b>*"])
+
+
+def test_runner_reports_dead_kernel_once_for_every_test(pytester, monkeypatch):
+    monkeypatch.setenv("DAVOS_TEST_CELL_TIMEOUT", "5")
+    pytester.makeconftest((TESTS_DIR / "conftest.py").read_text())
+    (pytester.path / "utils.py").write_text((TESTS_DIR / "utils.py").read_text())
+    _write_nb(pytester, "test_dead.ipynb", [
+        NB_TYPE,
+        "import os\nfrom utils import run_tests\nwith open('runs.txt', 'a') as f:\n    f.write('x')",
+        "def test_a():\n    pass",
+        "def test_b():\n    pass",
+        "os._exit(1)",
+        "run_tests()"])
+    result = pytester.runpytest("test_dead.ipynb", "-p", "no:cacheprovider")
+    result.assert_outcomes(failed=2)
+    result.stdout.fnmatch_lines(["*notebook execution died/timed out*"])
+    assert (pytester.path / "runs.txt").read_text() == "x"
+
+
+def test_runner_reports_timeout_once_for_every_test(pytester, monkeypatch):
+    monkeypatch.setenv("DAVOS_TEST_CELL_TIMEOUT", "3")
+    pytester.makeconftest((TESTS_DIR / "conftest.py").read_text())
+    (pytester.path / "utils.py").write_text((TESTS_DIR / "utils.py").read_text())
+    _write_nb(pytester, "test_slow.ipynb", [
+        NB_TYPE,
+        "import time\nfrom utils import run_tests\nwith open('runs.txt', 'a') as f:\n    f.write('x')",
+        "def test_a():\n    pass",
+        "def test_b():\n    pass",
+        "time.sleep(60)",
+        "run_tests()"])
+    result = pytester.runpytest("test_slow.ipynb", "-p", "no:cacheprovider")
+    result.assert_outcomes(failed=2)
+    result.stdout.fnmatch_lines(["*notebook execution died/timed out*"])
+    assert (pytester.path / "runs.txt").read_text() == "x"

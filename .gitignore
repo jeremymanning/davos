@@ -19,7 +19,6 @@ davos.egg-info/
 # Mypy daemon status file
 .dmypy.json
 
-# Firefox WebDriver & log file for tests
 
 # scripts & notebooks for scratch/debugging
 scratch/

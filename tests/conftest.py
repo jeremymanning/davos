@@ -15,6 +15,7 @@ import ast
 import html
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,13 +28,17 @@ import pytest
 from nbclient.exceptions import CellExecutionError
 
 # davos never touches the real ~/.davos while testing
-os.environ.setdefault("DAVOS_HOME", tempfile.mkdtemp(prefix="davos-test-home-"))
+_CREATED_DAVOS_HOME: Optional[str] = None
+if "DAVOS_HOME" not in os.environ:
+    _CREATED_DAVOS_HOME = tempfile.mkdtemp(prefix="davos-test-home-")
+    os.environ["DAVOS_HOME"] = _CREATED_DAVOS_HOME
 
 pytest_plugins = ["pytester"]
 
 TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
 
+_ANSI_REGEX = re.compile(r"\x1b\[[0-9;]*m")
 _RESULT_REGEX = re.compile(
     r"<div id='(\w+)_result' style=\"white-space:pre\">(.*)</div>", re.DOTALL
 )
@@ -147,24 +152,31 @@ class NotebookFile(pytest.File):
             return
         nb = nbformat.read(str(self.path), as_version=4)
         substitute_template_vars(nb)
-        saved = {k: os.environ.get(k) for k in ("JPY_SESSION_NAME", "DAVOS_TEST_KERNEL_PYTHON")}
+        names = ("JPY_SESSION_NAME", "DAVOS_TEST_KERNEL_PYTHON", "GITHUB_WORKSPACE")
+        saved = {k: os.environ.get(k) for k in names}
         os.environ["JPY_SESSION_NAME"] = str(self.path.resolve())
         os.environ["DAVOS_TEST_KERNEL_PYTHON"] = sys.executable
+        # the old CI set this; some notebooks assume it
+        os.environ.setdefault("GITHUB_WORKSPACE", str(REPO_ROOT))
         client = nbclient.NotebookClient(
-            nb, kernel_name="python3", timeout=900,
+            nb, kernel_name="python3",
+            timeout=int(os.environ.get("DAVOS_TEST_CELL_TIMEOUT", "900")),
             resources={"metadata": {"path": str(TESTS_DIR)}},
         )
         try:
             client.execute()
         except CellExecutionError as exc:
-            self._error = str(exc)
+            self._error = "notebook execution stopped at a failing cell:\n" + _ANSI_REGEX.sub("", str(exc))
+        except Exception as exc:  # DeadKernelError, CellTimeoutError, ...
+            self._error = f"notebook execution died/timed out: {type(exc).__name__}: {exc}"
         finally:
             for key, value in saved.items():
                 if value is None:
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
-        self._results = parse_results(nb)
+            # results of cells that did run are kept; the run is never repeated
+            self._results = parse_results(nb)
 
     def result_for(self, name: str) -> tuple[str, str]:
         self.execute()
@@ -172,7 +184,7 @@ class NotebookFile(pytest.File):
         if name in self._results:
             return self._results[name]
         if self._error is not None:
-            return ("FAILED", f"no result for {name}; notebook execution stopped:\n{self._error}")
+            return ("FAILED", f"no result for {name}; {self._error}")
         return ("FAILED", f"no result for {name}: run_tests() did not report it")
 
 
@@ -205,3 +217,9 @@ def pytest_collect_file(file_path: Path, parent: pytest.Collector) -> Optional[N
 def pytest_runtest_setup(item: pytest.Item) -> None:
     if any(m.name == "colab" for m in item.iter_markers()):
         pytest.skip("Test requires Google Colab")
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    # only remove a DAVOS_HOME this conftest created, never a user-provided one
+    if _CREATED_DAVOS_HOME is not None and os.environ.get("DAVOS_HOME") == _CREATED_DAVOS_HOME:
+        shutil.rmtree(_CREATED_DAVOS_HOME, ignore_errors=True)
