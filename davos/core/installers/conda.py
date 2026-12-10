@@ -110,6 +110,51 @@ def conda_root_prefix(exe: Path) -> Path:
     return _root_cache[key]
 
 
+def _same_directory(a: Path, b: Path) -> bool:
+    """Whether `a` and `b` are the same directory (case-insensitive filesystems, links, ...)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:  # one of them does not exist: it cannot be the other
+        return False
+
+
+def _target_python_pin(target: InstallTarget) -> list[str]:
+    """`["python=<X.Y.Z>"]` for the Python installed in `target` (`[]` if it has none)."""
+    for meta in sorted((target.prefix / "conda-meta").glob("python-*.json")):
+        try:
+            document: object = json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(document, dict) and document.get("name") == "python":
+            version = document.get("version")
+            if isinstance(version, str) and version:
+                return [f"python={version}"]
+    return []
+
+
+def _failure_message(output: str, fallback: str) -> str:
+    """The reason in the JSON of a failed `--json` run (conda: `message`; mamba: logged errors)."""
+    try:
+        document: object = json.loads(output)
+    except ValueError:
+        return output.strip() or fallback
+    if not isinstance(document, dict):
+        return output.strip() or fallback
+    for key in ("message", "error"):
+        value = document.get(key)
+        if isinstance(value, str) and value:
+            return value
+    logged: list[str] = []
+    history: object = document.get("log_history")
+    if isinstance(history, list):
+        for entry in history:
+            if isinstance(entry, dict) and entry.get("level") in ("error", "critical"):
+                text = entry.get("message")
+                if isinstance(text, str) and text not in logged:
+                    logged.append(text)
+    return "\n".join(logged) or str(document.get("solver_problems") or "") or fallback
+
+
 class CondaInstaller(Installer):
     """conda, run as `conda install --prefix <target prefix> ...`."""
 
@@ -148,8 +193,7 @@ class CondaInstaller(Installer):
                 roots.append(conda_root_prefix(other_exe))
             except InstallerError:
                 pass  # a broken other tool must not block this one; its own root is checked
-        resolved = prefix.resolve()
-        if any(resolved == root.resolve() for root in roots):
+        if any(_same_directory(prefix, root) for root in roots):
             raise UnsafeTargetError(f"{prefix} is the conda base environment")
 
     @staticmethod
@@ -180,7 +224,15 @@ class CondaInstaller(Installer):
         exe = self._executable()
         self._check_target(exe, target)
         cmd = self._command(exe, requirements, target, args, ["--dry-run", "--json"])
-        stdout = self._run(cmd, live=False).stdout
+        try:
+            stdout = self._run(cmd, live=False).stdout
+        except InstallerError as e:
+            raise InstallerError(
+                returncode=e.returncode,
+                cmd=e.cmd,
+                stderr=_failure_message(e.output or "", e.stderr or ""),
+                show_output=True,
+            ) from e
         version, _ = self._probe_version(
             [str(exe), "--version"], parse_conda_version, _version_cache
         )
@@ -233,7 +285,10 @@ class CondaInstaller(Installer):
     ) -> None:
         exe = self._executable()
         self._check_target(exe, target)
-        self._run(self._command(exe, requirements, target, args, []), live=live)
+        # Pinning the target's own Python keeps the solver from changing the
+        # interpreter between the dry run and the install.
+        pinned = [*requirements, *_target_python_pin(target)]
+        self._run(self._command(exe, pinned, target, args, []), live=live)
 
 
 class MambaInstaller(CondaInstaller):

@@ -159,10 +159,15 @@ class Installer(ABC):
     drop_env: ClassVar[tuple[str, ...]]
 
     def __init_subclass__(cls, **kwargs: object) -> None:
-        """Refuse a concrete installer (one that sets `name`) without a non-empty `drop_env`."""
+        """Refuse a concrete installer (sets `name` or `drop_env`) without a valid `drop_env`."""
         super().__init_subclass__(**kwargs)
-        if "name" in cls.__dict__ and not getattr(cls, "drop_env", ()):
-            raise TypeError(f"{cls.__name__} must set a non-empty `drop_env` tuple")
+        if "name" not in cls.__dict__ and "drop_env" not in cls.__dict__:
+            return
+        drop = getattr(cls, "drop_env", None)
+        if not (
+            isinstance(drop, tuple) and drop and all(isinstance(v, str) and v for v in drop)
+        ):
+            raise TypeError(f"{cls.__name__} must set `drop_env` to a non-empty tuple of str")
 
     def available(self) -> bool:
         """Whether this installer can run here."""

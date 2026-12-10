@@ -11,6 +11,7 @@ from packaging.version import Version
 
 from davos.core.exceptions import InstallerError, OnionArgumentError, UnsafeTargetError
 from davos.core.installers import _INSTALLER_CLASSES, get_installer
+import davos.core.installers.conda as conda_module
 from davos.core.installers.base import (
     Installer,
     InstallTarget,
@@ -105,29 +106,90 @@ def test_conda_dry_run_then_install(flavor, conda_target):
 
 
 @pytest.mark.parametrize("flavor", ["conda", "mamba"])
-def test_conda_refuses_base_and_non_conda_targets(flavor, conda_exe, venv_target, request):
+def test_conda_refuses_the_real_base_environment(flavor, conda_exe, request):
+    # Only `dry_run` is ever pointed at the real base: it cannot modify it even if the guard regressed.
     request.getfixturevalue(f"{flavor}_exe")
-    inst = get_installer(flavor)
     base = InstallTarget.from_prefix(conda_root_prefix(conda_exe), "conda")
     with pytest.raises(UnsafeTargetError, match="base environment"):
-        inst.dry_run(["tabulate"], base, CF)
+        get_installer(flavor).dry_run(["tabulate"], base, CF)
+
+
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_refuses_base_spelled_with_other_case(flavor, conda_exe, request):
+    request.getfixturevalue(f"{flavor}_exe")
+    root = conda_root_prefix(conda_exe)
+    swapped = Path(str(root).swapcase())
+    try:
+        same = swapped != root and os.path.samefile(swapped, root)
+    except OSError:
+        same = False
+    if not same:
+        pytest.skip("the filesystem is case-sensitive: a differently cased base path is another path")
     with pytest.raises(UnsafeTargetError, match="base environment"):
-        inst.install(["tabulate"], base, CF, live=False)
+        get_installer(flavor).dry_run(["tabulate"], InstallTarget.from_prefix(swapped, "conda"), CF)
+
+
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_install_refuses_a_base_environment(flavor, conda_target, monkeypatch, request):
+    """`install` against a stand-in base (a real scratch env that the tools report as their base)."""
+    request.getfixturevalue(f"{flavor}_exe")
+    fake_base = conda_target(flavor, "fake-base")
+    monkeypatch.setattr(conda_module, "conda_root_prefix", lambda _exe: fake_base.prefix)
+    inst = get_installer(flavor)
+    with pytest.raises(UnsafeTargetError, match="base environment"):
+        inst.install(["tabulate=0.9.0"], fake_base, CF, live=False)
+    with pytest.raises(UnsafeTargetError, match="base environment"):
+        inst.dry_run(["tabulate=0.9.0"], fake_base, CF)
+    assert not _tabulate_metas(fake_base)
+
+
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_refuses_non_conda_targets(flavor, venv_target, request):
+    request.getfixturevalue(f"{flavor}_exe")  # a venv holds nothing a guard failure could damage
+    inst = get_installer(flavor)
     with pytest.raises(UnsafeTargetError, match="not a conda environment"):
         inst.dry_run(["tabulate"], venv_target, CF)
     with pytest.raises(UnsafeTargetError, match="not a conda environment"):
         inst.install(["tabulate"], venv_target, CF, live=False)
 
 
-def test_conda_refuses_python_change(conda_target):
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_refuses_python_change(flavor, conda_target):
     with pytest.raises(UnsafeTargetError, match="would change the Python interpreter"):
-        get_installer("conda").dry_run(["python=3.12"], conda_target("conda"), CF)
+        get_installer(flavor).dry_run(["python=3.12"], conda_target(flavor), CF)
 
 
 @pytest.mark.parametrize("flavor", ["conda", "mamba"])
-def test_conda_unsatisfiable_request_raises(flavor, conda_target):
+def test_conda_install_pins_the_targets_python(flavor, conda_target):
+    target = conda_target(flavor, "pin")
+    inst = get_installer(flavor)
+    # a normal install still works with the pin ...
+    inst.install(["tabulate=0.9.0"], target, CF, live=False)
+    assert _tabulate_metas(target)
+    # ... and an install that would move Python is refused by the solver, not carried out
     with pytest.raises(InstallerError):
+        inst.install(["python=3.12"], target, CF, live=False)
+    assert list((target.prefix / "conda-meta").glob("python-3.11.*.json"))
+    assert not list((target.prefix / "conda-meta").glob("python-3.12.*.json"))
+
+
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_unsatisfiable_request_raises_with_the_reason(flavor, conda_target):
+    with pytest.raises(InstallerError) as exc:
         get_installer(flavor).dry_run(["davos-no-such-package-0123"], conda_target(flavor), CF)
+    text = str(exc.value)
+    assert "davos-no-such-package-0123" in text
+    assert "log_history" not in text and '"success"' not in text  # the reason, not the raw JSON
+
+
+def test_conda_avail_is_a_read_only_bool():
+    from davos import config
+    from davos.core.exceptions import DavosConfigError
+
+    found = find_conda("conda") is not None or find_conda("mamba") is not None
+    assert config.conda_avail is found
+    with pytest.raises(DavosConfigError, match="read-only"):
+        config.conda_avail = not found
 
 
 @pytest.mark.parametrize("flavor", ["conda", "mamba"])
@@ -214,6 +276,17 @@ def test_an_installer_without_drop_env_is_refused_at_class_creation():
         class Empty(Installer):  # pylint: disable=unused-variable
             name = "pip"
             drop_env = ()
+
+    with pytest.raises(TypeError, match="drop_env"):
+
+        class Emptied(get_installer("conda").__class__):  # pylint: disable=unused-variable
+            drop_env = ()
+
+    with pytest.raises(TypeError, match="drop_env"):
+
+        class NotStrings(Installer):  # pylint: disable=unused-variable
+            name = "pip"
+            drop_env = ("A", 1)  # type: ignore[assignment]
 
 
 @pytest.mark.parametrize(
