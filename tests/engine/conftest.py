@@ -221,7 +221,7 @@ def conda_target(
                 capture_output=True,
                 text=True,
             )
-            cache[key] = InstallTarget.from_prefix(prefix, "conda")
+            cache[key] = InstallTarget.from_prefix(prefix, "conda", python_version="3.11")
         return cache[key]
 
     return _make
