@@ -9,7 +9,7 @@ implementations/__init__ and stubs, tests/test__environment_and_init.ipynb) plus
 ## How this was verified
 
 - Semantic (AST) diff of every tracked .py against HEAD to separate real changes from reformatting.
-- Real runs in scratch venvs under `/private/tmp/claude-501/s/077417489320/scratchpad/` (NOT the repo):
+- Real runs in scratch venvs under `<scratch>/` (NOT the repo):
   a copy of the WIP tree (`rv`, Python 3.11, IPython 8.39) and a `git archive HEAD` copy (`hv`)
   for baseline comparison. davos was driven through a real `IPython.core.interactiveshell.InteractiveShell`
   (`run_cell("smuggle ...")`), with PATH set so the kernel venv is not activated (as with a
@@ -75,7 +75,7 @@ and the session notes overstate what is done ("ALL IMPLEMENTATION COMPLETE", "my
 
 ### C5. conda installs into the wrong environment (VERIFIED with dry-run)
 - `core.py:591-597`: `conda install -y -q <args>` with no `-p`. Dry-run of exactly that command
-  from a non-conda kernel: `environment location: /Users/jmanning/miniforge3` (base env), not the
+  from a non-conda kernel: `environment location: ~/miniforge3` (base env), not the
   kernel's env. T038 ("Handle conda environment targeting (-n, -p, CONDA_PREFIX)") is marked done,
   but only user-supplied `-n/-p` are passed through raw; there is no default targeting.
 - Spec US2 #7 requires installing into the active env. Fix: default to `-p {sys.prefix}` unless the

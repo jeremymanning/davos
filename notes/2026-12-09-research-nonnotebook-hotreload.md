@@ -1,6 +1,6 @@
 # Research: davos 0.3.0, non-notebook support (Q1) and avoiding kernel restarts (Q2)
 
-Date: 2026-12-09. Branch: `001-uv-conda-platform-support`. No repo code was changed. All proof-of-concept (PoC) code lives in the session scratchpad (`/private/tmp/claude-501/s/077417489320/scratchpad/`, poc1 to poc4), which is temporary. A research subagent checked each URL below on 2026-12-09 (WebFetch, gh, PyPI JSON API). Items marked UNVERIFIED were not confirmed.
+Date: 2026-12-09. Branch: `001-uv-conda-platform-support`. No repo code was changed. All proof-of-concept (PoC) code lives in the session scratchpad (`<scratch>/`, poc1 to poc4), which is temporary. A research subagent checked each URL below on 2026-12-09 (WebFetch, gh, PyPI JSON API). Items marked UNVERIFIED were not confirmed.
 
 ---
 
@@ -252,7 +252,7 @@ Even when numpy does support subinterpreters, extension `.so` files are process-
 
 ## PoC inventory
 
-All PoCs are in `/private/tmp/claude-501/s/077417489320/scratchpad`, which is temporary. Venvs: `venv` (3.12.11), `venv314` (3.14.10).
+All PoCs are in `<scratch>`, which is temporary. Venvs: `venv` (3.12.11), `venv314` (3.14.10).
 
 | PoC | File | Result |
 |-|-|-|

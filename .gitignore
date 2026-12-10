@@ -44,3 +44,6 @@ specs/
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
+
+# agent working files (subagent briefs and reports)
+.superpowers/

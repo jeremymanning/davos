@@ -1,7 +1,7 @@
 # Research: davos in modern Google Colab (2026-12-09)
 
 Scope: why davos no longer works in Google Colab, what to fix for 0.3.0, and how to rebuild the Colab testing infrastructure.
-No repo files were changed apart from this note. All scratch work is in `/private/tmp/claude-501/s/077417489320/scratchpad`.
+No repo files were changed apart from this note. All scratch work is in `<scratch>`.
 
 ## 1. The current Colab runtime (verified)
 
@@ -106,7 +106,7 @@ RuntimeWarning: numpy was partially reloaded. numpy.__version__ may be misleadin
 ```
 
 ### 2b. VERIFIED: the uncommitted WIP tree gets past this in the same environment
-Same harness, WIP working tree (rsync of `/Users/jmanning/davos`):
+Same harness, WIP working tree (rsync of `<repo>`):
 ```
 import davos -> 0.2.3 Colaboratory .../bin/pip
 print(davos.config.project) -> Project('colab-notebook')
@@ -226,7 +226,7 @@ It is the only way to test the real frontend (restart button, `get_ipynb`). It i
   Those are the user's and were **not** deleted. Partially pulled Colab layers from my aborted pulls may still occupy Docker's disk.
   - `docker image prune` would also remove other dangling images, so check before running it.
   - To run option B locally, free space or raise Docker Desktop's disk limit.
-- Scratch artifacts, all under `/private/tmp/claude-501/s/077417489320/scratchpad`:
+- Scratch artifacts, all under `<scratch>`:
   - `scripts/t1.py`, `t2.py`, `t3.py`
   - logs `run-colab2-head.log`, `run-colab2-wip.log`
   - Colab-like interpreter `uvpy/cpython-3.13.18-macos-aarch64-none`, kernelspec `jpath/kernels/python3/kernel.json`
