@@ -1,5 +1,6 @@
 import os
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -123,3 +124,15 @@ def test_kernel_missing_notebook_falls_back(tmp_path):
     env = dict(os.environ) | {"DAVOS_HOME": str(tmp_path / "h"), "JPY_SESSION_NAME": str(tmp_path / "gone.ipynb")}
     out = run_in_kernel("import davos\nprint(davos.config.project.name)", env, cwd=tmp_path)
     assert out.strip() == "davos-fallback"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the no-home sentinel is built on /dev/null semantics")
+def test_no_home_sentinel_can_never_be_created():
+    # Path.home() failing (a uid with no passwd entry) cannot be reproduced for real without
+    # root, so this checks the path davos uses in that case: nothing can be created under it.
+    sentinel = Path(os.devnull, "davos-home-unavailable")
+    for target in (sentinel, sentinel / "projects", sentinel / "projects" / "x"):
+        with pytest.raises(OSError):
+            target.mkdir(parents=True, exist_ok=True)
+        assert not target.is_dir()
+    assert not Path("davos-home-unavailable").exists()

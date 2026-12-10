@@ -51,7 +51,6 @@ import json
 import os
 import shutil
 import sys
-import tempfile
 import warnings
 from os.path import expandvars
 from pathlib import Path
@@ -81,8 +80,12 @@ def _davos_config_dir():
     Locate davos's config directory without ever raising.
 
     `DAVOS_HOME` wins if set (the home directory is not consulted). Else
-    `~/.davos`; if no home directory can be resolved, fall back to a
-    directory under the system temp dir, with a warning.
+    `~/.davos`. If no home directory can be resolved, warn and return a
+    path *inside* `os.devnull` (e.g. `/dev/null/davos-home-unavailable`).
+    That path is absolute and can never be created (its parent is not a
+    directory, so every `mkdir` fails with `NotADirectoryError`), which
+    keeps the constant a `Path` without ever writing to a shared or
+    guessable location; the first install reports the problem.
     """
     davos_home = os.environ.get('DAVOS_HOME')
     if davos_home:
@@ -90,14 +93,14 @@ def _davos_config_dir():
     try:
         return Path.home() / '.davos'
     except (RuntimeError, KeyError, OSError) as e:
-        fallback = Path(tempfile.gettempdir()) / '.davos'
         warnings.warn(
-            f"davos could not determine your home directory ({e}); using "
-            f"{fallback}. Set the DAVOS_HOME environment variable to choose "
-            "where davos keeps its projects.",
+            f"davos could not determine your home directory ({e}), so it has "
+            "no place to keep its projects. Set the DAVOS_HOME environment "
+            "variable to a writable directory; installing packages will fail "
+            "until then.",
             category=UserWarning
         )
-        return fallback
+        return Path(os.devnull, 'davos-home-unavailable')
 
 
 DAVOS_CONFIG_DIR = _davos_config_dir()
