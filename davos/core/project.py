@@ -959,8 +959,9 @@ class Project(metaclass=ProjectChecker):
                 )
             prompt = f"Remove project {self.name!r} and all installed packages?"
             confirmed = prompt_input(prompt, default='n')
-            if not confirmed and not config.suppress_stdout:
-                print(f"{self.name} not removed")
+            if not confirmed:
+                if not config.suppress_stdout:
+                    print(f"{self.name} not removed")
                 return
         was_active = self._active
         # the environment's paths go away with it

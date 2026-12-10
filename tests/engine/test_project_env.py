@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
 import site
 import subprocess
@@ -17,7 +18,7 @@ from davos.core.exceptions import ProjectEnvironmentError
 from davos.core.installers import get_installer
 from davos.core.project import _filepath_to_safename, _safename_to_filepath
 
-from .helpers import REPO
+from .helpers import REPO, run_with_pty
 
 
 def test_env_created_lazily_then_real_venv(fresh_project):
@@ -435,6 +436,24 @@ def test_remove_failure_keeps_the_project_active(fresh_project):
     finally:
         fresh_project.project_dir.chmod(0o755)
         config.project = old
+
+
+@pytest.mark.skipif(os.name == "nt", reason="pty is POSIX-only")
+@pytest.mark.parametrize("suppress", [False, True])
+def test_remove_answered_no_keeps_the_project(tmp_path, suppress):
+    """A real `[y/N]` prompt answered "n" deletes nothing, whether or not output is suppressed."""
+    code = (
+        "import davos\n"
+        f"davos.config.suppress_stdout = {suppress}\n"
+        "p = davos.Project('keep-me')\n"
+        "p.ensure_env()\n"
+        "p.remove()\n"
+        "print('EXISTS', p.project_dir.is_dir(), p.env_exists())\n"
+    )
+    out = run_with_pty([sys.executable, "-c", code], "n\n", env={"DAVOS_HOME": str(tmp_path)})
+    assert "Remove project 'keep-me'" in out and "[y/N]" in out
+    assert "EXISTS True True" in out, out
+    assert ("keep-me not removed" in out) is not suppress
 
 
 def test_setter_same_project_is_a_no_op(fresh_project):
