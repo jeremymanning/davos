@@ -122,3 +122,14 @@ def venv_target(tmp_path: Path) -> InstallTarget:
     venv = tmp_path / "target-venv"
     subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
     return InstallTarget.from_prefix(venv, "venv")
+
+
+@pytest.fixture(scope="session")
+def uv_exe() -> Path:
+    """The uv executable davos would use (skips if there is none)."""
+    from davos.core.installers.uv import find_uv
+
+    exe = find_uv()
+    if exe is None:
+        pytest.skip("uv is not installed: the uv installer tests cannot run")
+    return exe
