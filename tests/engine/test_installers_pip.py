@@ -20,7 +20,7 @@ from davos.core.installers.base import (
 from davos.core.installers.pip import PIP_LOCATION_ENV
 from davos.core.process import run_command
 
-from .helpers import parent_version
+from .helpers import git_project, parent_version
 
 
 def test_pip_available():
@@ -288,3 +288,20 @@ def test_plan_with_version_known_after_install():
     plan = InstallPlan((PlannedChange("probe", None, None), PlannedChange("tabulate", "0.8.10", None)))
     assert plan.describe() == ("probe (new) -> (version known after install)\n"
                                "tabulate 0.8.10 -> (version known after install)")
+
+
+@pytest.mark.parametrize("kind", ["venv", "conda"])
+def test_pip_editable_vcs_checkout_goes_into_the_target(kind, venv_target, conda_target, tmp_path, monkeypatch):
+    """pip's default checkout directory outside a virtualenv (e.g. a conda env) is `<cwd>/src`."""
+    target = venv_target if kind == "venv" else conda_target("conda", "editable-vcs")
+    repo = git_project(tmp_path, "davos_pip_vcs_probe")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    pip = get_installer("pip")
+    args = ("--editable", f"git+{repo.as_uri()}#egg=davos-pip-vcs-probe")
+    assert [c.name for c in pip.dry_run([], target, args).changes] == ["davos-pip-vcs-probe"]
+    pip.install([], target, args, live=False)
+    assert (target.prefix / "src" / "davos-pip-vcs-probe" / "davos_pip_vcs_probe" / "__init__.py").is_file()
+    assert installed_versions(target, own_only=True)["davos-pip-vcs-probe"] == "0.1"
+    assert list(cwd.iterdir()) == []

@@ -67,7 +67,7 @@ def scratch_venv(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def run_script(tmp_path: Path) -> RunScript:
-    """Run source in `<tmp_path>/script.py` with `DAVOS_HOME=<tmp_path>/davos-home`."""
+    """Run source in `<tmp_path>/script.py` with `DAVOS_HOME=<tmp_path>/davos-home` (in `cwd`, if given)."""
 
     def _run(
         code: str,
@@ -76,6 +76,7 @@ def run_script(tmp_path: Path) -> RunScript:
         env: Mapping[str, str] | None = None,
         stdin: int | None = subprocess.DEVNULL,
         timeout: float = 600,
+        cwd: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         script = tmp_path / "script.py"
         script.write_text(code)
@@ -88,6 +89,7 @@ def run_script(tmp_path: Path) -> RunScript:
             stdin=stdin,
             timeout=timeout,
             check=False,
+            cwd=cwd,
         )
 
     return _run

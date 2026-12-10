@@ -15,7 +15,7 @@ from davos.core.installers import get_installer
 from davos.core.installers.base import InstallPlan, PlannedChange
 from davos.core.onion import Onion
 
-from .helpers import REPO, parent_version
+from .helpers import REPO, git_project, parent_version
 
 
 def test_function_installs_into_script_project(run_script, tmp_path):
@@ -337,6 +337,23 @@ def test_pip_user_config_refused_in_conda_project(conda_davos_python, run_script
     assert "UnsafeTargetError" in r.stderr and "install.user = true" in r.stderr and str(conf) in r.stderr
     assert r.stdout.strip().splitlines()[-1] == "conda None"
     assert not userbase.exists()
+
+
+def test_editable_vcs_checkout_stays_in_conda_project(conda_davos_python, run_script, tmp_path):
+    # outside a virtualenv pip checks editable VCS requirements out into
+    # `<cwd>/src`: in a conda Project the checkout must stay in the Project
+    repo = git_project(tmp_path, "davos_vcs_probe")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    r = run_script("import davos\n"
+                   f"m = davos.smuggle('davos_vcs_probe', 'pip: -e git+{repo.as_uri()}#egg=davos-vcs-probe')\n"
+                   "p = davos.config.project\nprint(m.VALUE); print(m.__file__); print(p.kind); print(p.env_dir)",
+                   python=conda_davos_python, cwd=cwd)
+    assert r.returncode == 0, r.stderr
+    value, file, kind, env_dir = r.stdout.strip().splitlines()[-4:]
+    assert (value, kind) == ("7", "conda")
+    assert Path(file).resolve().is_relative_to(Path(env_dir).resolve() / "src")
+    assert list(cwd.iterdir()) == []
 
 
 def test_conda_package_named_unlike_its_python_dist_conflicts(conda_davos_python, run_script):

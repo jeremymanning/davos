@@ -164,3 +164,26 @@ def run_with_pty(cmd: Sequence[str | os.PathLike[str]], answer: str, env: Mappin
         proc.wait()
         os.close(primary)
     return b"".join(chunks).decode(errors="replace")
+
+
+def git_project(root: Path, name: str) -> Path:
+    """A real git repository at `<root>/<name>-repo` holding an installable package `name` (`VALUE = 7`).
+
+    Skips the calling test if git is not installed.
+    """
+    import pytest
+
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("git is not installed: VCS requirements cannot be tested")
+    repo = root / f"{name}-repo"
+    (repo / name).mkdir(parents=True)
+    (repo / name / "__init__.py").write_text("VALUE = 7\n")
+    (repo / "pyproject.toml").write_text(
+        f'[project]\nname = "{name.replace("_", "-")}"\nversion = "0.1"\n'
+        '[build-system]\nrequires = ["setuptools>=77"]\nbuild-backend = "setuptools.build_meta"\n'
+    )
+    identity = ["-c", "user.name=davos-tests", "-c", "user.email=davos-tests@example.invalid"]
+    for args in (["init", "--quiet"], ["add", "."], [*identity, "commit", "--quiet", "-m", "init"]):
+        subprocess.run([git, "-C", str(repo), *args], check=True, capture_output=True)
+    return repo

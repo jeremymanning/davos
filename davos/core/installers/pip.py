@@ -140,12 +140,17 @@ class PipInstaller(Installer):
     ) -> list[str]:
         from davos import config
 
+        # `--src`: pip checks editable VCS requirements out into
+        # `sys.prefix/src` only in a virtualenv; anywhere else (e.g. a conda
+        # environment) into `<cwd>/src`. Users can't pass `--src` (reserved).
         return [
             *_pip_command(),
             "--python",
             str(target.python),
             "install",
             "--disable-pip-version-check",
+            "--src",
+            str(target.prefix / "src"),
             *(["--no-input"] if config.noninteractive else []),
             *args,
             *extra,
