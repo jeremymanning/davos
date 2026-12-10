@@ -685,14 +685,15 @@ special constructs like [`%magic`](https://ipython.readthedocs.io/en/stable/inte
 hooks into this process to transform `smuggle` statements into syntactically valid Python code. The `davos`
 parser uses [this regular expression](https://github.com/ContextLab/davos/blob/main/davos/core/regexps.py) to match each
 line of code containing a `smuggle` statement (and, optionally, an onion comment), extracts information from its text,
-and replaces it with an analogous call to the _`smuggle()` function_. Thus, even though the code visible to the user may
-contain `smuggle` statements, e.g.:
+and replaces it with an assignment: the name the statement binds is assigned the result of a call to the _`smuggle()`
+function_ (so, like `import`, a `smuggle` statement inside a function binds a local name, and `smuggle a.b` binds `a`).
+Thus, even though the code visible to the user may contain `smuggle` statements, e.g.:
 ```python
 smuggle numpy as np    # pip: numpy>1.16,<=1.24 -vv
 ```
 the code that is actually executed by the Python interpreter will not:
 ```python
-smuggle(name="numpy", as_="np", installer="pip", args_str="""numpy>1.16,<=1.24 -vv""", installer_kwargs={'editable': False, 'spec': 'numpy>1.16,<=1.24', 'verbosity': 2})
+np = smuggle("numpy", 'pip: numpy>1.16,<=1.24 -vv')
 ```
 
 The `davos` parser can be deactivated at any time, and doing so triggers the opposite actions of activating it:
