@@ -51,6 +51,7 @@ import davos.implementations
 from davos.core.core import smuggle
 from davos.core.exceptions import DavosConfigError, DavosError
 from davos.core.project import (
+    _project_dirs,
     DAVOS_CONFIG_DIR,
     DAVOS_PROJECT_DIR,
     get_project,
@@ -113,12 +114,14 @@ class ConfigProxyModule(ModuleType):
         -------
         list of AbstractProject or ConcreteProject
             A list of projects found in `DAVOS_PROJECT_DIR`.
+
+        Raises
+        ------
+        davos.core.exceptions.ProjectEnvironmentError
+            If `DAVOS_PROJECT_DIR` can't be read (e.g., `DAVOS_HOME` is
+            a file).
         """
-        projects_list = []
-        for path in DAVOS_PROJECT_DIR.iterdir():
-            if path.is_dir():
-                projects_list.append(Project(path.name))
-        return projects_list
+        return [Project(path.name) for path in _project_dirs()]
 
 
 # pylint: disable=unused-argument

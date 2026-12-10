@@ -377,7 +377,7 @@ class DavosConfig(metaclass=SingletonConfig):
     def project(self, proj):
         from davos.core.project import AbstractProject, ConcreteProject, Project
         if proj is None or isinstance(proj, ConcreteProject):
-            self._project = proj
+            pass
         elif isinstance(proj, AbstractProject):
             raise ProjectNotebookNotFoundError(
                 "The notebook associated with this Project does not exist: "
@@ -395,13 +395,28 @@ class DavosConfig(metaclass=SingletonConfig):
                     f"notebook ('.ipynb') file. {proj.name!r} could not be "
                     f"found)."
                 )
-            self._project = proj
         else:
             raise DavosConfigError(
                 'project',
                 "the project may be set using a str, pathlib.Path, "
                 "davos.Project instance, or None"
             )
+        # the old Project's environment leaves `sys.path`, the new one's
+        # joins it (or will, once its environment is created)
+        old_proj = self._project
+        if old_proj is not None:
+            old_proj.deactivate()
+        try:
+            if proj is not None:
+                proj.activate()
+        except BaseException:
+            # e.g. a warning turned into an error: keep the old Project
+            if proj is not None:
+                proj.deactivate()
+            if old_proj is not None:
+                old_proj.activate()
+            raise
+        self._project = proj
 
     @property
     def smuggled(self):

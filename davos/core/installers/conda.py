@@ -24,6 +24,7 @@ __all__ = [
     "MambaInstaller",
     "conda_root_prefix",
     "find_conda",
+    "is_base_environment",
     "parse_conda_version",
 ]
 
@@ -118,6 +119,24 @@ def _same_directory(a: Path, b: Path) -> bool:
         return False
 
 
+def is_base_environment(prefix: Path, exe: Path) -> bool:
+    """Whether `prefix` is the base environment of `exe`, or of conda or mamba when found.
+
+    A tool other than `exe` that cannot report its base is skipped (it must not
+    block `exe`); `exe` itself failing raises `InstallerError`.
+    """
+    roots = [conda_root_prefix(exe)]
+    for flavor in ("conda", "mamba"):
+        other = find_conda(flavor)
+        if other is None or other == exe:
+            continue
+        try:
+            roots.append(conda_root_prefix(other))
+        except InstallerError:
+            pass
+    return any(_same_directory(prefix, root) for root in roots)
+
+
 def _target_python_pin(target: InstallTarget) -> list[str]:
     """`["python=<X.Y.Z>"]` for the Python installed in `target` (`[]` if it has none)."""
     for meta in sorted((target.prefix / "conda-meta").glob("python-*.json")):
@@ -185,15 +204,7 @@ class CondaInstaller(Installer):
         prefix = target.prefix
         if not (prefix / "conda-meta").is_dir():
             raise UnsafeTargetError(f"{prefix} is not a conda environment")
-        roots = [conda_root_prefix(exe)]
-        other = "conda" if self.name == "mamba" else "mamba"
-        other_exe = find_conda(other)
-        if other_exe is not None:
-            try:
-                roots.append(conda_root_prefix(other_exe))
-            except InstallerError:
-                pass  # a broken other tool must not block this one; its own root is checked
-        if any(_same_directory(prefix, root) for root in roots):
+        if is_base_environment(prefix, exe):
             raise UnsafeTargetError(f"{prefix} is the conda base environment")
 
     @staticmethod

@@ -7,8 +7,10 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import pytest
 
@@ -16,7 +18,19 @@ from davos.core.installers.base import InstallTarget
 
 from .helpers import REPO, installer_command
 
+if TYPE_CHECKING:
+    from davos.core.project import ConcreteProject
+
 RunScript = Callable[..., "subprocess.CompletedProcess[str]"]
+
+# conda can't create an environment at a path over 255 bytes (PaddingError).
+# On macOS the default temp root ($TMPDIR, /var/folders/<..>/T) is ~50
+# characters, and a script Project's environment path holds the test's tmp
+# path twice (in DAVOS_HOME and in the script's own path), which exceeds it.
+# A shorter root (pytest still makes its private per-user, numbered dirs in
+# it) keeps conda Projects of `run_script` scripts at a realistic length.
+if sys.platform == "darwin" and not os.environ.get("PYTEST_DEBUG_TEMPROOT"):
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = "/tmp"
 
 
 @pytest.fixture(scope="session")
@@ -193,3 +207,18 @@ def conda_target(
         return cache[key]
 
     return _make
+
+
+@pytest.fixture
+def fresh_project() -> Iterator[ConcreteProject]:
+    """A new, uniquely named Project in the session `DAVOS_HOME`; deactivated and removed afterwards."""
+    from davos.core.project import ConcreteProject, Project
+
+    project = Project(f"m1-{uuid4().hex}")
+    assert isinstance(project, ConcreteProject)
+    try:
+        yield project
+    finally:
+        project.deactivate()
+        if project.project_dir.exists():
+            project.remove(yes=True)

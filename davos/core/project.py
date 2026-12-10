@@ -2,31 +2,41 @@
 "Project" system for isolating smuggled dependencies.
 
 This module implements davos's "Project" scheme for isolating packages
-smuggled in a davos-enhanced notebook from the main Python environment,
-as well as from those smuggled in other davos-enhanced notebooks.
-Functionally, a davos project is similar to Python virtual environment,
-with a few main differences:
+smuggled in a davos-enhanced notebook or script from the main Python
+environment, as well as from those smuggled in other notebooks and
+scripts. A davos Project is a real virtual environment (or, when davos
+runs on a conda Python with conda or mamba available, a conda
+environment), with a few differences from one you'd set up yourself:
     - davos projects do not need to be set up, activated, or deactivated
       manually; they are automatically created and used when
-      davos-enhanced notebooks are run.
+      davos-enhanced notebooks and scripts are run. A Project's
+      environment is created lazily, the first time a package has to be
+      installed into it (never at import).
     - davos projects *extend*, rather than replace, the main Python
-      environment; they contain only the dependencies of davos-enhanced
-      notebooks that are not already satisfied by the packages available
-      in those notebooks' "normal" Python environments.
-    - davos projects do not contain their own Python or pip executables;
-      packages are installed into them using the pip executable from the
-      Python environment used to run the notebook kernel.
+      environment: a `_davos_parent.pth` file in the Project's
+      site-packages directory lists the site-packages directories of the
+      interpreter running davos, so the Project's own interpreter (and
+      every installer davos runs against it) sees the main environment's
+      packages. Projects contain only the dependencies of davos-enhanced
+      notebooks that are not already satisfied by the main environment.
+    - the active Project's site-packages directory is prepended to
+      `sys.path` of the running interpreter, so its package versions
+      take precedence over the main environment's.
 All davos projects are stored in `davos.DAVOS_PROJECT_DIR`
-(`~/.davos/projects/`). By default, each davos-enhanced notebook will
-create and use a notebook-specific project named for the path to the
-notebook file. Any packages (or specific package versions) smuggled in
-that notebook that are not already available in the main Python
-environment will be installed into and loaded from the project's
-isolated package directory (along with any dependencies of those
-packages not already available in the main environment). This way, davos
-automatically ensures all smuggled packages and specific package
-versions are available at runtime without altering the main Python
-environment.
+(`$DAVOS_HOME/projects/`, by default `~/.davos/projects/`). Each
+Project's directory holds its environment (`env/`) and a metadata file
+(`davos-project.json`) recording the davos version, the environment
+kind ("venv" or "conda"), the Python version and the parent interpreter
+it was created with, and the tool that created it. By default, each
+davos-enhanced notebook will create and use a notebook-specific project
+named for the path to the notebook file (scripts: the script's path).
+Any packages (or specific package versions) smuggled in that notebook
+that are not already available in the main Python environment will be
+installed into and loaded from the project's environment (along with any
+dependencies of those packages not already available in the main
+environment). This way, davos automatically ensures all smuggled
+packages and specific package versions are available at runtime without
+altering the main Python environment.
 
 davos projects can also be shared by multiple notebooks. The project
 used by the current notebook can be accessed and set via the
@@ -40,27 +50,48 @@ project can be used by multiple notebooks simply by setting
 notebook-specific projects are typically (and by default) named for the
 notebook's path, notebook-agnostic projects can be given arbitrary names
 (that are not file paths), e.g., `davos.project = "my-project"`.
+
+A Project is tied to the Python minor version that created it: opened
+from a different minor version, its packages are not used (with a
+`RuntimeWarning`) and installing into it raises
+`ProjectEnvironmentError`. Renaming a Project moves its directory;
+console-script shebangs inside the environment still point to the old
+location (a known limitation).
 """
 
 
 # pylint: disable=too-many-lines
-# (Task 10 rewrites this module)
+# (the Project class, the name helpers and the notebook-path lookup
+# together exceed pylint's 1000-line default)
 import atexit
 import errno
+import importlib
 import json
 import os
+import platform
+import re
 import shutil
+import site
+import subprocess
 import sys
 import warnings
+from importlib.metadata import PackageNotFoundError, distributions, version
 from os.path import expandvars
 from pathlib import Path
-from subprocess import CalledProcessError
 from urllib.request import urlopen
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
 
+from packaging.utils import canonicalize_name
+
 from davos import config
-from davos.core.core import prompt_input, run_shell_command
-from davos.core.exceptions import DavosProjectError
+from davos.core.core import prompt_input
+from davos.core.exceptions import (
+    DavosProjectError,
+    InstallerError,
+    ProjectEnvironmentError
+)
+from davos.core.installers.base import PARENT_PTH, InstallTarget, installer_env
+from davos.core.process import run_command
 
 
 __all__ = [
@@ -75,17 +106,23 @@ __all__ = [
 ]
 
 
+# absolute path that can never be created (its parent, `os.devnull`, is
+# not a directory); used as DAVOS_CONFIG_DIR when there is no home
+NO_HOME_DIR = Path(os.devnull, 'davos-home-unavailable')
+
+
 def _davos_config_dir():
     """
     Locate davos's config directory without ever raising.
 
     `DAVOS_HOME` wins if set (the home directory is not consulted). Else
-    `~/.davos`. If no home directory can be resolved, warn and return a
-    path *inside* `os.devnull` (e.g. `/dev/null/davos-home-unavailable`).
-    That path is absolute and can never be created (its parent is not a
-    directory, so every `mkdir` fails with `NotADirectoryError`), which
-    keeps the constant a `Path` without ever writing to a shared or
-    guessable location; the first install reports the problem.
+    `~/.davos`. If no home directory can be resolved, warn and return
+    `NO_HOME_DIR`, a path *inside* `os.devnull` (e.g.
+    `/dev/null/davos-home-unavailable`). That path is absolute and can
+    never be created (its parent is not a directory, so every `mkdir`
+    fails with `NotADirectoryError`), which keeps the constant a `Path`
+    without ever writing to a shared or guessable location; the first
+    install reports the problem.
     """
     davos_home = os.environ.get('DAVOS_HOME')
     if davos_home:
@@ -100,18 +137,116 @@ def _davos_config_dir():
             "until then.",
             category=UserWarning
         )
-        return Path(os.devnull, 'davos-home-unavailable')
+        return NO_HOME_DIR
 
 
 DAVOS_CONFIG_DIR = _davos_config_dir()
 DAVOS_PROJECT_DIR = DAVOS_CONFIG_DIR.joinpath('projects')
 PATHSEP = os.sep               # '/' for Unix, '\' for Windows
 PATHSEP_REPLACEMENT = "___"    # safe replacement for os.sep in dir name
-SITE_PACKAGES_SUFFIX = PATHSEP.join((
-    'lib',
-    f'python{sys.version_info.major}.{sys.version_info.minor}',
-    'site-packages'
-))
+ENV_DIRNAME = 'env'
+METADATA_FILENAME = 'davos-project.json'
+RUNNING_PYTHON = f'{sys.version_info.major}.{sys.version_info.minor}'
+# removed from the environment of `python -m venv` (which also runs
+# with `-I`): on macOS it changes the interpreter the venv points to
+_VENV_DROP_ENV = ('__PYVENV_LAUNCHER__',)
+# `uv venv`-only variables, dropped in addition to uv's location-steering
+# ones: they would seed pip/setuptools into, or clear, the environment
+_UV_VENV_DROP_ENV = ('UV_VENV_SEED', 'UV_VENV_CLEAR')
+_SHORT_VERSION_RE = re.compile(r'\s*(\d+)\.(\d+)')
+# conda rewrites the build prefix inside binaries (e.g. libpython) to the
+# environment's prefix in a 255-byte placeholder; a longer prefix fails
+# with `PaddingError` after the whole solve and download
+CONDA_MAX_PREFIX_BYTES = 255
+
+
+def _short_version(version_str):
+    """`'3.11.4'` (or `'3.11'`) -> `'3.11'`; `None` if unreadable."""
+    match = _SHORT_VERSION_RE.match(version_str)
+    if match is None:
+        return None
+    return f'{match.group(1)}.{match.group(2)}'
+
+
+def _davos_version():
+    """The installed davos version (`'0.0.0+unknown'` if not installed)."""
+    try:
+        return version('davos')
+    except PackageNotFoundError:
+        return '0.0.0+unknown'
+
+
+def _same_path(a, b):
+    """Whether `a` and `b` are the same existing file or directory."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _conda_creator():
+    """
+    The conda-like tool that creates conda Projects.
+
+    Returns
+    -------
+    tuple of (str, pathlib.Path) or None
+        `('conda', <exe>)` or `('mamba', <exe>)` for the first usable
+        one, `None` if neither is usable.
+    """
+    from davos.core.installers import get_installer
+    from davos.core.installers.conda import find_conda
+    for flavor in ('conda', 'mamba'):
+        if get_installer(flavor).available():
+            exe = find_conda(flavor)
+            if exe is not None:
+                return flavor, exe
+    return None
+
+
+def _planned_env_kind():
+    """
+    The kind of environment a new Project gets.
+
+    `"conda"` iff the running interpreter is a conda Python and conda or
+    mamba is available; otherwise `"venv"`.
+    """
+    if Path(sys.prefix, 'conda-meta').is_dir() and _conda_creator() is not None:
+        return 'conda'
+    return 'venv'
+
+
+def _parent_site_dirs():
+    """
+    The running interpreter's site-packages directories.
+
+    These are the lines of a Project's `_davos_parent.pth`:
+    `site.getsitepackages()`, plus `site.getusersitepackages()` when the
+    user site is enabled and exists. Only absolute single-line paths are
+    kept, so no line can be read as an `import` line.
+    """
+    dirs = list(site.getsitepackages())
+    if site.ENABLE_USER_SITE:
+        user_site = site.getusersitepackages()
+        if os.path.isdir(user_site):
+            dirs.append(user_site)
+    return [
+        d for d in dict.fromkeys(dirs)
+        if d and os.path.isabs(d) and '\n' not in d and '\r' not in d
+    ]
+
+
+def _unusable_home_message(path, error):
+    """Text of the `ProjectEnvironmentError` for an unusable `DAVOS_HOME`."""
+    if DAVOS_CONFIG_DIR == NO_HOME_DIR:
+        reason = "davos could not determine your home directory"
+    else:
+        reason = f"{type(error).__name__}: {error}"
+    return (
+        f"davos can't use {path} ({reason}). Set the DAVOS_HOME environment "
+        "variable to a writable directory (currently "
+        f"{DAVOS_CONFIG_DIR})."
+    )
 
 
 class ProjectChecker(type):
@@ -130,8 +265,8 @@ class ProjectChecker(type):
 
 class Project(metaclass=ProjectChecker):
     """
-    A pseudo-environment associated with a particular (set of)
-    davos-enhanced notebook(s).
+    An isolated environment associated with a particular (set of)
+    davos-enhanced notebook(s) or script(s).
     """
 
     def __init__(self, name):
@@ -160,8 +295,10 @@ class Project(metaclass=ProjectChecker):
         self.name = name
         self.safe_name = _filepath_to_safename(name)
         self.project_dir = DAVOS_PROJECT_DIR.joinpath(self.safe_name)
-        self.site_packages_dir = self.project_dir.joinpath(SITE_PACKAGES_SUFFIX)
-        # eagerly create project dir since it's low-cost. If this fails
+        self.env_dir = self.project_dir.joinpath(ENV_DIRNAME)
+        self.metadata_file = self.project_dir.joinpath(METADATA_FILENAME)
+        # eagerly create project dir since it's low-cost (the environment
+        # inside it is created lazily, on first install). If this fails
         # (e.g., unusable DAVOS_HOME, already warned about on import),
         # the Project object must still exist so `import davos` never
         # raises; the first install reports the problem.
@@ -171,11 +308,11 @@ class Project(metaclass=ProjectChecker):
             pass
         # register atexit hook to remove project dir if empty
         atexit.register(cleanup_project_dir_atexit, self.project_dir)
-        # last modified time of self.site_packages_dir
-        self._site_packages_mtime = -1
-        # cache of installed packages as of self._site_packages_mtime
-        # format: [(name, version), ...]
-        self._installed_packages = []
+        # whether this is the active Project (see `activate()`)
+        self._active = False
+        # `sys.path` entries added by `activate()`/`refresh_site()`,
+        # removed by `deactivate()`
+        self._added_paths = []
 
     def __del__(self):
         """
@@ -206,52 +343,402 @@ class Project(metaclass=ProjectChecker):
     def __repr__(self):
         return f"Project({self.name!r})"
 
+    # ------------------------------------------------------------------
+    # environment layout
+    # ------------------------------------------------------------------
+    def _read_metadata(self):
+        """The Project's metadata (`{}` if missing or unreadable)."""
+        try:
+            document = json.loads(self.metadata_file.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return {}
+        return document if isinstance(document, dict) else {}
+
+    def _write_metadata(self, metadata):
+        """Atomically replace the Project's metadata file."""
+        tmp_file = self.metadata_file.with_name(f'{METADATA_FILENAME}.tmp')
+        tmp_file.write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
+        os.replace(tmp_file, self.metadata_file)
+
+    @property
+    def kind(self):
+        """
+        The kind of the Project's environment: `"venv"` or `"conda"`
+        (from its metadata), or `None` before it is created.
+        """
+        kind = self._read_metadata().get('kind')
+        return kind if kind in ('venv', 'conda') else None
+
+    def _env_python_version(self):
+        """
+        The `X.Y` Python version of the Project's environment.
+
+        Read from the environment itself (`pyvenv.cfg`, or the `python`
+        record in `conda-meta`), so the site-packages path is the one
+        that exists even if the metadata disagrees; else from the
+        metadata; else the running interpreter's.
+        """
+        try:
+            cfg_text = self.env_dir.joinpath('pyvenv.cfg').read_text(encoding='utf-8')
+        except (OSError, ValueError):
+            cfg_text = ''
+        for line in cfg_text.splitlines():
+            key, sep, value = line.partition('=')
+            if sep and key.strip() in ('version_info', 'version'):
+                short = _short_version(value)
+                if short is not None:
+                    return short
+        for record in sorted(self.env_dir.joinpath('conda-meta').glob('python-*.json')):
+            try:
+                document = json.loads(record.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            if isinstance(document, dict) and document.get('name') == 'python':
+                short = _short_version(str(document.get('version', '')))
+                if short is not None:
+                    return short
+        short = _short_version(str(self._read_metadata().get('python_version', '')))
+        return RUNNING_PYTHON if short is None else short
+
+    def _target(self, kind):
+        return InstallTarget.from_prefix(self.env_dir, kind, self._env_python_version())
+
+    @property
+    def site_packages_dir(self):
+        """The site-packages directory of the Project's environment."""
+        # the kind only changes the interpreter's path, never site-packages
+        return self._target(self.kind or 'venv').site_packages
+
+    @property
+    def python(self):
+        """The Project environment's Python interpreter."""
+        return self._target(self.kind or _planned_env_kind()).python
+
+    @property
+    def target(self):
+        """The Project's environment as an install target (creating it if needed)."""
+        return self.ensure_env()
+
+    def env_exists(self):
+        """Whether the Project's environment has been created."""
+        kind = self.kind
+        if kind == 'venv':
+            return self.env_dir.joinpath('pyvenv.cfg').is_file()
+        if kind == 'conda':
+            return self.env_dir.joinpath('conda-meta').is_dir()
+        return False
+
+    def _version_mismatch(self):
+        """The `X.Y` the environment was created with, if not the running one."""
+        created = _short_version(str(self._read_metadata().get('python_version', '')))
+        if created is not None and created != RUNNING_PYTHON:
+            return created
+        return None
+
+    def _mismatch_message(self, created, consequence):
+        return (
+            f"Project {self.name!r} was created with Python {created}; this "
+            f"interpreter is {RUNNING_PYTHON}{consequence}. Remove it with "
+            f"davos.get_project({self.name!r}).remove() or use a different "
+            "project name."
+        )
+
+    # ------------------------------------------------------------------
+    # creating the environment
+    # ------------------------------------------------------------------
+    def ensure_env(self):
+        """
+        Create the Project's environment if it doesn't exist yet.
+
+        A venv is created with `uv venv` if uv is available, else with
+        `python -m venv --without-pip`; under a conda Python with conda
+        or mamba available, a conda environment with the running
+        interpreter's Python version. Its site-packages gets a
+        `_davos_parent.pth` listing the running interpreter's
+        site-packages directories. If the Project is active, its
+        site-packages directory is then prepended to `sys.path`.
+
+        Returns
+        -------
+        davos.core.installers.base.InstallTarget
+            The Project's environment.
+
+        Raises
+        ------
+        davos.core.exceptions.ProjectEnvironmentError
+            If `DAVOS_HOME` is not a writable directory, the environment
+            can't be created, or it was created by a different Python
+            minor version.
+        """
+        if self.env_exists():
+            created = self._version_mismatch()
+            if created is not None:
+                raise ProjectEnvironmentError(self._mismatch_message(created, ''))
+        else:
+            self._create_env()
+        if self._active and not self._added_paths:
+            self._add_to_sys_path()
+        kind = self.kind
+        assert kind is not None    # the environment exists
+        return self._target(kind)
+
+    def _prepare_project_dir(self):
+        """Make sure the Project directory exists and is writable."""
+        if DAVOS_CONFIG_DIR == NO_HOME_DIR:
+            raise ProjectEnvironmentError(
+                _unusable_home_message(self.project_dir, None)
+            )
+        try:
+            self.project_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            raise ProjectEnvironmentError(
+                _unusable_home_message(self.project_dir, e)
+            ) from e
+        if not os.access(self.project_dir, os.W_OK | os.X_OK):
+            raise ProjectEnvironmentError(_unusable_home_message(
+                self.project_dir, PermissionError("directory is not writable")
+            ))
+
+    def _env_command(self, kind):
+        """
+        The command creating the environment, its tool and environment.
+
+        Returns
+        -------
+        tuple of (str, list of str, dict of str to str)
+            The tool's name (recorded as `created_with`), the command,
+            and the environment variables to run it with (the tool's
+            location-steering variables removed).
+        """
+        env_path = str(self.env_dir.absolute())
+        if kind == 'conda':
+            from davos.core.installers.conda import CONDA_DROP_ENV, is_base_environment
+            creator = _conda_creator()
+            if creator is None:
+                raise ProjectEnvironmentError(
+                    f"can't create the conda environment of Project {self.name!r}: "
+                    "neither conda nor mamba is usable"
+                )
+            flavor, exe = creator
+            try:
+                is_base = is_base_environment(self.env_dir, exe)
+            except InstallerError as e:
+                raise ProjectEnvironmentError(
+                    f"can't create the conda environment of Project {self.name!r}: "
+                    f"{e.stderr or e}"
+                ) from e
+            if is_base:
+                raise ProjectEnvironmentError(
+                    f"{self.env_dir} is the conda base environment; davos never "
+                    "creates or changes a Project environment there"
+                )
+            if len(os.fsencode(env_path)) > CONDA_MAX_PREFIX_BYTES:
+                raise ProjectEnvironmentError(
+                    f"the environment path of Project {self.name!r} ({env_path}) is "
+                    f"{len(os.fsencode(env_path))} bytes long; conda environments "
+                    f"need a path of at most {CONDA_MAX_PREFIX_BYTES} bytes. Set the "
+                    "DAVOS_HOME environment variable to a shorter directory, or use "
+                    "a shorter project name."
+                )
+            cmd = [
+                str(exe), 'create', '--prefix', env_path, '--yes', '--quiet',
+                f'python={platform.python_version()}'
+            ]
+            return flavor, cmd, installer_env(CONDA_DROP_ENV)
+        from davos.core.installers import get_installer
+        from davos.core.installers.uv import UV_LOCATION_ENV, find_uv
+        uv_exe = find_uv() if get_installer('uv').available() else None
+        if uv_exe is not None:
+            # `--no-config`/`--no-project`: no discovered uv.toml or
+            # pyproject.toml may change the environment
+            cmd = [
+                str(uv_exe), 'venv', '--no-config', '--no-project', '--quiet',
+                '--python', sys.executable, env_path
+            ]
+            return 'uv', cmd, installer_env((*UV_LOCATION_ENV, *_UV_VENV_DROP_ENV))
+        cmd = [sys.executable, '-I', '-m', 'venv', '--without-pip', env_path]
+        return 'venv', cmd, installer_env(_VENV_DROP_ENV)
+
+    def _clear_leftover_env(self):
+        """
+        Remove what an interrupted creation left at `env_dir`.
+
+        Never follows or clears a symbolic link, or the running
+        interpreter's own environment.
+        """
+        env_dir = self.env_dir
+        if env_dir.is_symlink():
+            raise ProjectEnvironmentError(
+                f"{env_dir} is a symbolic link; davos creates Project "
+                f"environments only as real directories inside {self.project_dir}. "
+                "Remove the link (or the Project) and try again."
+            )
+        if not env_dir.exists():
+            return
+        if any(_same_path(env_dir, p) for p in (sys.prefix, sys.base_prefix)):
+            raise ProjectEnvironmentError(
+                f"{env_dir} is the running interpreter's environment; davos "
+                "never creates or changes a Project environment there"
+            )
+        try:
+            if env_dir.is_dir():
+                shutil.rmtree(env_dir)
+            else:
+                env_dir.unlink()
+        except OSError as e:
+            raise ProjectEnvironmentError(
+                f"can't remove the incomplete environment {env_dir} of Project "
+                f"{self.name!r} ({type(e).__name__}: {e})"
+            ) from e
+
+    def _write_parent_pth(self):
+        """Write `_davos_parent.pth` into the Project's site-packages."""
+        site_packages = self.site_packages_dir
+        site_packages.mkdir(parents=True, exist_ok=True)
+        lines = ''.join(f'{d}\n' for d in _parent_site_dirs())
+        site_packages.joinpath(PARENT_PTH).write_text(lines, encoding='utf-8')
+
+    def _create_env(self):
+        """Create the environment, its `_davos_parent.pth` and metadata."""
+        self._prepare_project_dir()
+        kind = _planned_env_kind()
+        created_with, cmd, env = self._env_command(kind)
+        self._clear_leftover_env()
+        try:
+            run_command(cmd, live=False, env=env)
+            self._write_parent_pth()
+            self._write_metadata({
+                'davos_version': _davos_version(),
+                'kind': kind,
+                'python_version': platform.python_version(),
+                'parent_executable': sys.executable,
+                'created_with': created_with
+            })
+        except subprocess.CalledProcessError as e:
+            # `env_dir` is a real directory below `project_dir` (checked
+            # above), so cleaning up after a failed creation is safe
+            shutil.rmtree(self.env_dir, ignore_errors=True)
+            output = '\n'.join(o for o in (e.output, e.stderr) if o).strip()
+            raise ProjectEnvironmentError(
+                f"can't create the environment of Project {self.name!r} in "
+                f"{self.env_dir}: `{' '.join(cmd)}` exited with status "
+                f"{e.returncode}" + (f":\n{output}" if output else "")
+            ) from e
+        except OSError as e:
+            shutil.rmtree(self.env_dir, ignore_errors=True)
+            raise ProjectEnvironmentError(
+                f"can't create the environment of Project {self.name!r} in "
+                f"{self.env_dir} ({type(e).__name__}: {e})"
+            ) from e
+
+    # ------------------------------------------------------------------
+    # activation
+    # ------------------------------------------------------------------
+    def _add_to_sys_path(self):
+        """Prepend site-packages and process its `.pth` files, recording every new entry."""
+        site_packages = str(self.site_packages_dir)
+        before = set(sys.path)
+        sys.path.insert(0, site_packages)
+        site.addsitedir(site_packages)
+        self._added_paths = [site_packages] + [
+            entry for entry in sys.path
+            if entry not in before and entry != site_packages
+        ]
+        importlib.invalidate_caches()
+
+    def activate(self):
+        """
+        Make this the Project whose packages the interpreter uses.
+
+        If the environment exists, its site-packages directory is
+        prepended to `sys.path` and its `.pth` files are processed. If
+        the environment was created with a different Python minor
+        version, a `RuntimeWarning` is issued and nothing is added. If it
+        was created from a different parent interpreter, its
+        `_davos_parent.pth` and metadata are rewritten for this one.
+        Before the environment exists, the Project is only marked
+        active; `ensure_env()` adds it to `sys.path` once created.
+        """
+        self._active = True
+        if self._added_paths or not self.env_exists():
+            return
+        created = self._version_mismatch()
+        if created is not None:
+            warnings.warn(
+                self._mismatch_message(created, ", so the Project's packages are not used"),
+                category=RuntimeWarning,
+                stacklevel=2
+            )
+            return
+        metadata = self._read_metadata()
+        if metadata.get('parent_executable') != sys.executable:
+            try:
+                self._write_parent_pth()
+                metadata['parent_executable'] = sys.executable
+                self._write_metadata(metadata)
+            except OSError as e:
+                warnings.warn(
+                    f"Could not update Project {self.name!r} for this interpreter "
+                    f"({type(e).__name__}: {e}); packages of the main environment "
+                    "may not be visible to installers.",
+                    category=UserWarning,
+                    stacklevel=2
+                )
+        self._add_to_sys_path()
+
+    def refresh_site(self):
+        """
+        Process `.pth` files an install added to the active Project.
+
+        Re-runs `site.addsitedir()` on the site-packages directory so
+        `.pth` files (e.g., from editable installs) take effect, records
+        every new `sys.path` entry so `deactivate()` removes it, and
+        invalidates import caches. Does nothing unless the Project is
+        active and on `sys.path`.
+        """
+        if not self._active or not self._added_paths:
+            return
+        before = set(sys.path)
+        site.addsitedir(str(self.site_packages_dir))
+        self._added_paths.extend(entry for entry in sys.path if entry not in before)
+        importlib.invalidate_caches()
+
+    def deactivate(self):
+        """Remove exactly the `sys.path` entries `activate()` and `refresh_site()` added."""
+        for entry in self._added_paths:
+            try:
+                sys.path.remove(entry)
+            except ValueError:
+                pass
+        self._added_paths = []
+        self._active = False
+        importlib.invalidate_caches()
+
+    # ------------------------------------------------------------------
+    # inspecting and managing
+    # ------------------------------------------------------------------
     @property
     def installed_packages(self):
         """
         List packages and versions installed in the project environment.
 
-        Returns a list of all packages installed in the project
-        directory as (<pkg_name>, <pkg_version>) tuples. Note that this
-        is not necessarily the same as the packages smuggled into the
-        current notebook -- it does not include smuggled packages that
-        were found in and loaded from the user's main environment, and
-        does include dependencies of smuggled packages installed into
-        the project directory.
+        Returns a list of all distributions installed in the project's
+        site-packages directory as (<pkg_name>, <pkg_version>) tuples,
+        sorted by name. Note that this is not necessarily the same as the
+        packages smuggled into the current notebook -- it does not
+        include smuggled packages that were found in and loaded from the
+        user's main environment, and does include dependencies of
+        smuggled packages installed into the project.
         """
-        self._refresh_installed_pkgs()
-        return self._installed_packages
-
-    def _refresh_installed_pkgs(self):
-        """
-        Update cache of installed packages if site-packages dir has
-        been modified since last check.
-        """
-        try:
-            site_pkgs_mtime = self.site_packages_dir.stat().st_mtime
-        except FileNotFoundError:
-            # site-packages dir doesn't exist
-            self._installed_packages = []
-            return
-        if site_pkgs_mtime != self._site_packages_mtime:
-            cmd = (
-                f'{config.pip_executable} list '
-                '--disable-pip-version-check '
-                f'--path "{self.site_packages_dir}" '
-                f'--format json'
-            )
-            pip_list_stdout = run_shell_command(cmd, live_stdout=False)
-            try:
-                pip_list_json = json.loads(pip_list_stdout)
-            except json.JSONDecodeError:
-                if pip_list_stdout == '':
-                    # no packages installed
-                    self._installed_packages = []
-                else:
-                    raise
-            else:
-                self._installed_packages = [tuple(pkg.values()) for pkg in pip_list_json]
-            self._site_packages_mtime = site_pkgs_mtime
+        site_packages = self.site_packages_dir
+        if not site_packages.is_dir():
+            return []
+        found = {}
+        for dist in distributions(path=[str(site_packages)]):
+            name = dist.metadata['Name']
+            if name:
+                found.setdefault(canonicalize_name(name), (name, dist.version))
+        return [found[k] for k in sorted(found)]
 
     def freeze(self):
         """Return pip-freeze-like output for the Project."""
@@ -262,14 +749,14 @@ class Project(metaclass=ProjectChecker):
         Delete the project and all installed packages.
 
         Remove the project's directory from `DAVOS_PROJECT_DIR` along
-        with all packages installed into it. If the removed project is
-        currently in use (i.e., is the Project assigned to
-        `davos.project`), the empty project directory is left in place
-        rather than deleted immediately so that subsequent `smuggle`
-        statements can still install packages into it, if desired. If
-        the project directory is still empty when the interpreter
-        session ends (or `davos.project` is set to a new value), it is
-        then removed.
+        with its environment. If the removed project is currently in use
+        (i.e., is the Project assigned to `davos.project`), the empty
+        project directory is left in place rather than deleted
+        immediately so that subsequent `smuggle` statements can still
+        install packages into it (in a new environment), if desired. If
+        the project directory is still empty when the interpreter session
+        ends (or `davos.project` is set to a new value), it is then
+        removed.
 
         Parameters
         ----------
@@ -298,9 +785,15 @@ class Project(metaclass=ProjectChecker):
             if not confirmed and not config.suppress_stdout:
                 print(f"{self.name} not removed")
                 return
+        was_active = self._active
+        # the environment's paths go away with it
+        self.deactivate()
         shutil.rmtree(self.project_dir)
         if self == config.project:
             self.project_dir.mkdir()
+        # still the active Project: a new environment is added to
+        # `sys.path` when `ensure_env()` creates it
+        self._active = was_active
 
     def rename(self, new_name):
         """
@@ -338,6 +831,13 @@ class Project(metaclass=ProjectChecker):
             The new name for the project. This name must not already be
             in use by another project unless that project is empty
             (i.e., no packages have been installed into it).
+
+        Notes
+        -----
+        The environment is moved with the project directory. Scripts
+        inside it (console-script entry points) keep the old path in
+        their shebang lines, so they may stop working; imports from the
+        environment are unaffected.
         """
         new_project_name, new_project_type = _get_project_name_type(new_name)
         if new_project_name == self.name:
@@ -352,28 +852,32 @@ class Project(metaclass=ProjectChecker):
                "is non-empty. To use this name for another project, first "
                "`.remove()` the existing project."
             )
-        # rename the project directory
-        self.project_dir.rename(new_project_dir)
-        # reload self with new name and type, but retain the installed
-        # package cache since we're just renaming the project and not
-        # modifying its contents. Note: don't really *need* to do this
-        # if `isinstance(self, new_project_type)`, but this way is less
-        # likely to introduce bugs in the future if any of the *Project
-        # classes' constructors change
-        old_installed_pkgs = self._installed_packages
-        old_site_pkgs_mtime = self._site_packages_mtime
+        was_active = self._active
+        # the old paths stop existing once the directory is moved
+        self.deactivate()
+        try:
+            # rename the project directory
+            self.project_dir.rename(new_project_dir)
+        except OSError:
+            if was_active:
+                self.activate()
+            raise
+        # reload self with new name and type. Note: don't really *need*
+        # to do this if `isinstance(self, new_project_type)`, but this
+        # way is less likely to introduce bugs in the future if any of
+        # the *Project classes' constructors change
         # can call type.__call__ directly to bypass metaclass's __call__
         # since we already know the Project's new type
         template_instance = type.__call__(new_project_type, new_project_name)
         self.__class__ = template_instance.__class__
         self.__dict__ = template_instance.__dict__
-        self._installed_packages = old_installed_pkgs
-        self._site_packages_mtime = old_site_pkgs_mtime
         # explicitly delete the temporary new Project instance so its
         # __del__ method is called before this method returns and we
         # can ensure the project directory exists after reload
         del template_instance
         self.project_dir.mkdir(parents=False, exist_ok=True)
+        if was_active:
+            self.activate()
 
 
 class AbstractProject(Project):
@@ -450,6 +954,32 @@ def _dir_is_empty(path):
         if p.name != '.DS_Store':
             return False
     return True
+
+
+def _project_dirs():
+    """
+    The project directories in `DAVOS_PROJECT_DIR`.
+
+    Returns
+    -------
+    list of pathlib.Path
+        The directories (an empty list if `DAVOS_PROJECT_DIR` does not
+        exist yet: there are no projects).
+
+    Raises
+    ------
+    davos.core.exceptions.ProjectEnvironmentError
+        If `DAVOS_PROJECT_DIR` can't be read (e.g., `DAVOS_HOME` is a
+        file, or no home directory could be determined).
+    """
+    if DAVOS_CONFIG_DIR == NO_HOME_DIR:
+        raise ProjectEnvironmentError(_unusable_home_message(DAVOS_PROJECT_DIR, None))
+    try:
+        return [path for path in DAVOS_PROJECT_DIR.iterdir() if path.is_dir()]
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        raise ProjectEnvironmentError(_unusable_home_message(DAVOS_PROJECT_DIR, e)) from e
 
 
 def _filepath_to_safename(filepath):
@@ -724,16 +1254,15 @@ def get_notebook_path():
     kernel_filepath = ipykernel.connect.get_connection_file()
     kernel_id = kernel_filepath.split('/kernel-')[-1].split('.json')[0]
 
-    nbserver_list_cmd = f'jupyter {config._jupyter_interface} list'    # pylint: disable=protected-access
+    nbserver_list_cmd = ['jupyter', config._jupyter_interface, 'list']    # pylint: disable=protected-access
     try:
-        running_nbservers_stdout = run_shell_command(nbserver_list_cmd,
-                                                     live_stdout=False)
-    except CalledProcessError as e:
+        running_nbservers_stdout = run_command(nbserver_list_cmd, live=False).stdout
+    except (subprocess.CalledProcessError, OSError) as e:
         # raise RuntimeError so it's caught by `use_default_project` and
         # the fallback project is used
         raise RuntimeError(
             "Shell command to get running Jupyter servers "
-            f"({nbserver_list_cmd}) failed"
+            f"({' '.join(nbserver_list_cmd)}) failed"
         ) from e
 
     for line in running_nbservers_stdout.splitlines():
@@ -928,12 +1457,10 @@ def prune_projects(yes=False):
     # than checking `davos.all_projects` to avoid creating a bunch of
     # Project instances and registering duplicate `atexit` callbacks
     # unnecessarily
-    for project_dir in DAVOS_PROJECT_DIR.iterdir():
-        if (
-                not project_dir.is_dir()
-                or project_dir.name == config.project.safe_name
-        ):
-            # skip .DS_Store files and the project currently in use
+    current_project = config.project
+    for project_dir in _project_dirs():
+        if current_project is not None and project_dir.name == current_project.safe_name:
+            # skip the project currently in use
             continue
 
         project_dirname = project_dir.name

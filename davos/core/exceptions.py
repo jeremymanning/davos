@@ -9,6 +9,7 @@ __all__ = [
     'OnionArgumentError',
     'ParserNotImplementedError',
     'DavosProjectError',
+    'ProjectEnvironmentError',
     'ProjectNotebookNotFoundError',
     'SmugglerError',
     'InstallerError'
@@ -173,6 +174,16 @@ class DavosProjectError(DavosError):
 
 class ProjectNotebookNotFoundError(DavosProjectError, FileNotFoundError):
     """Class for errors related to projects missing associated notebooks."""
+
+
+class ProjectEnvironmentError(DavosProjectError):
+    """
+    A Project's environment can't be created or used.
+
+    Raised, e.g., when `DAVOS_HOME` is not a writable directory, when
+    creating the environment fails, or when the environment was created
+    by a different Python minor version than the running interpreter.
+    """
 
 
 class SmugglerError(DavosError):

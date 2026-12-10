@@ -42,13 +42,22 @@ def installer_env(drop: Iterable[str]) -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k.upper() not in dropped}
 
 
-def _site_packages(prefix: Path) -> Path:
+def _site_packages(prefix: Path, python_version: str | None = None) -> Path:
+    """The purelib directory below `prefix`.
+
+    `python_version` (`"X.Y"`) is the environment's Python; by default the
+    running interpreter's.
+    """
     if "venv" in sysconfig.get_scheme_names():
         scheme = "venv"
     else:
         scheme = "nt" if os.name == "nt" else "posix_prefix"
     base = str(prefix)
-    return Path(sysconfig.get_path("purelib", scheme=scheme, vars={"base": base, "platbase": base}))
+    path_vars = {"base": base, "platbase": base}
+    if python_version is not None:
+        path_vars["py_version_short"] = python_version
+        path_vars["py_version_nodot"] = python_version.replace(".", "")
+    return Path(sysconfig.get_path("purelib", scheme=scheme, vars=path_vars))
 
 
 def _python_relative_path(kind: Literal["venv", "conda"], os_name: str) -> PurePath:
@@ -81,10 +90,17 @@ class InstallTarget:
         )
 
     @classmethod
-    def from_prefix(cls, prefix: Path, kind: Literal["venv", "conda"]) -> InstallTarget:
-        """The environment at `prefix`, with its interpreter and site-packages derived."""
+    def from_prefix(
+        cls, prefix: Path, kind: Literal["venv", "conda"], python_version: str | None = None
+    ) -> InstallTarget:
+        """The environment at `prefix`, with its interpreter and site-packages derived.
+
+        `python_version` (`"X.Y"`) is the environment's Python when it is not
+        the running interpreter's (it decides the site-packages path).
+        """
         python = prefix / _python_relative_path(kind, os.name)
-        return cls(python=python, prefix=prefix, site_packages=_site_packages(prefix), kind=kind)
+        site_packages = _site_packages(prefix, python_version)
+        return cls(python=python, prefix=prefix, site_packages=site_packages, kind=kind)
 
 
 @dataclass(frozen=True)
