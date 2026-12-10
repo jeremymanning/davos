@@ -7,8 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from davos.core.engine import find_conflicts, is_satisfied
-from davos.core.exceptions import TheNightIsDarkAndFullOfErrors
+from davos.core.engine import _check_landed, find_conflicts, is_satisfied
+from davos.core.exceptions import TheNightIsDarkAndFullOfErrors, UnsafeTargetError
+from davos.core.installers import get_installer
 from davos.core.installers.base import InstallPlan, PlannedChange
 from davos.core.onion import Onion
 
@@ -177,17 +178,69 @@ def test_failed_uv_dry_run_reports_the_installers_reason(uv_exe, run_script):
     assert "tabulate==0.0.0.999" in r.stderr and "unsatisfiable" in r.stderr
 
 
-def test_install_that_lands_outside_the_project_is_detected(run_script, tmp_path):
-    # a pip configuration file is not an environment variable davos drops, and
-    # `target` in it moves the install out of the Project: the check after the
-    # install must notice that the planned packages are not in the Project
-    decoy = tmp_path / "decoy"
+def test_pip_config_that_installs_outside_the_project_is_refused_first(run_script, tmp_path):
+    # `target` in a pip configuration file (not an environment variable davos
+    # can drop) would move the install out of the Project: refused before
+    # pip writes anything
+    outside = tmp_path / "outside"
     conf = tmp_path / "pip.conf"
-    conf.write_text(f"[install]\ntarget = {decoy}\n")
-    r = run_script("import davos\ndavos.smuggle('tabulate', 'pip: tabulate==0.9.0')\n",
+    conf.write_text(f"[install]\ntarget = {outside}\n")
+    r = run_script("import davos\ntry:\n    davos.smuggle('tabulate', 'pip: tabulate==0.9.0')\n"
+                   "finally:\n    p = davos.config.project\n"
+                   "    print(dict(p.installed_packages).get('tabulate') if p.env_exists() else None)\n",
                    env={"PIP_CONFIG_FILE": str(conf)})
-    assert "UnsafeTargetError" in r.stderr and "tabulate 0.9.0" in r.stderr
-    assert (decoy / "tabulate").is_dir()          # where pip really put it (a test-owned directory)
+    assert "UnsafeTargetError" in r.stderr and f"install.target = {outside}" in r.stderr and str(conf) in r.stderr
+    assert r.stdout.strip().splitlines()[-1] == "None"
+    assert not outside.exists()
+
+
+def test_check_landed_names_what_is_missing(venv_target):
+    # the backstop after every install, on a real environment
+    pip = get_installer("pip")
+    pip.install(["tabulate==0.9.0"], venv_target, (), live=False)
+    _check_landed(pip, InstallPlan((PlannedChange("tabulate", None, "0.9.0"),)), venv_target)
+    _check_landed(pip, InstallPlan((PlannedChange("tabulate", None, None),)), venv_target)  # presence only
+    with pytest.raises(UnsafeTargetError) as exc:
+        _check_landed(pip, InstallPlan((PlannedChange("tabulate", None, "0.8.10"),
+                                        PlannedChange("wcwidth", None, None))), venv_target)
+    assert "tabulate 0.8.10, wcwidth is not installed" in str(exc.value)
+
+
+def _local_project(root: Path, name: str) -> Path:
+    src = root / f"{name}-src"
+    (src / name).mkdir(parents=True)
+    (src / name / "__init__.py").write_text("VALUE = 7\n")
+    (src / "pyproject.toml").write_text(f'[project]\nname = "{name.replace("_", "-")}"\nversion = "0.1"\n'
+                                        '[build-system]\nrequires = ["setuptools>=77"]\n'
+                                        'build-backend = "setuptools.build_meta"\n')
+    return src
+
+
+def test_uv_editable_install_is_importable(uv_exe, run_script, tmp_path):
+    # uv's dry run has no version for an editable requirement
+    src = _local_project(tmp_path, "davos_uv_editable_probe")
+    r = run_script(f"import davos\nm = davos.smuggle('davos_uv_editable_probe', 'uv: -e {src}')\n"
+                   "print(m.VALUE, m.__file__)")
+    assert r.returncode == 0, r.stderr
+    value, file = r.stdout.strip().splitlines()[-1].split()
+    assert value == "7" and file == str(src / "davos_uv_editable_probe" / "__init__.py")
+
+
+def test_uv_local_path_install_is_importable(uv_exe, run_script, tmp_path):
+    # ... nor for a local path
+    src = _local_project(tmp_path, "davos_uv_path_probe")
+    r = run_script(f"import davos\nm = davos.smuggle('davos_uv_path_probe', 'uv: {src}')\n"
+                   "print(m.VALUE, m.__file__)")
+    assert r.returncode == 0, r.stderr
+    value, file = r.stdout.strip().splitlines()[-1].split()
+    assert value == "7" and file.startswith(str(tmp_path / "davos-home" / "projects"))
+
+
+def test_unknown_new_version_of_imported_package_is_a_conflict():
+    import tqdm  # noqa: F401
+    v = metadata.version("tqdm")
+    assert find_conflicts(InstallPlan((PlannedChange("tqdm", v, None),))) == (PlannedChange("tqdm", v, None),)
+    assert find_conflicts(InstallPlan((PlannedChange("davos-not-imported-probe", None, None),))) == ()
 
 
 def test_namespace_package_counts_only_where_the_dist_is_installed(run_script, tmp_path):

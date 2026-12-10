@@ -39,7 +39,7 @@ class InstallTarget:
 class PlannedChange:
     name: str
     old_version: str | None
-    new_version: str
+    new_version: str | None
     def __post_init__(self) -> None: ...
 
 @dataclass(frozen=True)
@@ -70,4 +70,4 @@ class Installer(ABC):
     @abstractmethod
     def install(self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str], *,
                 live: bool) -> None: ...
-    def _plan_from_new_versions(self, new: Mapping[str, str], target: InstallTarget) -> InstallPlan: ...
+    def _plan_from_new_versions(self, new: Mapping[str, str | None], target: InstallTarget) -> InstallPlan: ...

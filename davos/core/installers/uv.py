@@ -134,11 +134,14 @@ class UvInstaller(Installer):
             document: object = json.loads(stdout)
             if not isinstance(document, dict):
                 raise TypeError(f"expected a JSON object, got {type(document).__name__}")
-            new: dict[str, str] = {}
+            new: dict[str, str | None] = {}
             for change in document["changes"]:
                 action = change["action"]
                 if action == "installed":
-                    new[str(change["name"])] = str(change["version"])
+                    # no "version" for editable, path and URL requirements
+                    # (uv 0.13.13): known only once uv has built them
+                    version = change.get("version")
+                    new[str(change["name"])] = None if version is None else str(version)
                 elif action != "uninstalled":
                     raise ValueError(f"unknown change action {action!r}")
         except (ValueError, KeyError, TypeError) as e:

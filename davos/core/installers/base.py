@@ -130,11 +130,15 @@ class InstallTarget:
 
 @dataclass(frozen=True)
 class PlannedChange:
-    """One package an install would add (`old_version is None`) or change."""
+    """One package an install would add (`old_version is None`) or change.
+
+    `new_version` is `None` when the installer can only tell after the
+    install (e.g. uv for an editable, path or URL requirement).
+    """
 
     name: str
     old_version: str | None
-    new_version: str
+    new_version: str | None
 
     def __post_init__(self) -> None:
         """Canonicalize `name`."""
@@ -157,6 +161,9 @@ class InstallPlan:
         lines = []
         for c in self.changes:
             old = "(new)" if c.old_version is None else c.old_version
+            if c.new_version is None:
+                lines.append(f"{c.name} {old} -> (version known after install)")
+                continue
             note = " (reinstall)" if c.old_version == c.new_version else ""
             lines.append(f"{c.name} {old} -> {c.new_version}{note}")
         return "\n".join(lines)
@@ -283,9 +290,12 @@ class Installer(ABC):
         """Install `requirements` into `target`; failures raise `InstallerError`."""
 
     def _plan_from_new_versions(
-        self, new: Mapping[str, str], target: InstallTarget
+        self, new: Mapping[str, str | None], target: InstallTarget
     ) -> InstallPlan:
-        """Turn {name: new version} into a plan, with old versions read from `target`."""
+        """Turn {name: new version} into a plan, with old versions read from `target`.
+
+        A new version of `None` means it is known only after the install.
+        """
         old = installed_versions(target)
         # keep every entry the installer says it will install, even when the
         # version is unchanged (e.g. --force-reinstall)

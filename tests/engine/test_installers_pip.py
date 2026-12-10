@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from davos.core.exceptions import InstallerError
+from davos.core.exceptions import InstallerError, UnsafeTargetError
 from davos.core.installers import FALLBACKS, get_installer
 from davos.core.installers.base import (
     InstallPlan,
@@ -237,3 +237,50 @@ def test_run_command_utf8_output():
     code = "print('caf\\u00e9 \\u2713')"
     assert run_command([sys.executable, "-c", code], live=False).stdout == "café ✓\n"
     assert run_command([sys.executable, "-c", code], live=True, env={"LC_ALL": "C"}).stdout == "café ✓\n"
+
+
+# ---------------------------------------------------------------------------
+# pip configuration that would install outside the target (Task 12 ruling)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("section, key", [("install", "target"), ("global", "prefix"), ("install", "root")])
+def test_pip_refuses_location_settings_in_config_file(venv_target, tmp_path, monkeypatch, section, key):
+    outside = tmp_path / "outside"
+    conf = tmp_path / "pip.conf"
+    conf.write_text(f"[{section}]\n{key} = {outside}\n")
+    monkeypatch.setenv("PIP_CONFIG_FILE", str(conf))
+    pip = get_installer("pip")
+    for call in (lambda: pip.dry_run(["tabulate==0.9.0"], venv_target, ()),
+                 lambda: pip.install(["tabulate==0.9.0"], venv_target, (), live=False)):
+        with pytest.raises(UnsafeTargetError) as exc:
+            call()
+        assert f"{section}.{key} = {outside}" in str(exc.value) and str(conf) in str(exc.value)
+    assert not outside.exists() and installed_versions(venv_target) == {}
+
+
+def test_pip_refuses_location_settings_in_target_site_config(venv_target, tmp_path):
+    # the target environment's own pip.conf (pip's "site" configuration) is
+    # read because pip runs with `--python <target>`
+    outside = tmp_path / "outside"
+    (venv_target.prefix / "pip.conf").write_text(f"[global]\ntarget = {outside}\n")
+    with pytest.raises(UnsafeTargetError, match="global.target"):
+        get_installer("pip").dry_run(["tabulate==0.9.0"], venv_target, ())
+    assert not outside.exists()
+
+
+def test_pip_keeps_other_configuration(venv_target, tmp_path, monkeypatch):
+    # davos does not isolate pip's configuration: index and timeout settings stay
+    conf = tmp_path / "pip.conf"
+    conf.write_text("[global]\nindex-url = https://pypi.org/simple\ntimeout = 60\n")
+    monkeypatch.setenv("PIP_CONFIG_FILE", str(conf))
+    pip = get_installer("pip")
+    assert pip.dry_run(["tabulate==0.9.0"], venv_target, ()).changes == (PlannedChange("tabulate", None, "0.9.0"),)
+    pip.install(["tabulate==0.9.0"], venv_target, (), live=False)
+    assert installed_versions(venv_target)["tabulate"] == "0.9.0"
+
+
+def test_plan_with_version_known_after_install():
+    plan = InstallPlan((PlannedChange("probe", None, None), PlannedChange("tabulate", "0.8.10", None)))
+    assert plan.describe() == ("probe (new) -> (version known after install)\n"
+                               "tabulate 0.8.10 -> (version known after install)")

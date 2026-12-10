@@ -199,3 +199,20 @@ def test_uv_unavailable_without_executable(plain_venv, run_script):
     r = run_script("from davos.core.installers import get_installer\nu = get_installer('uv')\n"
                    "print(u.available(), u.unavailable_reason())", python=plain_venv, env={"PATH": ""})
     assert r.stdout.strip() == "False uv executable not found"
+
+
+def test_uv_dry_run_without_version_for_editable_and_path(uv_exe, venv_target, tmp_path):
+    # uv's JSON has no "version" for editable, path and URL requirements: the
+    # plan says the version is known only after the install
+    src = tmp_path / "src"
+    (src / "davos_uv_plan_probe").mkdir(parents=True)
+    (src / "davos_uv_plan_probe" / "__init__.py").write_text("")
+    (src / "pyproject.toml").write_text('[project]\nname = "davos-uv-plan-probe"\nversion = "0.1"\n'
+                                        '[build-system]\nrequires = ["setuptools>=77"]\n'
+                                        'build-backend = "setuptools.build_meta"\n')
+    uv = get_installer("uv")
+    expected = (PlannedChange("davos-uv-plan-probe", None, None),)
+    assert uv.dry_run([], venv_target, ("--editable", str(src))).changes == expected
+    assert uv.dry_run([str(src)], venv_target, ()).changes == expected
+    uv.install([str(src)], venv_target, (), live=False)
+    assert installed_versions(venv_target) == {"davos-uv-plan-probe": "0.1"}

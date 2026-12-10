@@ -198,13 +198,18 @@ def find_conflicts(plan: InstallPlan) -> tuple[PlannedChange, ...]:
     Each is returned as `PlannedChange(name, <loaded version>, <new
     version>)`. Installing the version that is already loaded (e.g. a
     reinstall of a dependency the parent environment has) is not a
-    conflict.
+    conflict; a new version known only after the install is (it can't
+    be shown to leave the imported package unchanged).
     """
     by_dist = _modules_by_dist()
     conflicts = []
     for change in plan.changes:
         imported, loaded = _loaded_version(change.name, by_dist)
-        if imported and (loaded is None or not _same_version(loaded, change.new_version)):
+        if imported and (
+            loaded is None
+            or change.new_version is None
+            or not _same_version(loaded, change.new_version)
+        ):
             conflicts.append(PlannedChange(change.name, loaded, change.new_version))
     return tuple(conflicts)
 
@@ -215,8 +220,9 @@ def _conflict_error(
     """The error for smuggling `name` when that would change imported packages."""
     lines = [
         f"{c.name} {c.old_version or '(unknown version)'} is already imported; smuggling "
-        f"{name} would change it to {c.new_version}. Restart the interpreter, or smuggle "
-        f"this before importing {c.name}."
+        f"{name} would change it to "
+        f"{c.new_version or 'a version known only after the install'}. Restart the "
+        f"interpreter, or smuggle this before importing {c.name}."
         for c in conflicts
     ]
     return ImportedPackageConflictError("\n".join(lines), conflicts)
@@ -388,21 +394,28 @@ def _conda_meta_versions(prefix: Path) -> dict[str, set[str]]:
 
 
 def _check_landed(installer: Installer, plan: InstallPlan, target: InstallTarget) -> None:
-    """Raise `UnsafeTargetError` unless every planned change is installed in `target`."""
+    """
+    Raise `UnsafeTargetError` unless every planned change is installed in
+    `target` (at its planned version, when the plan knows it).
+    """
     missing = []
     if installer.name in _CONDA_INSTALLERS:
         recorded = _conda_meta_versions(target.prefix)
         for change in plan.changes:
-            if change.new_version not in recorded.get(change.name, set()):
+            versions = recorded.get(change.name, set())
+            known = change.new_version
+            if not versions or (known is not None and known not in versions):
                 missing.append(change)
     else:
         present = installed_versions(target)
         for change in plan.changes:
             version = present.get(change.name)
-            if version is None or not _same_version(version, change.new_version):
+            if version is None or (
+                change.new_version is not None and not _same_version(version, change.new_version)
+            ):
                 missing.append(change)
     if missing:
-        listed = ", ".join(f"{c.name} {c.new_version}" for c in missing)
+        listed = ", ".join(f"{c.name} {c.new_version or ''}".rstrip() for c in missing)
         raise UnsafeTargetError(
             f"{installer.name} reported success, but {listed} is not installed in "
             f"{target.prefix}: the install may have gone somewhere else (e.g. a "

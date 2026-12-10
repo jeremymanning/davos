@@ -12,10 +12,11 @@ from typing import ClassVar, Final
 
 from packaging.version import InvalidVersion, Version
 
+from davos.core.exceptions import UnsafeTargetError
 from davos.core.installers.base import InstallPlan, Installer, InstallTarget
 from davos.core.onion import InstallerName
 
-__all__ = ["PIP_LOCATION_ENV", "PipInstaller"]
+__all__ = ["PIP_LOCATION_ENV", "PipInstaller", "location_settings"]
 
 MIN_PIP_VERSION: Final = Version("22.3")  # first pip with the `--python` option
 
@@ -40,6 +41,40 @@ PIP_LOCATION_ENV: Final[tuple[str, ...]] = (
 
 
 _version_cache: dict[tuple[str, ...], Version] = {}
+
+# pip configuration keys that move an install out of the target environment
+LOCATION_KEYS: Final[frozenset[str]] = frozenset({"target", "prefix", "root"})
+# `pip config debug` lines: a variant (`env_var:`, `env:`, `global:`, ...),
+# then per file `  <path>, exists: <bool>` and its `    <section>.<key>: <value>`
+_DEBUG_FILE_RE: Final = re.compile(r"  (\S.*), exists: (?:True|False)")
+_DEBUG_SETTING_RE: Final = re.compile(r"    ([^.\s]+)\.([^:\s]+): (.*)")
+_DEBUG_ENV_VAR_RE: Final = re.compile(r"  PIP_(\w+)=(.*)")
+
+
+def location_settings(debug_output: str) -> list[tuple[str, str, str]]:
+    """`(setting, value, where it is set)` per location setting in `pip config debug` output."""
+    found = []
+    source = ""
+    for line in debug_output.splitlines():
+        if not line.startswith(" "):
+            source = ""
+            continue
+        env_var = _DEBUG_ENV_VAR_RE.fullmatch(line)
+        if env_var is not None:
+            key = env_var.group(1).lower().replace("_", "-")
+            if key in LOCATION_KEYS:
+                found.append((f"PIP_{env_var.group(1)}", env_var.group(2), "environment variable"))
+            continue
+        file_line = _DEBUG_FILE_RE.fullmatch(line)
+        if file_line is not None:
+            source = file_line.group(1)
+            continue
+        setting = _DEBUG_SETTING_RE.fullmatch(line)
+        if setting is not None and source:
+            key = setting.group(2).lower().replace("_", "-")
+            if key in LOCATION_KEYS:
+                found.append((f"{setting.group(1)}.{setting.group(2)}", setting.group(3), source))
+    return found
 
 
 def _pip_command() -> list[str]:
@@ -108,9 +143,28 @@ class PipInstaller(Installer):
             *requirements,
         ]
 
+    def _check_configuration(self, target: InstallTarget) -> None:
+        """Refuse a pip configuration that would install outside `target`.
+
+        pip reads configuration files (and `PIP_CONFIG_FILE`) for every run;
+        `target`, `prefix` or `root` in any of them would move the install
+        out of the target environment. `pip config debug` is run exactly as
+        the install would run pip (same pip, `--python`, environment).
+        """
+        cmd = [*_pip_command(), "--python", str(target.python), "config", "debug"]
+        settings = location_settings(self._run(cmd, live=False).stdout)
+        if settings:
+            listed = "; ".join(f"{key} = {value} (in {where})" for key, value, where in settings)
+            raise UnsafeTargetError(
+                f"pip's configuration sets {listed}, so pip would install outside "
+                f"{target.prefix}. davos installs only into it: remove the setting (or "
+                "point PIP_CONFIG_FILE at a configuration without it) and smuggle again."
+            )
+
     def dry_run(
         self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str]
     ) -> InstallPlan:
+        self._check_configuration(target)
         with tempfile.TemporaryDirectory(prefix="davos-pip-") as tmp:
             report_file = Path(tmp) / "report.json"
             extra = ["--dry-run", "--quiet", "--report", str(report_file)]
@@ -130,4 +184,5 @@ class PipInstaller(Installer):
     def install(
         self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str], *, live: bool
     ) -> None:
+        self._check_configuration(target)
         self._run(self._command(requirements, target, args, []), live=live)
