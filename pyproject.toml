@@ -85,6 +85,9 @@ show_absolute_path = true
 
 # ======================================
 [tool.pylint.master]
+# pylint>=4 also lints .pyi stubs found in directories (reporting each module as
+# duplicate code of its own stub); stubs are checked strictly by mypy instead
+ignore-patterns = ["^.*\\.pyi$"]
 load-plugins = ["pylint.extensions.overlapping_exceptions"]
 
 [tool.pylint.basic]
