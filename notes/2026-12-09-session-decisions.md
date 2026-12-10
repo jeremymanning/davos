@@ -46,3 +46,8 @@ Status: brainstorming / design phase. NO code changes yet (design-doc gate).
 - Colab CLI installed (uv tool), logged in as the dedicated project Google account. VERIFIED on real Colab: Python 3.13.18, IPython 7.34.0, x86_64; davos 0.2.3 import fails `RuntimeError: Could not find notebook path for current kernel` (project.py:703 via use_default_project). Session stopped.
 - Design doc APPROVED 2026-12-09 (bubble fallback must install into Project venv; unbubbled = davos.config setting). Next: writing-plans.
 - M1 plan written+committed: docs/superpowers/plans/2026-12-09-davos-0.3.0-m1-foundation.md (15 tasks). Awaiting user review + execution method.
+- 2026-12-09: user chose subagent-driven execution of M1. Pylint ignores .pyi (user choice: "Exclude .pyi").
+- 2026-12-09 USER SCOPE: davos is not a sandbox; it can't police malicious code. Responsibility = davos itself can't break the env it runs in; anything installed via davos can't affect anything outside the Project folder. Fix found issues only where there's a good way.
+- 2026-12-10 USER: F15 confirm_install_no test — swap spurplus for a dependency-free package (done: termcolor). README draft approved (check_conda corrected to davos.core.core.check_conda()).
+- 2026-12-10: M1 Tasks 1–14 done; local suite green in fresh venvs on 3.11 + 3.13 (484 passed, 4 skipped). First push of 001-uv-conda-platform-support after old Selenium/Colab workflows replaced (old ones would run red on every push).
+- Open for user (M2): conda Project env paths over 255 bytes fail with a clear error (deep notebook paths) — needs a Project dir naming change (e.g. hashed dirs).
