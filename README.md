@@ -3,8 +3,8 @@
   <img src="https://user-images.githubusercontent.com/26118297/116332586-0c6ce080-a7a0-11eb-94ad-0502c96cf8ef.png" width=250/>
   <br>
   <br>
-  <a href="https://github.com/ContextLab/davos/actions/workflows/ci-tests-jupyter.yml">
-    <img src="https://github.com/ContextLab/davos/actions/workflows/ci-tests-jupyter.yml/badge.svg?branch=main" alt="CI Tests (Jupyter)">
+  <a href="https://github.com/ContextLab/davos/actions/workflows/ci-tests.yml">
+    <img src="https://github.com/ContextLab/davos/actions/workflows/ci-tests.yml/badge.svg?branch=main" alt="CI Tests">
   </a>
   <!-- <a href="https://github.com/ContextLab/davos/actions/workflows/ci-tests-colab.yml">
     <img src="https://github.com/ContextLab/davos/actions/workflows/ci-tests-colab.yml/badge.svg?branch=main&event=push" alt="CI Tests (Colab)">
@@ -138,10 +138,15 @@ environment are installed into a new virtual environment. This ensures that
 `davos` will not change the runtime environment (e.g., by installing new
 packages, changing existing package versions, etc.).
 
-By default, each notebook's virtual environment is stored in a hidden ".davos"
-folder inside the current user's home directory. The default environment name
-is computed to uniquely identify each notebook, according to its filename and
-path. However, a notebook's virtual environment may be customized by setting
+By default, each notebook's virtual environment is stored in a "projects" folder
+inside `davos`'s home directory, which is a hidden ".davos" folder inside the
+current user's home directory unless the `DAVOS_HOME` environment variable is
+set (i.e., `$DAVOS_HOME/projects`). The default environment name is computed to
+uniquely identify each notebook, according to its filename and path. These
+environments (called "Projects") are created the first time a package needs to
+be installed, not when `davos` is imported. `davos` installs smuggled packages
+only into the active Project; `davos` itself is the one package installed
+outside of the Project. However, a notebook's virtual environment may be customized by setting
 `davos.project` to any string that can be used as a valid folder name in the
 user's operating system. This is useful for multi-notebook projects that share
 dependencies (without needing to duplicate each package installation for each
@@ -149,9 +154,15 @@ notebook).
 
 If you prefer, you can also disable `davos`'s virtual environment
 infrastructure by setting `davos.project` to `None`. Doing so will cause any
-packages installed by `davos` to affect the notebook's runtime environment.
-This is generally not recommended, as it can lead to unintended consequences
-for other code that shares the runtime environment. That said, `davos` also
+packages installed by `davos` to affect the notebook's runtime environment, so
+`davos` asks for permission first: it issues a warning and then asks for
+confirmation (`[y/N]`, defaulting to "no") before installing anything outside of
+a Project. When no one can answer the prompt (e.g., in non-interactive mode),
+the answer is "no" and `davos` raises an error instead of installing. To give
+permission ahead of time, set `davos.config.allow_outside_project = True` or set
+the environment variable `DAVOS_ALLOW_OUTSIDE_PROJECT` to `1`, `true`, or `yes`
+(case-insensitive). Installing into the runtime environment can lead to
+unintended consequences for other code that shares it. That said, `davos` also
 works great when used inside of (standard) virtual environments, containers,
 and virtual machines.
 
@@ -293,12 +304,16 @@ will load [`hypertools`](https://hypertools.readthedocs.io/en/latest/) (aliased 
 [`pip-install`](https://pip.pypa.io/en/stable/topics/vcs-support) command. See the
 [notes on smuggling from VCS](#notes-vcs-smuggle) below for additional info.
 
-And with [a few exceptions](#notes-c-extensions), smuggling a specific package version will work _even if the package
-has already been imported_!
+If a different version of the package has already been imported, `davos` raises an error instead of installing it (see
+[the notes on already-imported packages](#notes-c-extensions)).
 
-**Note**: `davos` v0.2.x supports [IPython](https://ipython.readthedocs.io/en/stable/) environments  (e.g.,
-[Jupyter](https://jupyter.org/) and [Colaboratory](https://colab.research.google.com/) notebooks) only. v0.3.x will add
-support for "regular" (i.e., non-interactive) Python scripts.
+**Note**: `davos` supports Python 3.11 and later, and [IPython](https://ipython.readthedocs.io/en/stable/) 7.34
+through 9.x. The `smuggle` statement is available in IPython environments (e.g., [Jupyter](https://jupyter.org/) and
+[Colaboratory](https://colab.research.google.com/) notebooks). In "regular" (i.e., non-interactive) Python scripts, the
+statement is not available, but the function `davos.smuggle(name, onion=None, *, top_level=False)` can be called
+directly: it installs (if needed) and imports `name` (a module path such as `"numpy"` or `"os.path"`) and returns the
+imported object, or the top-level package if `top_level=True`. `onion` is the text of an onion comment without the
+leading `#` (e.g., `davos.smuggle("numpy", "pip: numpy==1.23.1")`).
 
 
 ### Use Cases
@@ -419,9 +434,8 @@ In simpler terms, **any valid syntax for `import` is also valid for `smuggle`**.
 
      # etc...
      ```
-- In [IPython](https://ipython.readthedocs.io/en/stable/) environments (e.g., [Jupyter](https://jupyter.org/) &
-  [Colaboratory](https://colab.research.google.com/) notebooks) `smuggle` statements always load names into the global
-  namespace:
+- Like `import` statements, `smuggle` statements bind names in the scope that contains them, so a `smuggle` statement
+  inside a function binds a local name (and `smuggle a.b` binds `a`):
   ```python
   # example.ipynb
   import davos
@@ -439,7 +453,7 @@ In simpler terms, **any valid syntax for `import` is also valid for `smuggle`**.
   type(datetime)                               # raises NameError
 
   smuggle_example()
-  type(datetime)                               # returns
+  type(datetime)                               # raises NameError
   ```
 
 
@@ -465,7 +479,7 @@ Onion comments follow a simple but specific syntax, inspired in part by the
 comment:
 ```ebnf
 onion_comment   ::=  "#" installer ":" install_opt* pkg_spec install_opt*
-installer       ::=  ("pip" | "conda")
+installer       ::=  ("pip" | "uv" | "conda" | "mamba")
 pkg_spec        ::=  identifier [version_spec]
 ```
 <sup>
@@ -505,18 +519,37 @@ smuggle numpy    # pip: -I --no-cache-dir numpy==1.23.1 -vvv --timeout 30
 In practice, onion comments are identified as matches for the
 [regular expression](https://en.wikipedia.org/wiki/Regular_expression):
 ```regex
-#+ *(?:pip|conda) *: *[^#\n ].+?(?= +#| *\n| *$)
+\# *(?:pip|uv|conda|mamba) *: *[^#\n ].+?(?= +\#| *\n| *$)
 ```
-<sup>
-  <i>
-    NB: support for installing <code>smuggle</code>d packages via
-    <a href="https://docs.conda.io/en/latest/"><code>conda</code></a> will be added in v0.2. For v0.1,
-    "<code>pip</code>" should be used exclusively.
-  </i>
-</sup>
 
-**Note**: support for installing smuggled packages via the [`conda`](https://docs.conda.io/en/latest/) package manager
-will be added in v0.2. For v0.1, onion comments should always specify "`pip`" as the `installer` program.
+**Installers**: the `installer` may be [`pip`](https://pip.pypa.io/en/stable/), [`uv`](https://docs.astral.sh/uv/),
+[`conda`](https://docs.conda.io/en/latest/), or [`mamba`](https://mamba.readthedocs.io/). For example:
+```python
+smuggle numpy as np    # uv: numpy==1.23.1
+smuggle scipy          # mamba: scipy>=1.10
+```
+A smuggle statement without an onion comment, or with a `pip` onion comment, is installed with `pip`. If an installer
+is not available (e.g., `pip` is not installed in a [`uv venv`](https://docs.astral.sh/uv/pip/environments/)), `davos`
+issues a warning and installs the package with a fallback installer instead (`pip` &harr; `uv`; `conda` &rarr; `mamba`
+&rarr; `pip`; `mamba` &rarr; `conda` &rarr; `pip`). Only the package requirement is passed to the fallback installer, so
+an onion comment that includes any installer options does not fall back; `davos` raises an error that lists the
+options. If no installer can install the package, `davos` raises an error naming the installers it tried. With a
+`conda` or `mamba` installer, `davos` installs into the Project's conda environment when the running Python is a conda
+Python and `conda` or `mamba` is available; otherwise Projects are virtual environments.
+
+**Reserved options**: onion comments are parsed against the installer's `install` options. Options that would install
+somewhere other than the active Project, that `davos` passes itself, or that would change which packages are named
+are rejected with an error when the onion comment is parsed (whether or not a Project is active):
+
+|Installer|Reserved options|
+|-|-|
+|`pip`|`--user` `-t`/`--target` `--root` `--prefix` `--src` `--python` `--dry-run` `--report` `--only-deps` `-r`/`--requirement` `--requirements-from-script` `--group` `--platform` `--python-version` `--implementation` `--abi`|
+|`uv`|`--system` `--user` `-t`/`--target` `--prefix` `-p`/`--python` `--directory` `--project` `--config-file` `--dry-run` `--check` `--output-format` `-r`/`--requirements` `--group` `--python-version` `--python-platform`|
+|`conda`|`-n`/`--name` `-p`/`--prefix` `--revision` `-d`/`--dry-run` `--json` `--download-only` `--console` `--update-all`/`--all` `--only-deps` `-f`/`--file`|
+|`mamba`|`-n`/`--name` `-p`/`--prefix` `-r`/`--root-prefix` `--relocate-prefix` `--revision` `--dry-run` `--json` `--download-only` `--only-deps` `-f`/`--file` `--platform`|
+
+`davos` runs each installer's dry-run mode (`--dry-run`, which is why that option is reserved) to learn what an install
+would change before installing anything.
 
 
 #### <a name="onion-comment-rules"></a>Rules
@@ -625,14 +658,21 @@ fields is available [below](#config-reference):
 | Field | Description | Type | Default | Writable? |
 | :---: | --- | :---: | :---: | :---: |
 | `active` | Whether or not the `davos` parser should be run on subsequent input (cells, in Jupyter/Colab notebooks). Setting to `True` activates the `davos` parser, enables the `smuggle` keyword, and injects the `smuggle()` function into the user namespace. Setting to `False` deactivates the `davos` parser, disables the `smuggle` keyword, and removes "`smuggle`" from the user namespace (if it holds a reference to the `smuggle()` function). See [How it Works](#how-it-works) for more info. | `bool` | `True` | ✅ |
-| `auto_rerun` | If `True`, when smuggling a previously-imported package that cannot be reloaded (see [Smuggling packages with C-extensions](#notes-c-extensions)), `davos` will automatically restart the interpreter and rerun all code up to (and including) the current `smuggle` statement. Otherwise, issues a warning and prompts the user with buttons to either restart/rerun or continue running. | `bool` | `False` | ✅ (**Jupyter notebooks only**) |
+| `allow_outside_project` | If `True`, `davos` may install packages outside of a Project (i.e., into the runtime environment when `davos.project` is `None`) without asking for confirmation. Default is `True` if the environment variable `DAVOS_ALLOW_OUTSIDE_PROJECT` is `1`, `true`, or `yes` (case-insensitive) | `bool` | `False` | ✅ |
+| `auto_rerun` | Has no effect in this development version: smuggling a different version of an already-imported package raises an `ImportedPackageConflictError` (see [the notes on already-imported packages](#notes-c-extensions)) instead of restarting the interpreter. | `bool` | `False` | ✅ (**Jupyter notebooks only**) |
+| `bubbles` | Has no effect in this development version: every smuggle is installed into the active Project without a "bubble" | `bool` | `True` | ✅ |
+| `conda_avail` | Whether `conda` or `mamba` is available | `bool` | N/A | ❌ |
 | `confirm_install` | Whether or not `davos` should require user confirmation (`[y/n]` input) before installing a smuggled package | `bool` | `False` | ✅ |
 | `environment` | A label describing the environment into which `davos` was running. Checked internally to determine which interchangeable implementation functions are used, whether certain config fields are writable, and various other behaviors | `Literal['Python', 'IPython>=7.0', 'Colaboratory']` | N/A | ❌ |
 | `ipython_shell` | The global IPython interactive shell instance | [`IPython.core`<br>`.interactiveshell`<br>`.InteractiveShell`](https://ipython.readthedocs.io/en/stable/api/generated/IPython.core.interactiveshell.html#IPython.core.interactiveshell.InteractiveShell) | N/A | ❌ |
-| `noninteractive` | Set to `True` to run `davos` in non-interactive mode (all user input and confirmation will be disabled). **NB**:<br>1. Setting to `True` disables `confirm_install` if previously enabled <br>2. If `auto_rerun` is `False` in non-interactive mode, `davos` will throw an error if a smuggled package cannot be reloaded | `bool` | `False` | ✅ (**Jupyter notebooks only**) |
-| `pip_executable` | The path to the `pip` executable used to install smuggled packages. Must be a path (`str` or [`pathlib.Path`](https://docs.python.org/3/library/pathlib.html#pathlib.Path)) to a real file. Default is programmatically determined from Python environment; falls back to `sys.executable -m pip` if executable can't be found | `str` | `pip` exe path or `sys.executable -m pip` | ✅ |
+| `noninteractive` | Set to `True` to run `davos` in non-interactive mode (all user input and confirmation will be disabled). **NB**:<br>1. Setting to `True` disables `confirm_install` if previously enabled <br>2. An already-imported package is never reloaded; smuggling a different version of one raises an error regardless of this setting | `bool` | `False` | ✅ (**Jupyter notebooks only**) |
+| `pip_executable` | The path to the `pip` executable used to install smuggled packages. Must be a path (`str` or [`pathlib.Path`](https://docs.python.org/3/library/pathlib.html#pathlib.Path)) to a real file. Default is programmatically determined from the Python environment, and is `None` if no executable can be found (`davos` then runs `sys.executable -m pip`, or falls back to `uv`). `davos` uses this field only if it has been assigned explicitly | `str` or `None` | `pip` exe path or `None` | ✅ |
 | `smuggled` | A cache of packages smuggled during the current interpreter session. Formatted as a `dict` whose keys are package names and values are the (`.split()` and `';'.join()`ed) onion comments. Implemented this way so that any non-whitespace change to installer arguments  re-installation | `dict[str, str]` | `{}` | ❌ |
 | `suppress_stdout` | If `True`, suppress all unnecessary output issued by both `davos` and the installer program. Useful when smuggling packages that need to install many dependencies and therefore generate extensive output. If the installer program throws an error while output is suppressed, both stdout & stderr will be shown with the traceback | `bool` | `False` | ✅ |
+
+**Removed fields**: `davos.config.conda_env` and `davos.config.conda_envs_dirs` no longer exist, and neither does the
+function `davos.core.core.check_conda()` (conda support is described under [Installers](#onion-comment-syntax);
+`davos.config.conda_avail` reports whether `conda` or `mamba` is available).
 
 #### <a name="top-level-functions"></a>Top-level Functions
 `davos` also provides a few convenience for reading/setting config values:
@@ -742,46 +782,24 @@ the namespace causes them to throw `NameError`.
   - [**`--src <dir>`**](https://pip.pypa.io/en/stable/cli/pip_install/#cmdoption-src) |
     [**`-t`, `--target <dir>`**](https://pip.pypa.io/en/stable/cli/pip_install/#cmdoption-t)
 
-    Prepends `<dir>` to [`sys.path`](https://docs.python.org/3/library/sys.html#sys.path) if not already present so
-    the package can be imported.
+    Not accepted. These options (and the other reserved options listed under
+    [Reserved options](#onion-comment-syntax)) are rejected when the onion comment is parsed, because `davos` installs
+    only into the active Project. For an editable install (`-e`), the checkout is created in the Project's `src`
+    folder.
 
-- <a name="notes-c-extensions"></a>**Smuggling packages with C-extensions**
+- <a name="notes-c-extensions"></a>**Smuggling a different version of a package that has already been imported**
 
-  Some Python packages that rely heavily on custom data types implemented via
-  [C-extensions](https://docs.python.org/3.9/extending/extending.html) (e.g., `numpy`, `pandas`) dynamically generate
-  modules defining various C functions and data structures, and link them to the Python interpreter when they are first
-  imported. Depending on how these objects are initialized, they may not be subject to normal garbage collection, and
-  persist despite their reference count dropping to zero. This can lead to unexpected errors when reloading the Python
-  module that creates them, particularly if their dynamically generated source code has been changed (e.g., because the
-  reloaded package is a newer version).
+  `davos` does not reload packages that have already been imported. Some Python packages that rely heavily on custom
+  data types implemented via [C-extensions](https://docs.python.org/3.9/extending/extending.html) (e.g., `numpy`,
+  `pandas`) cannot be reliably reloaded in a running interpreter, and reloading any package leaves objects created from
+  the old version in place.
 
-  This can occasionally affect `davos`'s ability to `smuggle` a new version of a package (or dependency) that was
-  previously imported. To handle this, `davos` first checks each package it installs against
-  [`sys.modules`](https://docs.python.org/3.9/library/sys.html#sys.modules). If a different version has already been
-  loaded by the interpreter, `davos` will attempt to replace it with the requested version. If this fails, `davos` will
-  restore the old package version _in memory_, while replacing it with the new package version _on disk_. This allows
-  subsequent code that uses the non-reloadable module to still execute in most cases, while dependency checks for other
-  packages run against the updated version. Then, depending on the value of `davos.config.auto_rerun`, `davos` will
-  either either automatically restart the interpreter to load the updated package, prompt you to do so, or raise an
-  exception.
-
-- <a name="notes-from-reload"></a>**_`from` ... `import` ..._ statements and reloading modules**
-
-  The Python docs for [`importlib.reload()`](https://docs.python.org/3/library/importlib.html#importlib.reload) include
-  the following caveat:
-  > If a module imports objects from another module using
-  > [`from`](https://docs.python.org/3/reference/simple_stmts.html#from) …
-  > [`import`](https://docs.python.org/3/reference/simple_stmts.html#import) …, calling
-  > [`reload()`](https://docs.python.org/3/library/importlib.html#importlib.reload) for the other module does
-  > not redefine the objects imported from it — one way around this is to re-execute the `from` statement, another is to
-  > use `import` and qualified names (_module.name_) instead.
-
-  The same applies to smuggling packages or modules from which objects have already been loaded. If object _`name`_ from
-  module _`module`_ was loaded using either _`from module import name`_ or _`from module smuggle name`_, subsequently
-  running _`smuggle module    # pip --upgrade`_ will in fact install and load an upgraded version of _`module`_, but the
-  the _`name`_ object will still be that of the old version! To fix this, you can simply run _`from module smuggle
-  name`_ either instead in lieu of or after _`smuggle module`_.
-
+  Before installing anything, `davos` asks the installer for a dry-run plan of what the `smuggle` statement would
+  install. If the plan would change the version of a package (or one of its dependencies) that is already imported,
+  `davos` raises an `ImportedPackageConflictError` that lists each affected package with its loaded version and the
+  version the plan would install, and nothing is installed. The `conflicts` attribute of the exception holds the same
+  information. If the loaded version already satisfies the onion comment, nothing needs to change and no error is raised.
+  To use a different version, restart the interpreter and `smuggle` the package before importing it.
 
 - <a name="notes-vcs-smuggle"></a>**Smuggling packages from version control systems**
 
