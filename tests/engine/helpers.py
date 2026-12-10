@@ -11,10 +11,25 @@ import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import NoReturn
 
+import pytest
 from jupyter_client.manager import start_new_kernel
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+def require_or_skip(tool: str, reason: str) -> NoReturn:
+    """Skip the calling test because `tool` is missing, or fail if CI requires `tool`.
+
+    `DAVOS_REQUIRE_TOOLS` is a comma-separated list of tool names (`uv`,
+    `conda`, `mamba`, `jupyter-servers`, `chromium`, `colab-kernel`) that must
+    be present: for those a missing tool is a failure, not a skip.
+    """
+    required = {t.strip() for t in os.environ.get("DAVOS_REQUIRE_TOOLS", "").split(",")}
+    if tool in required:
+        pytest.fail(f"{tool} is required (DAVOS_REQUIRE_TOOLS) but is not installed: {reason}")
+    pytest.skip(f"{tool} is not installed: {reason}")
 
 
 def run_in_kernel(
@@ -171,8 +186,6 @@ def git_project(root: Path, name: str) -> Path:
 
     Skips the calling test if git is not installed.
     """
-    import pytest
-
     git = shutil.which("git")
     if git is None:
         pytest.skip("git is not installed: VCS requirements cannot be tested")

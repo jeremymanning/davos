@@ -4,6 +4,8 @@ from pathlib import Path
 
 import nbformat
 
+from .helpers import REPO
+
 TESTS_DIR = Path(__file__).resolve().parent.parent
 
 
@@ -77,3 +79,12 @@ def test_runner_reports_timeout_once_for_every_test(pytester, monkeypatch):
     result.assert_outcomes(failed=2)
     result.stdout.fnmatch_lines(["*notebook execution died/timed out*"])
     assert (pytester.path / "runs.txt").read_text() == "x"
+
+
+def test_required_tool_turns_skip_into_failure(pytester, monkeypatch):
+    pytester.makepyfile("from tests.engine.helpers import require_or_skip\n"
+                        "def test_x():\n    require_or_skip('nosuchtool', 'demo')\n")
+    pytester.syspathinsert(str(REPO))
+    pytester.runpytest().assert_outcomes(skipped=1)
+    monkeypatch.setenv("DAVOS_REQUIRE_TOOLS", "uv,nosuchtool")
+    pytester.runpytest().assert_outcomes(failed=1)

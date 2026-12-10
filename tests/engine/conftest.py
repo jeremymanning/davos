@@ -16,7 +16,7 @@ import pytest
 
 from davos.core.installers.base import InstallTarget
 
-from .helpers import REPO, installer_command
+from .helpers import REPO, installer_command, require_or_skip
 
 if TYPE_CHECKING:
     from davos.core.project import ConcreteProject
@@ -105,7 +105,7 @@ def ipython_venv(tmp_path_factory: pytest.TempPathFactory) -> Callable[[str], Pa
             return cache[spec]
         uv = shutil.which("uv")
         if uv is None:
-            pytest.skip("uv is not installed: the per-IPython-version venvs cannot be built")
+            require_or_skip("uv", "the per-IPython-version venvs cannot be built")
         venv = tmp_path_factory.mktemp("ipython-venv") / "venv"
         subprocess.run([uv, "venv", "--quiet", "--python", sys.executable, str(venv)], check=True)
         bindir = "Scripts" if os.name == "nt" else "bin"
@@ -132,7 +132,7 @@ def real_help_options() -> Callable[[str], set[str]]:
     def _options(tool: str) -> set[str]:
         cmd = installer_command(tool, "install", "--help")
         if cmd is None:
-            pytest.skip(f"{tool} is not installed: its onion parser cannot be compared with the real tool")
+            require_or_skip(tool, "its onion parser cannot be compared with the real tool")
         out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
         found: set[str] = set()
         for line in out.splitlines():
@@ -163,7 +163,7 @@ def uv_exe() -> Path:
 
     exe = find_uv()
     if exe is None:
-        pytest.skip("uv is not installed: the uv installer tests cannot run")
+        require_or_skip("uv", "the uv installer tests cannot run")
     return exe
 
 
@@ -174,7 +174,7 @@ def conda_exe() -> Path:
 
     exe = find_conda("conda")
     if exe is None:
-        pytest.skip("conda is not installed: the conda installer tests cannot run")
+        require_or_skip("conda", "the conda installer tests cannot run")
     return exe
 
 
@@ -185,7 +185,7 @@ def mamba_exe() -> Path:
 
     exe = find_conda("mamba")
     if exe is None:
-        pytest.skip("mamba is not installed: the mamba installer tests cannot run")
+        require_or_skip("mamba", "the mamba installer tests cannot run")
     return exe
 
 
