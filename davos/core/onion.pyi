@@ -2,7 +2,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, Literal, TypeAlias
 
-__all__ = list[Literal['InstallerName', 'Onion', 'OptionValue', 'SmuggleRequest']]
+__all__ = [
+    'InstallerName',
+    'Onion',
+    'OptionValue',
+    'SmuggleRequest',
+]
 
 InstallerName: TypeAlias = Literal["pip", "uv", "conda", "mamba"]
 OptionValue: TypeAlias = bool | int | str | tuple[str, ...]

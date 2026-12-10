@@ -8,7 +8,12 @@ from packaging.version import Version
 from davos.core.installers.base import InstallPlan, Installer, InstallTarget
 from davos.core.onion import InstallerName
 
-__all__ = list[Literal['UV_LOCATION_ENV', 'UvInstaller', 'find_uv', 'parse_uv_version']]
+__all__ = [
+    'UV_LOCATION_ENV',
+    'UvInstaller',
+    'find_uv',
+    'parse_uv_version',
+]
 
 MIN_UV_VERSION: Final[Version]
 UV_LOCATION_ENV: Final[tuple[str, ...]]

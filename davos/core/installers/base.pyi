@@ -11,8 +11,16 @@ from packaging.version import Version
 from davos.core.exceptions import InstallerError
 from davos.core.onion import InstallerName
 
-__all__ = list[Literal['InstallPlan', 'InstallTarget', 'Installer', 'PlannedChange', 'conda_python_version',
-                       'installed_versions', 'installer_env', 'same_path']]
+__all__ = [
+    'InstallPlan',
+    'InstallTarget',
+    'Installer',
+    'PlannedChange',
+    'conda_python_version',
+    'installed_versions',
+    'installer_env',
+    'same_path',
+]
 
 PARENT_PTH: Final[str]
 

@@ -6,8 +6,16 @@ from typing import Any, Final, Literal, NoReturn, overload, TypeVar
 
 from davos.core.installers.base import InstallTarget
 
-__all__ = list[Literal['DAVOS_CONFIG_DIR', 'DAVOS_PROJECT_DIR', 'Project', 'default_project_name', 'get_notebook_path', 'get_project',
-                       'prune_projects', 'use_default_project']]
+__all__ = [
+    'DAVOS_CONFIG_DIR',
+    'DAVOS_PROJECT_DIR',
+    'Project',
+    'default_project_name',
+    'get_notebook_path',
+    'get_project',
+    'prune_projects',
+    'use_default_project',
+]
 
 _EnvKind = Literal['venv', 'conda']
 _Metadata = dict[str, object]
@@ -113,8 +121,8 @@ def _notebook_path_or_fallback() -> str: ...
 def default_project_name() -> str: ...
 def get_notebook_path() -> str: ...
 @overload
-def get_project(name: PosixPath | str, create: Literal[True] = ...) -> AbstractProject | ConcreteProject: ...
+def get_project(project_name: PosixPath | str, create: Literal[True] = ...) -> AbstractProject | ConcreteProject: ...
 @overload
-def get_project(name: PosixPath | str, create: Literal[False] = ...) -> AbstractProject | ConcreteProject | None: ...
+def get_project(project_name: PosixPath | str, create: Literal[False] = ...) -> AbstractProject | ConcreteProject | None: ...
 def prune_projects(yes: bool = ...) -> None: ...
 def use_default_project() -> None: ...

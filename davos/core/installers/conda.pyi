@@ -8,8 +8,15 @@ from packaging.version import Version
 from davos.core.installers.base import InstallPlan, Installer, InstallTarget
 from davos.core.onion import InstallerName
 
-__all__ = list[Literal['CONDA_DROP_ENV', 'CondaInstaller', 'MambaInstaller', 'conda_root_prefix', 'find_conda',
-                       'is_base_environment', 'parse_conda_version']]
+__all__ = [
+    'CONDA_DROP_ENV',
+    'CondaInstaller',
+    'MambaInstaller',
+    'conda_root_prefix',
+    'find_conda',
+    'is_base_environment',
+    'parse_conda_version',
+]
 
 CONDA_DROP_ENV: Final[tuple[str, ...]]
 

@@ -15,7 +15,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal, Mapping
+from typing import Literal, Mapping, TypeAlias
 
 from packaging.requirements import InvalidRequirement, Requirement
 
@@ -23,7 +23,8 @@ from davos.core.exceptions import OnionParserError
 from davos.core.parsers import get_parser
 
 
-InstallerName = Literal["pip", "uv", "conda", "mamba"]
+# Spelled as a union of single Literals so mypy.stubtest sees a Union, as in the stub.
+InstallerName: TypeAlias = Literal["pip"] | Literal["uv"] | Literal["conda"] | Literal["mamba"]
 OptionValue = bool | int | str | tuple[str, ...]
 
 _INSTALLERS = ("pip", "uv", "conda", "mamba")

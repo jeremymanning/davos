@@ -1,7 +1,12 @@
 from typing import Final, Literal
 
-__all__ = list[Literal['ENV_ALLOW_OUTSIDE_PROJECT', 'ensure_outside_project_allowed', 'env_allows_outside_project',
-                       'request_outside_project_consent', 'stdin_is_interactive']]
+__all__ = [
+    'ENV_ALLOW_OUTSIDE_PROJECT',
+    'ensure_outside_project_allowed',
+    'env_allows_outside_project',
+    'request_outside_project_consent',
+    'stdin_is_interactive',
+]
 
 ENV_ALLOW_OUTSIDE_PROJECT: Final[str]
 

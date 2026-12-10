@@ -10,8 +10,16 @@ from davos.core.exceptions import ImportedPackageConflictError
 from davos.core.installers.base import InstallPlan, Installer, InstallTarget, PlannedChange
 from davos.core.onion import InstallerName, Onion, SmuggleRequest
 
-__all__ = list[Literal['current_target', 'dist_modules', 'find_conflicts', 'installed_view', 'is_satisfied',
-                       'loaded_version', 'select_installer', 'smuggle']]
+__all__ = [
+    'current_target',
+    'dist_modules',
+    'find_conflicts',
+    'installed_view',
+    'is_satisfied',
+    'loaded_version',
+    'select_installer',
+    'smuggle',
+]
 
 _FORCE_OPTIONS: Final[tuple[str, ...]]
 _FORCE_PACKAGE_OPTIONS: Final[tuple[str, ...]]

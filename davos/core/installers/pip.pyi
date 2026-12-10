@@ -7,7 +7,11 @@ from packaging.version import Version
 from davos.core.installers.base import InstallPlan, Installer, InstallTarget
 from davos.core.onion import InstallerName
 
-__all__ = list[Literal['PIP_LOCATION_ENV', 'PipInstaller', 'location_settings']]
+__all__ = [
+    'PIP_LOCATION_ENV',
+    'PipInstaller',
+    'location_settings',
+]
 
 MIN_PIP_VERSION: Final[Version]
 PIP_LOCATION_ENV: Final[tuple[str, ...]]
