@@ -230,6 +230,7 @@ class DavosConfig(metaclass=SingletonConfig):
         self._project = None
         self._suppress_stdout = False
         self._pip_executable = self._default_pip_executable
+        self._pip_executable_explicit = False
 
     def __repr__(self):
         cls_name = self.__class__.__name__
@@ -369,6 +370,11 @@ class DavosConfig(metaclass=SingletonConfig):
                     'pip_executable', f"'{exe_path}' is not an executable file"
                 )
             self._pip_executable = str(exe_path)
+        self._pip_executable_explicit = True
+
+    @property
+    def pip_executable_explicit(self) -> bool:
+        return self._pip_executable_explicit
 
     @property
     def project(self):

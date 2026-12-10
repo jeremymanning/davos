@@ -1,0 +1,141 @@
+"""PipInstaller and the installer layer, against real pip, real venvs and PyPI."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from davos.core.exceptions import InstallerError
+from davos.core.installers import FALLBACKS, get_installer
+from davos.core.installers.base import (
+    InstallPlan,
+    InstallTarget,
+    PlannedChange,
+    installed_versions,
+    installer_env,
+)
+from davos.core.installers.pip import PIP_LOCATION_ENV
+from davos.core.process import run_command
+
+from .helpers import parent_version
+
+
+def test_pip_available():
+    pip = get_installer("pip")
+    assert pip.available() and pip.unavailable_reason() == ""
+
+
+def test_pip_dry_run_installs_nothing(venv_target):
+    plan = get_installer("pip").dry_run(["tabulate==0.9.0"], venv_target, ())
+    assert plan.changes == (PlannedChange("tabulate", None, "0.9.0"),)
+    assert installed_versions(venv_target) == {}
+
+
+def test_pip_dry_run_reports_old_version(venv_target):
+    pip = get_installer("pip")
+    pip.install(["tabulate==0.8.10"], venv_target, (), live=False)
+    assert pip.dry_run(["tabulate==0.9.0"], venv_target, ()).changes == (
+        PlannedChange("tabulate", "0.8.10", "0.9.0"),
+    )
+
+
+def test_pip_install_only_touches_target(venv_target):
+    before = parent_version("tqdm")  # from tests/kernel-requirements.txt
+    get_installer("pip").install(["tqdm==4.66.4"], venv_target, (), live=False)
+    assert installed_versions(venv_target)["tqdm"] == "4.66.4"
+    assert parent_version("tqdm") == before
+
+
+def test_pip_forwards_options(venv_target):
+    plan = get_installer("pip").dry_run(["tabulate[widechars]==0.9.0"], venv_target, ("--no-deps",))
+    assert [c.name for c in plan.changes] == ["tabulate"]
+
+
+def test_pip_install_failure_raises(venv_target):
+    with pytest.raises(InstallerError) as exc:
+        get_installer("pip").install(["davos-no-such-package-0123==1.0"], venv_target, (), live=False)
+    assert exc.value.returncode != 0
+
+
+def test_run_command_live_and_failure(capsys):
+    r = run_command([sys.executable, "-c", "print('x')"], live=True)
+    assert r.stdout == "x\n" and capsys.readouterr().out == "x\n"
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        run_command([sys.executable, "-c", "import sys; sys.exit(3)"], live=False)
+    assert exc.value.returncode == 3
+
+
+def test_run_command_live_failure_keeps_merged_output(capsys):
+    code = "import sys; print('out'); print('err', file=sys.stderr); sys.exit(2)"
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        run_command([sys.executable, "-c", code], live=True)
+    assert exc.value.returncode == 2
+    assert "out" in exc.value.output and "err" in exc.value.output
+    assert "err" in capsys.readouterr().out
+
+
+def test_run_command_separates_streams_when_not_live():
+    code = "import sys; print('out'); print('err', file=sys.stderr)"
+    r = run_command([sys.executable, "-c", code], live=False)
+    assert (r.stdout, r.stderr) == ("out\n", "err\n")
+
+
+def test_pip_ignores_location_env_vars(venv_target, tmp_path, monkeypatch):
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    monkeypatch.setenv("PIP_TARGET", str(decoy))
+    monkeypatch.setenv("PIP_USER", "1")
+    monkeypatch.setenv("PIP_PREFIX", str(decoy))
+    pip = get_installer("pip")
+    plan = pip.dry_run(["tabulate==0.9.0"], venv_target, ())
+    assert plan.changes == (PlannedChange("tabulate", None, "0.9.0"),)
+    pip.install(["tabulate==0.9.0"], venv_target, (), live=False)
+    assert installed_versions(venv_target)["tabulate"] == "0.9.0"
+    assert (venv_target.site_packages / "tabulate").is_dir()
+    assert list(decoy.iterdir()) == []
+
+
+def test_requirement_after_double_dash_is_never_an_option(venv_target):
+    with pytest.raises(InstallerError) as exc:
+        get_installer("pip").install(["--no-such-option=1"], venv_target, (), live=False)
+    assert "no such option" not in (exc.value.stderr or "").lower()
+    assert "--no-such-option=1" in (exc.value.stderr or "")
+
+
+def test_installer_env_drops_case_insensitively(monkeypatch):
+    monkeypatch.setenv("PIP_TARGET", "/x")
+    monkeypatch.setenv("KEEP_ME", "1")
+    env = installer_env(["pip_target"])
+    assert "PIP_TARGET" not in env and env["KEEP_ME"] == "1"
+    assert {"PIP_TARGET", "PIP_USER", "PIP_PREFIX", "PIP_ROOT", "PIP_SRC", "PIP_PYTHON"} <= set(PIP_LOCATION_ENV)
+
+
+def test_installed_versions_reads_parent_pth(venv_target, tmp_path):
+    parent = tmp_path / "parent-site"
+    (parent / "fake_a-1.0.dist-info").mkdir(parents=True)
+    (parent / "fake_a-1.0.dist-info" / "METADATA").write_text("Metadata-Version: 2.1\nName: Fake_A\nVersion: 1.0\n")
+    (venv_target.site_packages / "_davos_parent.pth").write_text(f"# comment\n\n{parent}\n")
+    assert installed_versions(venv_target) == {"fake-a": "1.0"}
+
+
+def test_install_target_and_plan():
+    t = InstallTarget.running_interpreter()
+    assert t.python == Path(sys.executable) and t.kind in ("conda", "interpreter")
+    assert "tqdm" in installed_versions(t)
+    plan = InstallPlan((PlannedChange("Tabulate", "0.8.10", "0.9.0"), PlannedChange("x_y", None, "1")))
+    assert plan.describe() == "tabulate 0.8.10 -> 0.9.0\nx-y (new) -> 1"
+    assert not plan.is_noop and InstallPlan(()).is_noop
+
+
+def test_get_installer_is_cached_and_fallbacks_pinned():
+    assert get_installer("pip") is get_installer("pip")
+    assert FALLBACKS == {"pip": ("uv",), "uv": ("pip",), "conda": ("mamba", "pip"), "mamba": ("conda", "pip")}
+
+
+def test_pip_executable_explicit():
+    from davos import config
+
+    assert config.pip_executable_explicit is False

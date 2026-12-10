@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from davos.core.installers.base import InstallTarget
+
 from .helpers import REPO, installer_command
 
 RunScript = Callable[..., "subprocess.CompletedProcess[str]"]
@@ -112,3 +114,11 @@ def real_help_options() -> Callable[[str], set[str]]:
         return found
 
     return _options
+
+
+@pytest.fixture
+def venv_target(tmp_path: Path) -> InstallTarget:
+    """A fresh `--without-pip` venv as an install target."""
+    venv = tmp_path / "target-venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    return InstallTarget.from_prefix(venv, "venv")

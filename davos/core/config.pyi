@@ -37,6 +37,7 @@ class DavosConfig(metaclass=SingletonConfig):
     _jupyter_interface: Literal['notebook', 'lab']
     _noninteractive: bool
     _pip_executable: str | None
+    _pip_executable_explicit: bool
     _project: AbstractProject | ConcreteProject | None
     _repr_formatter: PrettyPrinter
     _smuggled: dict[str, str]
@@ -86,6 +87,8 @@ class DavosConfig(metaclass=SingletonConfig):
     def pip_executable(self) -> str | None: ...
     @pip_executable.setter
     def pip_executable(self, exe_path: PosixPath | str) -> None: ...
+    @property
+    def pip_executable_explicit(self) -> bool: ...
     @property
     def project(self) -> AbstractProject | ConcreteProject: ...
     @project.setter

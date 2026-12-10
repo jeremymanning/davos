@@ -106,3 +106,13 @@ def installer_version(tool: str) -> str | None:
     match = re.search(r"\d+(?:\.\d+)+", out)
     assert match is not None, out
     return match.group()
+
+
+def parent_version(dist: str) -> str:
+    """Version of `dist` as seen by a fresh `sys.executable` process.
+
+    Proves that the running environment was not touched by an install.
+    """
+    code = "import importlib.metadata, sys; print(importlib.metadata.version(sys.argv[1]))"
+    out = subprocess.run([sys.executable, "-c", code, dist], capture_output=True, text=True, check=True).stdout
+    return out.strip()
