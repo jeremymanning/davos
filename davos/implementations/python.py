@@ -1,9 +1,9 @@
 """
 Helper function implementations specific to "plain" Python environments.
 
-NOTE: `davos` does not currently support "plain" (i.e., non-interactive)
-Python environments (scripts, the IDLE, etc.), but aims to do so in a
-future version.
+NOTE: `davos` imports cleanly in "plain" (i.e., non-interactive) Python
+environments (scripts, the IDLE, etc.), but `smuggle` statements are not
+yet transformed there; that arrives in a later version.
 """
 
 __all__ = [
@@ -23,12 +23,13 @@ from subprocess import CalledProcessError, PIPE, Popen
 
 
 # noinspection PyUnusedLocal
-def _activate_helper(smuggle_func, parser_func):
+def _activate_helper(smuggle_func, parser_func):    # pylint: disable=unused-argument
     """
     Pure Python implementation of `_activate_helper`.
 
-    Raises `NotImplementedError` whenever called, as `davos` does not
-    yet support non-interactive Python environments.
+    A no-op: there is no input transformer to install outside IPython.
+    Activation only records `config.active`; plain Python gets its
+    `smuggle` handling from the import hook added in a later release.
 
     Parameters
     ----------
@@ -38,15 +39,7 @@ def _activate_helper(smuggle_func, parser_func):
     parser_func : callable
         Function called to parse the Python module as plain text and
         replace `smuggle` statements with the `smuggle()` function.
-
-    Raises
-    -------
-    NotImplementedError
-        In all cases.
     """
-    raise NotImplementedError(
-        "davos does not yet support non-interactive Python environments"
-    )
 
 
 def _check_conda_avail_helper():
@@ -86,26 +79,17 @@ def _check_conda_avail_helper():
 
 
 # noinspection PyUnusedLocal
-def _deactivate_helper(smuggle_func, parser_func):
+def _deactivate_helper(smuggle_func, parser_func):    # pylint: disable=unused-argument
     """
-    Pure Python implementation of `_activate_helper`.
+    Pure Python implementation of `_deactivate_helper`.
 
-    Raises `NotImplementedError` whenever called, as `davos` does not
-    yet support non-interactive Python environments.
+    A no-op, for the same reason as `_activate_helper`.
 
     Parameters
     ----------
     smuggle_func : callable
     parser_func : callable
-
-    Raises
-    -------
-    NotImplementedError
-        In all cases.
     """
-    raise NotImplementedError(
-        "davos does not yet support non-interactive Python environments"
-    )
 
 
 def _run_shell_command_helper(command):
@@ -180,13 +164,12 @@ def auto_restart_rerun(pkgs):
     )
 
 
-# noinspection PyUnusedLocal
 def generate_parser_func(line_parser):
     """
     Pure Python implementation of `generate_parser_func`.
 
-    Raises `NotImplementedError` whenever called, as `davos` does not
-    yet support non-interactive Python environments.
+    There is no IPython input-transformer wrapper to build outside
+    IPython, so the line parser is returned unchanged.
 
     Parameters
     ----------
@@ -194,14 +177,12 @@ def generate_parser_func(line_parser):
         Function that parses a single line of user code (typically,
         `davos.core.core.parse_line`).
 
-    Raises
+    Returns
     -------
-    NotImplementedError
-        In all cases.
+    callable
+        `line_parser`, unchanged.
     """
-    raise NotImplementedError(
-        "davos does not yet support non-interactive Python environments"
-    )
+    return line_parser
 
 
 # noinspection PyUnusedLocal

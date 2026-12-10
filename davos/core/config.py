@@ -35,7 +35,6 @@ from subprocess import CalledProcessError, check_output
 
 from davos.core.exceptions import (
     DavosConfigError,
-    DavosError,
     ProjectNotebookNotFoundError
 )
 
@@ -182,11 +181,12 @@ class DavosConfig(metaclass=SingletonConfig):
             self._ipython_shell = None
             self._environment = 'Python'
         else:
-            import IPython
-            if isinstance(
-                    self._ipython_shell,
-                    IPython.terminal.interactiveshell.TerminalInteractiveShell
-            ):
+            # `IPython.terminal` is a subpackage that `import IPython`
+            # doesn't load, so it must be imported explicitly
+            from IPython.terminal.interactiveshell import (
+                TerminalInteractiveShell
+            )
+            if isinstance(self._ipython_shell, TerminalInteractiveShell):
                 _msg = ("davos does not officially support IPython terminal "
                         "shells. Some features may not work as expected.")
                 warnings.warn(_msg, category=RuntimeWarning)
@@ -339,7 +339,7 @@ class DavosConfig(metaclass=SingletonConfig):
         self._noninteractive = value
 
     @property
-    def pip_executable(self) -> str:
+    def pip_executable(self) -> str | None:
         return self._pip_executable
 
     @pip_executable.setter
@@ -410,31 +410,19 @@ class DavosConfig(metaclass=SingletonConfig):
                                    "field may be 'True' or 'False'")
         self._suppress_stdout = value
 
-    def _find_default_pip_executable(self):
+    def _find_default_pip_executable(self) -> str | None:
         """
-        Finds the pip executable that should be used to install smuggled
-        packages that don't exist locally and returns its path.
+        Finds the pip executable in the current Python environment and
+        returns its path, or `None` if there isn't one. Never raises.
 
-        If the notebook kernel lives inside some sort of virtual
-        environment, running `pip install <pkg>` in a subshell would
-        install <pkg> in the wrong place (see ContextLab/davos#10), so
-        shell commands used to install smuggled packages need to
-        reference the pip executable by its full path.
-
-        Can pretty safely assume pip is installed -- been included with
-        all Python binary installers since v3.4. Could include a bunch
-        of additional fallback checks here if we can't find the
-        executable (check f'{site.getuserbase()}/bin/pip', see if pip
-        module is importable, fall back to f'{sys.executable} -m pip',
-        etc.) but not worth the extra complexity since this is
-        sufficient in nearly all cases... and in those where it's not,
-        the user has manually altered their environment in some way and
-        we *should* throw an error.
+        The result is kept for display and backward compatibility; the
+        installers use `sys.executable -m pip` unless the user assigns
+        `davos.config.pip_executable` explicitly.
 
         Returns
         -------
-        str
-            absolute path to the default pip executable
+        str or None
+            absolute path to the default pip executable, if found
         """
         if self._environment == 'Colaboratory':
             # Colab currently has a custom `pip` executable installed in
@@ -453,48 +441,60 @@ class DavosConfig(metaclass=SingletonConfig):
         # https://discuss.python.org/t/proper-way-to-determine-install-location-of-console-scripts/7188
         #   - https://github.com/pypa/pip/blob/3fe826c/src/pip/_internal/locations.py#L63-L91
         #   - https://github.com/pypa/pip/blob/7ff4da6/src/pip/_internal/locations/__init__.py
-        locations_to_check = [
+        try:
+            scripts_dir = Path(sysconfig.get_path('scripts'))
+            user_scripts_dir = Path(
+                sysconfig.get_path('scripts', f'{os.name}_user')
+            )
+            user_base = Path(site.getuserbase())
+            user_site = Path(site.getusersitepackages())
+        except (KeyError, OSError):
+            # unusual platform/scheme: only check the interpreter's own
+            # locations
+            scripts_dir = user_scripts_dir = user_base = user_site = None
+        exe_names = ('pip.exe', 'pip') if os.name == 'nt' else ('pip',)
+        bin_dirs = [
             # normal install, newer pip versions
-            Path(sysconfig.get_path('scripts'), 'pip'),
+            scripts_dir,
             # normal install, older pip versions
-            Path(sys.prefix, 'bin', 'pip'),
-            Path(sys.exec_prefix, 'bin', 'pip'),
+            Path(sys.prefix, 'bin'),
+            Path(sys.exec_prefix, 'bin'),
+            # Windows
+            Path(sys.prefix, 'Scripts'),
+            Path(sys.exec_prefix, 'Scripts'),
             # prefixes can be configured when building the interpreter,
             # so also try checking another way on the off chance the
             # user has an unusual/custom Python build
-            Path(sys.executable).with_name('pip'),
+            Path(sys.executable).parent,
             # check possible locations for user-level installation only
             # if a "normal" interpreter-specific installation isn't
             # found, since user install is non-default and generally a
             # fallback solution for when user doesn't have access to the
             # part of the filesystem where the interpreter lives
             # user install, newer pip versions
-            Path(sysconfig.get_path('scripts', f'{os.name}_user'), 'pip'),
+            user_scripts_dir,
             # user install, older pip versions
-            Path(site.getuserbase(), 'bin', 'pip'),
+            None if user_base is None else user_base / 'bin',
             # some linux distros patch console script locations in weird
             # ways...
-            Path(site.getusersitepackages(), 'bin', 'pip')
+            None if user_site is None else user_site / 'bin'
             # ^note: in many cases, some of these will be duplicates
         ]
-        for location in locations_to_check:
-            if location.is_file():
-                return str(location)
+        for bin_dir in bin_dirs:
+            if bin_dir is None:
+                continue
+            for exe_name in exe_names:
+                location = bin_dir / exe_name
+                if location.is_file():
+                    return str(location)
         if self._environment == 'Colaboratory':
             # Can also fall back to checking $PATH in Colab, but can't
             # assume this for a regular Jupyter notebook -- if the
             # kernel is running in a virtual environment, this would
             # give us the pip executable for the notebook server
             # environment instead
-            pip_exe = shutil.which('pip')
-            if pip_exe is not None:
-                return pip_exe
-        raise DavosError(
-            "Could not locate a 'pip' executable in the current Python "
-            "environment. To ensure you have 'pip' installed in your "
-            "environment (and install it, if not), run\n\t"
-            f"`{sys.executable} -m ensurepip`"
-        )
+            return shutil.which('pip')
+        return None
 
 
 def _block_greedy_ipython_completer():

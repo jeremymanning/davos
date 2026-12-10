@@ -1,0 +1,59 @@
+"""Shared fixtures for the engine tests."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from collections.abc import Callable, Mapping
+from pathlib import Path
+
+import pytest
+
+from .helpers import REPO
+
+RunScript = Callable[..., "subprocess.CompletedProcess[str]"]
+
+
+@pytest.fixture(scope="session")
+def plain_venv(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A venv with davos installed (non-editable) and no pip, no IPython."""
+    venv = tmp_path_factory.mktemp("plain-venv") / "venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    bindir = "Scripts" if os.name == "nt" else "bin"
+    python = venv / bindir / ("python.exe" if os.name == "nt" else "python")
+    subprocess.run(
+        [sys.executable, "-m", "pip", "--python", str(python), "install", str(REPO)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return python
+
+
+@pytest.fixture
+def run_script(tmp_path: Path) -> RunScript:
+    """Run source in `<tmp_path>/script.py` with `DAVOS_HOME=<tmp_path>/davos-home`."""
+
+    def _run(
+        code: str,
+        *,
+        python: Path | str = sys.executable,
+        env: Mapping[str, str] | None = None,
+        stdin: int | None = subprocess.DEVNULL,
+        timeout: float = 600,
+    ) -> subprocess.CompletedProcess[str]:
+        script = tmp_path / "script.py"
+        script.write_text(code)
+        full_env = {**os.environ, "DAVOS_HOME": str(tmp_path / "davos-home"), **(env or {})}
+        return subprocess.run(
+            [str(python), str(script)],
+            capture_output=True,
+            text=True,
+            env=full_env,
+            stdin=stdin,
+            timeout=timeout,
+            check=False,
+        )
+
+    return _run

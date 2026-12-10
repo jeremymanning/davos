@@ -56,10 +56,6 @@ from subprocess import CalledProcessError
 from urllib.request import urlopen
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
 
-import ipykernel
-from IPython.display import clear_output
-from IPython.terminal.interactiveshell import TerminalInteractiveShell
-
 from davos import config
 from davos.core.core import prompt_input, run_shell_command
 from davos.core.exceptions import DavosProjectError
@@ -69,6 +65,7 @@ __all__ = [
     'DAVOS_CONFIG_DIR',
     'DAVOS_PROJECT_DIR',
     'Project',
+    'default_project_name',
     'get_notebook_path',
     'get_project',
     'prune_projects',
@@ -76,7 +73,7 @@ __all__ = [
 ]
 
 
-DAVOS_CONFIG_DIR = Path.home().joinpath('.davos')
+DAVOS_CONFIG_DIR = Path(os.environ.get('DAVOS_HOME', Path.home() / '.davos'))
 DAVOS_PROJECT_DIR = DAVOS_CONFIG_DIR.joinpath('projects')
 PATHSEP = os.sep               # '/' for Unix, '\' for Windows
 PATHSEP_REPLACEMENT = "___"    # safe replacement for os.sep in dir name
@@ -134,8 +131,14 @@ class Project(metaclass=ProjectChecker):
         self.safe_name = _filepath_to_safename(name)
         self.project_dir = DAVOS_PROJECT_DIR.joinpath(self.safe_name)
         self.site_packages_dir = self.project_dir.joinpath(SITE_PACKAGES_SUFFIX)
-        # eagerly create project dir since it's low-cost
-        self.project_dir.mkdir(parents=False, exist_ok=True)
+        # eagerly create project dir since it's low-cost. If this fails
+        # (e.g., unusable DAVOS_HOME, already warned about on import),
+        # the Project object must still exist so `import davos` never
+        # raises; the first install reports the problem.
+        try:
+            self.project_dir.mkdir(parents=False, exist_ok=True)
+        except OSError:
+            pass
         # register atexit hook to remove project dir if empty
         atexit.register(cleanup_project_dir_atexit, self.project_dir)
         # last modified time of self.site_packages_dir
@@ -431,13 +434,16 @@ def _filepath_to_safename(filepath):
     Parameters
     ----------
     filepath : str
-        An absolute path to a Jupyter notebook (.ipynb) file.
+        An absolute path to a Jupyter notebook (.ipynb) or Python
+        script (.py) file, or a simple project name. The `.ipynb`
+        extension is dropped and `.py` is kept.
 
     Returns
     -------
     str
         The filepath in "safe" format.
     """
+    # script (.py) names keep their extension
     return filepath.replace(PATHSEP, PATHSEP_REPLACEMENT).replace('.ipynb', '')
 
 
@@ -499,7 +505,7 @@ def _get_project_name_type(project_name):
         # colab name/type logic works slightly differently -- there's
         # only ever one "real" notebook per VM session, but it doesn't
         # exist on the VM filesystem
-        curr_notebook_name = get_notebook_path()
+        curr_notebook_name = _notebook_path_or_fallback()
         if project_name == curr_notebook_name:
             return project_name, project_type
         return project_name, AbstractProject
@@ -527,6 +533,26 @@ def _get_project_name_type(project_name):
         if not nb_path.is_file():
             project_type = AbstractProject
         project_name = str(nb_path)
+    elif project_name.endswith('.py'):
+        # `project_name` is a path to a script file (the default for a
+        # script run as `python script.py`). As with notebooks, the file
+        # doesn't have to exist, but then the project is abstract.
+        script_path = Path(expandvars(project_name)).expanduser().resolve()
+        if script_path.name == '.py':
+            raise DavosProjectError(
+                f"Invalid project name: {project_name!r}. A project name "
+                "ending in '.py' must be a valid path to a Python script. "
+                "Script file names must contain at least one character."
+            )
+        if script_path.is_dir():
+            raise DavosProjectError(
+                f"Invalid project name: {project_name!r}. Project names ending"
+                f" in '.py' must point to Python script files. '{script_path}'"
+                " is a directory."
+            )
+        if not script_path.is_file():
+            project_type = AbstractProject
+        project_name = str(script_path)
     elif PATHSEP in project_name or project_name in ('.', '..'):
         # if `project_name` doesn't end in '.ipynb' but does contain a
         # PATHSEP, it's either a path to a non-notebook file/directory
@@ -537,8 +563,9 @@ def _get_project_name_type(project_name):
         # would be illegal directory names since they're reserved.
         raise DavosProjectError(
             f"Invalid project name: {project_name!r}. Project names may be "
-            "either a path to a Jupyter notebook file (ending in '.ipynb') or "
-            f"a general name not containing {PATHSEP!r}."
+            "either a path to a Jupyter notebook file (ending in '.ipynb'), a "
+            "path to a Python script (ending in '.py'), or a general name not "
+            f"containing {PATHSEP!r}."
         )
     elif PATHSEP_REPLACEMENT in project_name:
         # `project_name` is a path-like project directory name read from
@@ -565,7 +592,7 @@ def _safename_to_filepath(safename):
 
     Takes the name of a notebook-specific project directory in
     `davos.DAVOS_PROJECT_DIR` and returns the path to its associated
-    Jupiter notebook file. This is the inverse of
+    Jupyter notebook or Python script file. This is the inverse of
     `_filepath_to_safename()`.
 
     Parameters
@@ -576,10 +603,13 @@ def _safename_to_filepath(safename):
     Returns
     -------
     str
-        The absolute path to the Jupyter notebook (.ipynb) file
-        associated with the project.
+        The absolute path to the Jupyter notebook (.ipynb) or Python
+        script (.py) file associated with the project.
     """
-    return f'{safename.replace(PATHSEP_REPLACEMENT, PATHSEP)}.ipynb'
+    filepath = safename.replace(PATHSEP_REPLACEMENT, PATHSEP)
+    if filepath.endswith('.py'):
+        return filepath
+    return f'{filepath}.ipynb'
 
 
 def cleanup_project_dir_atexit(dirpath):
@@ -631,7 +661,9 @@ def get_notebook_path():
     """
     Get the absolute path to the current notebook.
 
-    Use the Jupyter Server REST API and a smidge of the notebook CLI to
+    Read the `JPY_SESSION_NAME` environment variable (set by Jupyter
+    Server >= 2 in the kernel's environment) if it is present. Otherwise,
+    use the Jupyter Server REST API and a smidge of the notebook CLI to
     get the path to the current notebook. If running in a Jupyter
     notebook, this returns the absolute path to the notebook file. If
     running in Google Colab notebook, however, this returns just the
@@ -643,6 +675,14 @@ def get_notebook_path():
     str
         The absolute path (Jupyter) or name (Colab) of the current
     """
+    session_name = os.environ.get('JPY_SESSION_NAME')
+    if session_name:
+        return session_name
+
+    # imported here because ipykernel is only available (and only
+    # relevant) inside a notebook kernel
+    import ipykernel.connect    # pylint: disable=import-outside-toplevel
+
     kernel_filepath = ipykernel.connect.get_connection_file()
     kernel_id = kernel_filepath.split('/kernel-')[-1].split('.json')[0]
 
@@ -701,6 +741,59 @@ def get_notebook_path():
 
     # shouldn't ever get here, but just in case
     raise RuntimeError("Could not find notebook path for current kernel")
+
+
+def _notebook_path_or_fallback():
+    """
+    Get the notebook path, or `"davos-fallback"` if it can't be found.
+
+    Any failure of the notebook lookup (no Jupyter server, a kernel run
+    through an IDE, a network error, unexpected server output, ...)
+    degrades to the generic fallback project with a `UserWarning`;
+    `import davos` must never raise because of it.
+
+    Returns
+    -------
+    str
+        The notebook's path or name, or `"davos-fallback"`.
+    """
+    try:
+        return get_notebook_path()
+    except Exception as e:    # pylint: disable=broad-exception-caught
+        warnings.warn(
+            "Failed to identify notebook path "
+            f"({type(e).__name__}: {e}). Falling back to generic default "
+            "project",
+            category=UserWarning
+        )
+        return "davos-fallback"
+
+
+def default_project_name():
+    """
+    Determine the name of the default Project for the current session.
+
+    Returns
+    -------
+    str
+        In a notebook, the notebook's path (or `"davos-fallback"` if it
+        can't be determined); in an IPython terminal shell,
+        `"ipython-shell"`; in a Python script, the script's absolute
+        path; in any other plain Python session (REPL, `python -c`),
+        `"python-shell"`.
+    """
+    if config._ipython_shell is None:
+        script = getattr(sys.modules.get('__main__'), '__file__', None)
+        if isinstance(script, str) and script.endswith('.py'):
+            return str(Path(script).resolve())
+        return "python-shell"
+    # IPython.terminal is only loaded when running in IPython
+    from IPython.terminal.interactiveshell import (    # pylint: disable=import-outside-toplevel
+        TerminalInteractiveShell
+    )
+    if isinstance(config._ipython_shell, TerminalInteractiveShell):
+        return "ipython-shell"
+    return _notebook_path_or_fallback()
 
 
 def get_project(project_name, create=False):
@@ -862,7 +955,11 @@ def prune_projects(yes=False):
             if i + 1 < len(to_remove):
                 statuses[i + 1] = current_project_indicator
             # update project removal statuses and prompt in place
-            clear_output(wait=False)
+            if config._ipython_shell is not None:
+                # imported here since IPython is only guaranteed to be
+                # available when running under it
+                from IPython.display import clear_output    # pylint: disable=import-outside-toplevel
+                clear_output(wait=False)
         # print final status for all projects processed
         print(template.format(*statuses))
     elif not config.suppress_stdout:
@@ -873,33 +970,16 @@ def use_default_project():
     """
     Switch (back) to using the default project.
 
-    Determine the default davos Project from the environment and set
-    `davos.project` to it. In IPython notebooks, this is a
-    notebook-specific project named for the notebook's filepath. In an
-    IPython shell, this is a project named "ipython-shell", which is
-    shared by all IPython shell instances.
+    Determine the default davos Project from the environment (see
+    `default_project_name()`) and set `davos.project` to it. In IPython
+    notebooks, this is a notebook-specific project named for the
+    notebook's filepath, or `"davos-fallback"` if the path can't be
+    found. In an IPython shell, it is "ipython-shell", shared by all
+    IPython shell instances. In a Python script, it is a project named
+    for the script's path; in other plain Python sessions, it is
+    "python-shell".
     """
-    if isinstance(config._ipython_shell, TerminalInteractiveShell):
-        proj_name = "ipython-shell"
-    else:
-        try:
-            proj_name = get_notebook_path()
-        except RuntimeError:
-            # failed to identify the notebook's name/path for some
-            # reason. This may happen if the notebook is being run
-            # through an IDE or other application that accesses the
-            # notebook kernel in a non-standard way, such that the
-            # Jupyter server is never launched. In this case, fall back
-            # to a generic project so smuggled packages are still
-            # isolated from the user's main environment
-            proj_name = "davos-fallback"
-            warnings.warn(
-                "Failed to identify notebook path. Falling back to generic "
-                "default project"
-            )
-
-    # will always be an absolute path to a real Jupyter notebook file,
-    # name of real Colab notebook, or one of the non-path strings
-    # explicitly set above, so we can skip project type decision logic
-    default_project = ConcreteProject(proj_name)
-    config.project = default_project
+    # will always be an absolute path to a real file, name of real Colab
+    # notebook, or one of the non-path strings returned above, so we
+    # can skip project type decision logic
+    config.project = ConcreteProject(default_project_name())

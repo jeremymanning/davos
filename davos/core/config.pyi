@@ -30,13 +30,13 @@ class DavosConfig(metaclass=SingletonConfig):
     _conda_env: str | None
     _conda_envs_dirs: dict[str, str] | None
     _confirm_install: bool
-    _default_pip_executable: str
+    _default_pip_executable: str | None
     _environment: _Environment
     _ipy_showsyntaxerror_orig: _IpyShowSyntaxErrorPre7 | _IpyShowSyntaxErrorPost7 | None
     _ipython_shell: IpythonShell | None
     _jupyter_interface: Literal['notebook', 'lab']
     _noninteractive: bool
-    _pip_executable: str
+    _pip_executable: str | None
     _project: AbstractProject | ConcreteProject | None
     _repr_formatter: PrettyPrinter
     _smuggled: dict[str, str]
@@ -83,7 +83,7 @@ class DavosConfig(metaclass=SingletonConfig):
     @noninteractive.setter
     def noninteractive(self, value: bool) -> None: ...
     @property
-    def pip_executable(self) -> str: ...
+    def pip_executable(self) -> str | None: ...
     @pip_executable.setter
     def pip_executable(self, exe_path: PosixPath | str) -> None: ...
     @property
@@ -98,7 +98,7 @@ class DavosConfig(metaclass=SingletonConfig):
     def suppress_stdout(self) -> bool: ...
     @suppress_stdout.setter
     def suppress_stdout(self, value: bool) -> None: ...
-    def _find_default_pip_executable(self) -> str: ...
+    def _find_default_pip_executable(self) -> str | None: ...
 
 def _block_greedy_ipython_completer() -> None: ...
 def _get_jupyter_interface() -> Literal['notebook', 'lab']: ...

@@ -20,8 +20,6 @@ from shutil import get_terminal_size
 from subprocess import CalledProcessError
 from textwrap import fill, indent
 
-import IPython
-
 
 class DavosError(Exception):
     """Base class for all `davos` library exceptions."""
@@ -65,8 +63,8 @@ class DavosParserError(SyntaxError, DavosError):
     def __init__(
             self,
             msg=None,
-            target_text=None,
-            target_offset=1
+            target_text=None,    # pylint: disable=unused-argument
+            target_offset=1    # pylint: disable=unused-argument
     ):
         """
         Parameters
@@ -85,32 +83,12 @@ class DavosParserError(SyntaxError, DavosError):
             `target_text` where the error occurred. Defaults to `1` (the
             first character in `target_text`).
         """
-        if target_text is None or IPython.version_info[0] >= 7:
-            # flot is a 4-tuple of (filename, lineno, offset, text)
-            # passed to the SyntaxError constructor.
-            flot = (None, None, None, None)
-        else:
-            from davos import config
-            xform_manager = config.ipython_shell.input_transformer_manager
-            # number of "real" lines in the current cell before the
-            # start of the current "chunk" (potentially multi-line
-            # python statement) being parsed
-            n_prev_lines = len(xform_manager.source.splitlines())
-            all_cell_lines = xform_manager.source_raw.splitlines()
-            # remaining cell lines starting with the beginning of the
-            # current "chunk" (no way to isolate just the current chunk)
-            rest_cell_lines = all_cell_lines[n_prev_lines:]
-            for ix, line in enumerate(rest_cell_lines, start=1):
-                if target_text in line:
-                    lineno = n_prev_lines + ix
-                    offset = line.index(target_text) + target_offset
-                    break
-            else:
-                offset = None
-                lineno = None
-            # leave lineno as None so IPython will fill it in as
-            # "<ipython-input-...>"
-            flot = (None, lineno, offset, target_text)
+        # IPython >= 7 (the supported floor) fills in the location
+        # itself, so `target_text` and `target_offset` are accepted for
+        # API compatibility but unused. `flot` is a 4-tuple of
+        # (filename, lineno, offset, text) passed to the SyntaxError
+        # constructor.
+        flot = (None, None, None, None)
         super().__init__(msg, flot)
 
 

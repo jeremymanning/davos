@@ -292,7 +292,21 @@ def require_pip(version_spec, warn=False, extra_msg=None, prereleases=None):
             )
 
     version_constraint = SpecifierSet(version_spec, prereleases=prereleases)
-    pip_version = metadata.version('pip')
+    try:
+        pip_version = metadata.version('pip')
+    except metadata.PackageNotFoundError:
+        msg = (
+            "pip is not installed in this environment "
+            f"({sys.executable}), so it cannot satisfy the constraint "
+            f"'{version_constraint}'. To install it, run\n\t"
+            f"`{sys.executable} -m ensurepip`"
+        )
+        if extra_msg is not None:
+            msg = f"{msg}.\n{extra_msg}"
+        if warn:
+            warnings.warn(msg, category=RuntimeWarning)
+            return
+        raise DavosError(msg) from None
     if pip_version not in version_constraint:
         msg = (
             "The version of pip installed in the environment "
@@ -405,6 +419,17 @@ sys.modules[__name__].__class__ = ConfigProxyModule
 
 config.active = True
 
-DAVOS_PROJECT_DIR.mkdir(parents=True, exist_ok=True)
+try:
+    DAVOS_PROJECT_DIR.mkdir(parents=True, exist_ok=True)
+except OSError as _e:
+    # `import davos` must never raise. Smuggling will fail with a clear
+    # error when it first needs the directory.
+    warnings.warn(
+        f"davos could not create its projects directory {DAVOS_PROJECT_DIR} "
+        f"({type(_e).__name__}: {_e}). Set the DAVOS_HOME environment "
+        "variable to a writable directory; installing packages will fail "
+        "until then.",
+        category=UserWarning
+    )
 
 use_default_project()
