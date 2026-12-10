@@ -8,6 +8,7 @@ import site
 import subprocess
 import sys
 from importlib import metadata
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -121,7 +122,10 @@ def test_conda_kind_project(conda_exe, conda_target, run_script):
 
 
 def test_conda_project_refuses_the_base_environment(conda_exe, conda_target, run_script):
-    """A Project env path that is (samefile) the conda base is never created into or cleared."""
+    """A Project env path that is (samefile) the conda base is never created into or cleared.
+
+    The link is refused by the location check before the conda base check runs.
+    """
     from davos.core.installers.conda import conda_root_prefix
 
     base = conda_root_prefix(conda_exe)
@@ -140,7 +144,7 @@ def test_conda_project_refuses_the_base_environment(conda_exe, conda_target, run
         env={"CONDA_EXE": str(conda_exe)},
     )
     lines = r.stdout.strip().splitlines()
-    assert lines[0].startswith("refused") and "conda base environment" in lines[0], r.stderr
+    assert lines[0].startswith("refused") and "symbolic link" in lines[0], r.stderr
     assert lines[1] == "True"
     assert sorted(p.name for p in (base / "conda-meta").iterdir()) == before
 
@@ -287,3 +291,219 @@ def test_all_projects_lists_project_dirs(fresh_project):
     import davos
 
     assert fresh_project in davos.all_projects
+
+
+# ----------------------------------------------------------------------
+# fix round 1: concurrency, links, incomplete environments, activation
+# ----------------------------------------------------------------------
+def _tree(root):
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*"))
+
+
+def test_concurrent_creation_shares_one_complete_env(tmp_path):
+    """Four processes creating the same Project at once all get the same, complete env."""
+    import os
+
+    code = (
+        "from davos.core.project import Project\n"
+        "p = Project('race')\n"
+        "t = p.ensure_env()\n"
+        "print(p.env_exists(), t.python.is_file(), t.site_packages.is_dir())\n"
+    )
+    env = {**os.environ, "DAVOS_HOME": str(tmp_path / "home")}
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", code], env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+        for _ in range(4)
+    ]
+    results = [(*proc.communicate(timeout=600), proc.returncode) for proc in procs]
+    for out, err, returncode in results:
+        assert returncode == 0, err
+        assert out.strip().splitlines()[-1] == "True True True", (out, err)
+    env_dir = tmp_path / "home" / "projects" / "race" / "env"
+    out = subprocess.run(
+        [env_dir / "bin" / "python", "-c", "import sys, tqdm; print(sys.prefix)"],
+        capture_output=True, text=True,
+    )
+    assert out.returncode == 0, out.stderr
+    assert Path(out.stdout.strip()).resolve() == env_dir.resolve()
+
+
+def test_symlinked_project_dir_is_never_written_or_deleted(fresh_project, tmp_path):
+    """A project directory that is a link out of DAVOS_PROJECT_DIR is refused by every action."""
+    from davos.core.project import DAVOS_PROJECT_DIR, Project
+
+    outside = tmp_path / "outside"
+    (outside / "env").mkdir(parents=True)
+    precious = outside / "env" / "precious.txt"
+    precious.write_text("keep")
+    before = _tree(outside)
+    name = f"m1-link-{uuid4().hex}"
+    link = DAVOS_PROJECT_DIR / name
+    link.symlink_to(outside, target_is_directory=True)
+    try:
+        p = Project(name)
+        with pytest.raises(ProjectEnvironmentError, match="symbolic link"):
+            p.ensure_env()
+        with pytest.raises(ProjectEnvironmentError, match="symbolic link"):
+            p.remove(yes=True)
+        with pytest.raises(ProjectEnvironmentError, match="symbolic link"):
+            p.rename(f"{name}-renamed")
+        with pytest.raises(ProjectEnvironmentError, match="symbolic link"):
+            fresh_project.rename(name)
+        with pytest.warns(UserWarning, match="symbolic link"):
+            p.activate()
+        assert not any(str(outside) in entry for entry in sys.path)
+        p.deactivate()
+        del p
+        assert _tree(outside) == before and precious.read_text() == "keep"
+        assert link.is_symlink() and fresh_project.project_dir.is_dir()
+    finally:
+        link.unlink()
+
+
+def test_prune_never_deletes_through_a_link(tmp_path, run_script):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "precious.txt").write_text("keep")
+    r = run_script(
+        "import os, warnings, davos\n"
+        "from davos.core.project import DAVOS_PROJECT_DIR\n"
+        "link = DAVOS_PROJECT_DIR / '___nonexistent___dir___nb'\n"
+        f"os.symlink({str(outside)!r}, link)\n"
+        "with warnings.catch_warnings(record=True) as caught:\n"
+        "    warnings.simplefilter('always')\n"
+        "    davos.prune_projects(yes=True)\n"
+        "print(link.is_symlink(), any('Skipping' in str(w.message) for w in caught))\n"
+    )
+    assert r.stdout.strip() == "True True", r.stderr
+    assert (outside / "precious.txt").read_text() == "keep"
+
+
+def test_missing_parent_pth_is_repaired(fresh_project):
+    fresh_project.ensure_env()
+    pth = fresh_project.site_packages_dir / "_davos_parent.pth"
+    pth.unlink()
+    fresh_project.ensure_env()
+    assert set(site.getsitepackages()) <= set(pth.read_text().splitlines())
+
+
+@pytest.mark.parametrize("part", ["python", "site-packages"])
+def test_incomplete_env_raises_instead_of_rebuilding(fresh_project, part):
+    import shutil
+
+    get_installer("pip").install(["tabulate==0.9.0"], fresh_project.ensure_env(), (), live=False)
+    if part == "python":
+        fresh_project.python.unlink()
+    else:
+        shutil.rmtree(fresh_project.site_packages_dir)
+    assert not fresh_project.env_exists()
+    with pytest.raises(ProjectEnvironmentError, match=r"incomplete.*remove\(\)"):
+        fresh_project.ensure_env()
+    # nothing was rebuilt over it
+    if part == "python":
+        assert fresh_project.installed_packages == [("tabulate", "0.9.0")]
+        assert not fresh_project.python.exists()
+    else:
+        assert not fresh_project.site_packages_dir.exists()
+
+
+def test_unreadable_metadata_raises_instead_of_rebuilding(fresh_project):
+    fresh_project.ensure_env()
+    fresh_project.metadata_file.write_text("{not json")
+    with pytest.raises(ProjectEnvironmentError, match="can't be read"):
+        fresh_project.ensure_env()
+    assert (fresh_project.env_dir / "pyvenv.cfg").is_file()
+
+
+def test_remove_failure_keeps_the_project_active(fresh_project):
+    """If deleting fails, the Project stays `config.project` and active."""
+    from davos import config
+
+    old = config.project
+    fresh_project.ensure_env()
+    sp = str(fresh_project.site_packages_dir)
+    try:
+        config.project = fresh_project
+        # no read permission: rmtree can't list the directory, deletes nothing
+        fresh_project.project_dir.chmod(0o300)
+        with pytest.raises(PermissionError):
+            fresh_project.remove(yes=True)
+        assert sys.path[0] == sp
+    finally:
+        fresh_project.project_dir.chmod(0o755)
+        config.project = old
+
+
+def test_setter_same_project_is_a_no_op(fresh_project):
+    from davos import config
+
+    old = config.project
+    fresh_project.ensure_env()
+    sp = str(fresh_project.site_packages_dir)
+    marker = f"/m1-marker-{uuid4().hex}"
+    try:
+        config.project = fresh_project
+        sys.path.insert(0, marker)
+        config.project = fresh_project
+        # not deactivated and re-prepended
+        assert sys.path[:2] == [marker, sp]
+    finally:
+        sys.path.remove(marker)
+        config.project = old
+
+
+def test_setter_activation_error_restores_old_without_chaining(fresh_project):
+    """A failing activation re-raises its own error; the old Project is restored quietly."""
+    import warnings
+
+    from davos import config
+    from davos.core.project import Project
+
+    def mismatch(project):
+        project.ensure_env()
+        meta = json.loads(project.metadata_file.read_text())
+        meta["python_version"] = "3.10.0"
+        project.metadata_file.write_text(json.dumps(meta))
+
+    original = config.project
+    other = Project(f"m1-{uuid4().hex}")
+    try:
+        mismatch(fresh_project)
+        mismatch(other)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            config.project = other
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(RuntimeWarning, match=fresh_project.name) as excinfo:
+                config.project = fresh_project
+        assert excinfo.value.__context__ is None and excinfo.value.__cause__ is None
+        assert config.project is other
+    finally:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            config.project = original
+        other.deactivate()
+        other.remove(yes=True)
+
+
+def test_project_properties_run_no_subprocess(conda_exe, conda_target, run_script):
+    """`python`, `site_packages_dir`, `kind`, `env_exists()` never start conda/mamba (conda Python)."""
+    py = conda_target("conda").python
+    subprocess.run([sys.executable, "-m", "pip", "--python", py, "install", REPO], check=True)
+    r = run_script(
+        "import sys\n"
+        "import davos\n"
+        "from davos.core.project import Project\n"
+        "events = []\n"
+        "sys.addaudithook(lambda e, a: events.append(e) if e.startswith(('subprocess', 'os.posix_spawn', 'os.exec')) else None)\n"
+        "p = Project('cheap')\n"
+        "_ = (p.python, p.site_packages_dir, p.kind, p.env_exists())\n"
+        "print(events)\n",
+        python=py,
+        env={"CONDA_EXE": str(conda_exe)},
+    )
+    assert r.stdout.strip() == "[]", r.stderr

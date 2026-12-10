@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -25,8 +26,10 @@ __all__ = [
     "InstallTarget",
     "Installer",
     "PlannedChange",
+    "conda_python_version",
     "installed_versions",
     "installer_env",
+    "same_path",
 ]
 
 PARENT_PTH = "_davos_parent.pth"
@@ -58,6 +61,28 @@ def _site_packages(prefix: Path, python_version: str | None = None) -> Path:
         path_vars["py_version_short"] = python_version
         path_vars["py_version_nodot"] = python_version.replace(".", "")
     return Path(sysconfig.get_path("purelib", scheme=scheme, vars=path_vars))
+
+
+def same_path(a: str | os.PathLike[str], b: str | os.PathLike[str]) -> bool:
+    """Whether `a` and `b` are the same existing file or directory (links, case-insensitive FS)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:  # one of them does not exist: it cannot be the other
+        return False
+
+
+def conda_python_version(prefix: Path) -> str | None:
+    """The `X.Y.Z` of the `python` package recorded in `prefix/conda-meta` (`None` if none)."""
+    for meta in sorted((prefix / "conda-meta").glob("python-*.json")):
+        try:
+            document: object = json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(document, dict) and document.get("name") == "python":
+            version = document.get("version")
+            if isinstance(version, str) and version:
+                return version
+    return None
 
 
 def _python_relative_path(kind: Literal["venv", "conda"], os_name: str) -> PurePath:

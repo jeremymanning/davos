@@ -51,7 +51,6 @@ import davos.implementations
 from davos.core.core import smuggle
 from davos.core.exceptions import DavosConfigError, DavosError
 from davos.core.project import (
-    _project_dirs,
     DAVOS_CONFIG_DIR,
     DAVOS_PROJECT_DIR,
     get_project,
@@ -121,6 +120,7 @@ class ConfigProxyModule(ModuleType):
             If `DAVOS_PROJECT_DIR` can't be read (e.g., `DAVOS_HOME` is
             a file).
         """
+        from davos.core.project import _project_dirs
         return [Project(path.name) for path in _project_dirs()]
 
 

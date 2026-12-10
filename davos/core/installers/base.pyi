@@ -1,3 +1,4 @@
+import os
 import subprocess
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -10,12 +11,14 @@ from packaging.version import Version
 from davos.core.exceptions import InstallerError
 from davos.core.onion import InstallerName
 
-__all__ = list[Literal['InstallPlan', 'InstallTarget', 'Installer', 'PlannedChange', 'installed_versions',
-                       'installer_env']]
+__all__ = list[Literal['InstallPlan', 'InstallTarget', 'Installer', 'PlannedChange', 'conda_python_version',
+                       'installed_versions', 'installer_env', 'same_path']]
 
 PARENT_PTH: Final[str]
 
 def installer_env(drop: Iterable[str]) -> dict[str, str]: ...
+def same_path(a: str | os.PathLike[str], b: str | os.PathLike[str]) -> bool: ...
+def conda_python_version(prefix: Path) -> str | None: ...
 def _site_packages(prefix: Path, python_version: str | None = ...) -> Path: ...
 def _python_relative_path(kind: Literal["venv", "conda"], os_name: str) -> PurePath: ...
 

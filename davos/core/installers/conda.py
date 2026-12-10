@@ -14,7 +14,14 @@ from typing import ClassVar, Final, Literal
 from packaging.version import InvalidVersion, Version
 
 from davos.core.exceptions import InstallerError, UnsafeTargetError
-from davos.core.installers.base import InstallPlan, Installer, InstallTarget, installer_env
+from davos.core.installers.base import (
+    InstallPlan,
+    Installer,
+    InstallTarget,
+    conda_python_version,
+    installer_env,
+    same_path,
+)
 from davos.core.onion import InstallerName
 from davos.core.process import run_command
 
@@ -111,14 +118,6 @@ def conda_root_prefix(exe: Path) -> Path:
     return _root_cache[key]
 
 
-def _same_directory(a: Path, b: Path) -> bool:
-    """Whether `a` and `b` are the same directory (case-insensitive filesystems, links, ...)."""
-    try:
-        return os.path.samefile(a, b)
-    except OSError:  # one of them does not exist: it cannot be the other
-        return False
-
-
 def is_base_environment(prefix: Path, exe: Path) -> bool:
     """Whether `prefix` is the base environment of `exe`, or of conda or mamba when found.
 
@@ -134,21 +133,13 @@ def is_base_environment(prefix: Path, exe: Path) -> bool:
             roots.append(conda_root_prefix(other))
         except InstallerError:
             pass
-    return any(_same_directory(prefix, root) for root in roots)
+    return any(same_path(prefix, root) for root in roots)
 
 
 def _target_python_pin(target: InstallTarget) -> list[str]:
     """`["python=<X.Y.Z>"]` for the Python installed in `target` (`[]` if it has none)."""
-    for meta in sorted((target.prefix / "conda-meta").glob("python-*.json")):
-        try:
-            document: object = json.loads(meta.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(document, dict) and document.get("name") == "python":
-            version = document.get("version")
-            if isinstance(version, str) and version:
-                return [f"python={version}"]
-    return []
+    version = conda_python_version(target.prefix)
+    return [] if version is None else [f"python={version}"]
 
 
 def _failure_message(output: str, fallback: str) -> str:

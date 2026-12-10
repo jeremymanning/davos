@@ -64,7 +64,7 @@ location (a known limitation).
 # (the Project class, the name helpers and the notebook-path lookup
 # together exceed pylint's 1000-line default)
 import atexit
-import errno
+import contextlib
 import importlib
 import json
 import os
@@ -74,6 +74,7 @@ import shutil
 import site
 import subprocess
 import sys
+import tempfile
 import warnings
 from importlib.metadata import PackageNotFoundError, distributions, version
 from os.path import expandvars
@@ -90,7 +91,13 @@ from davos.core.exceptions import (
     InstallerError,
     ProjectEnvironmentError
 )
-from davos.core.installers.base import PARENT_PTH, InstallTarget, installer_env
+from davos.core.installers.base import (
+    PARENT_PTH,
+    InstallTarget,
+    conda_python_version,
+    installer_env,
+    same_path
+)
 from davos.core.process import run_command
 
 
@@ -146,6 +153,8 @@ PATHSEP = os.sep               # '/' for Unix, '\' for Windows
 PATHSEP_REPLACEMENT = "___"    # safe replacement for os.sep in dir name
 ENV_DIRNAME = 'env'
 METADATA_FILENAME = 'davos-project.json'
+# held (exclusively) while a Project's environment is created
+LOCK_FILENAME = '.davos-project.lock'
 RUNNING_PYTHON = f'{sys.version_info.major}.{sys.version_info.minor}'
 # removed from the environment of `python -m venv` (which also runs
 # with `-I`): on macOS it changes the interpreter the venv points to
@@ -176,12 +185,106 @@ def _davos_version():
         return '0.0.0+unknown'
 
 
-def _same_path(a, b):
-    """Whether `a` and `b` are the same existing file or directory."""
+def _atomic_write(path, text):
+    """
+    Replace the file at `path` with `text`, atomically.
+
+    The text goes to a new temporary file next to `path` (created
+    exclusively, so an existing file or link there is never written
+    through), which then replaces `path` (a link at `path` is replaced
+    itself, never its target).
+    """
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.', suffix='.tmp')
     try:
-        return os.path.samefile(a, b)
-    except OSError:
-        return False
+        with os.fdopen(fd, 'w', encoding='utf-8') as tmp_file:
+            tmp_file.write(text)
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+@contextlib.contextmanager
+def _exclusive_lock(lock_path):
+    """
+    Hold an exclusive lock on `lock_path` (waiting for other holders).
+
+    The file is created if missing, never through a link. The operating
+    system releases the lock when its holder exits, so a crashed process
+    never leaves a stale lock behind.
+    """
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(lock_path, flags, 0o644)
+    except OSError as e:
+        raise ProjectEnvironmentError(
+            f"can't open the lock file {lock_path} ({type(e).__name__}: {e})"
+        ) from e
+    try:
+        if os.name == 'nt':
+            import msvcrt    # pylint: disable=import-error
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    # LK_LOCK gives up after ~10 seconds; keep waiting
+                    continue
+            try:
+                yield
+            finally:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _check_project_location(project_dir, safe_name):
+    """
+    Refuse a project directory that is not a real directory in `DAVOS_PROJECT_DIR`.
+
+    Called before davos creates, changes or deletes anything of a
+    Project: through a symbolic link (or a junction, or a path that
+    otherwise resolves elsewhere) it would write or delete outside
+    `DAVOS_PROJECT_DIR`.
+
+    Raises
+    ------
+    davos.core.exceptions.ProjectEnvironmentError
+        If `project_dir` is a symbolic link or does not resolve to
+        `<DAVOS_PROJECT_DIR resolved>/<safe_name>`.
+    """
+    if project_dir.is_symlink():
+        raise ProjectEnvironmentError(
+            f"{project_dir} is a symbolic link; davos creates, changes and "
+            f"deletes Projects only as real directories inside "
+            f"{DAVOS_PROJECT_DIR}. Remove the link and try again."
+        )
+    expected = DAVOS_PROJECT_DIR.resolve() / safe_name
+    resolved = project_dir.resolve()
+    if resolved != expected:
+        raise ProjectEnvironmentError(
+            f"{project_dir} resolves to {resolved}, not to {expected}; davos "
+            "never creates, changes or deletes anything outside "
+            f"{DAVOS_PROJECT_DIR}."
+        )
+
+
+def _remove_dir_if_empty(dirpath):
+    """Remove `dirpath` if it is an empty real directory (a `.DS_Store` file is ignored)."""
+    if dirpath.is_symlink() or not dirpath.is_dir() or not _dir_is_empty(dirpath):
+        return
+    with contextlib.suppress(OSError):
+        dirpath.joinpath('.DS_Store').unlink(missing_ok=True)
+        dirpath.rmdir()
 
 
 def _conda_creator():
@@ -323,13 +426,7 @@ class Project(metaclass=ProjectChecker):
         because IPython caches those outputs internally. The atexit hook
         registered in the constructor takes care of these cases.
          """
-        try:
-            self.project_dir.rmdir()
-        except OSError as e:
-            if e.errno == errno.ENOTEMPTY and _dir_is_empty(self.project_dir):
-                # project_dir is empty except for a .DS_Store file
-                self.project_dir.joinpath('.DS_Store').unlink()
-                self.project_dir.rmdir()
+        _remove_dir_if_empty(self.project_dir)
 
     def __eq__(self, other):
         return type(self) is type(other) and self.name == other.name
@@ -356,9 +453,7 @@ class Project(metaclass=ProjectChecker):
 
     def _write_metadata(self, metadata):
         """Atomically replace the Project's metadata file."""
-        tmp_file = self.metadata_file.with_name(f'{METADATA_FILENAME}.tmp')
-        tmp_file.write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
-        os.replace(tmp_file, self.metadata_file)
+        _atomic_write(self.metadata_file, json.dumps(metadata, indent=2) + '\n')
 
     @property
     def kind(self):
@@ -388,15 +483,9 @@ class Project(metaclass=ProjectChecker):
                 short = _short_version(value)
                 if short is not None:
                     return short
-        for record in sorted(self.env_dir.joinpath('conda-meta').glob('python-*.json')):
-            try:
-                document = json.loads(record.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                continue
-            if isinstance(document, dict) and document.get('name') == 'python':
-                short = _short_version(str(document.get('version', '')))
-                if short is not None:
-                    return short
+        short = _short_version(conda_python_version(self.env_dir) or '')
+        if short is not None:
+            return short
         short = _short_version(str(self._read_metadata().get('python_version', '')))
         return RUNNING_PYTHON if short is None else short
 
@@ -411,22 +500,43 @@ class Project(metaclass=ProjectChecker):
 
     @property
     def python(self):
-        """The Project environment's Python interpreter."""
-        return self._target(self.kind or _planned_env_kind()).python
+        """
+        The Project environment's Python interpreter.
+
+        Before the environment exists, the kind is guessed without
+        running conda or mamba (`ensure_env()` decides it); the guess
+        only matters on Windows, where conda and venv interpreters live
+        in different places.
+        """
+        kind = self.kind
+        if kind is None:
+            kind = 'conda' if Path(sys.prefix, 'conda-meta').is_dir() else 'venv'
+        return self._target(kind).python
 
     @property
     def target(self):
         """The Project's environment as an install target (creating it if needed)."""
         return self.ensure_env()
 
+    def _missing_env_parts(self, kind):
+        """The paths a usable environment of `kind` needs that don't exist."""
+        target = self._target(kind)
+        marker = self.env_dir / ('pyvenv.cfg' if kind == 'venv' else 'conda-meta')
+        return [
+            str(path) for path, present in (
+                (marker, marker.exists()),
+                (target.python, target.python.is_file()),
+                (target.site_packages, target.site_packages.is_dir())
+            ) if not present
+        ]
+
     def env_exists(self):
-        """Whether the Project's environment has been created."""
+        """
+        Whether the Project's environment has been created and is usable
+        (its metadata, interpreter and site-packages directory exist).
+        """
         kind = self.kind
-        if kind == 'venv':
-            return self.env_dir.joinpath('pyvenv.cfg').is_file()
-        if kind == 'conda':
-            return self.env_dir.joinpath('conda-meta').is_dir()
-        return False
+        return kind is not None and not self._missing_env_parts(kind)
 
     def _version_mismatch(self):
         """The `X.Y` the environment was created with, if not the running one."""
@@ -470,17 +580,68 @@ class Project(metaclass=ProjectChecker):
             can't be created, or it was created by a different Python
             minor version.
         """
-        if self.env_exists():
-            created = self._version_mismatch()
-            if created is not None:
-                raise ProjectEnvironmentError(self._mismatch_message(created, ''))
-        else:
-            self._create_env()
+        self._check_location()
+        if self.kind is None:
+            if self.metadata_file.exists():
+                raise ProjectEnvironmentError(
+                    f"the metadata of Project {self.name!r} ({self.metadata_file}) "
+                    "can't be read. davos does not rebuild the environment over "
+                    "its installed packages; remove the Project with "
+                    f"davos.get_project({self.name!r}).remove() and smuggle again."
+                )
+            self._prepare_project_dir()
+            with _exclusive_lock(self.project_dir / LOCK_FILENAME):
+                # another process may have created it while this one waited
+                if self.kind is None:
+                    self._create_env()
+        target = self._usable_target()
         if self._active and not self._added_paths:
             self._add_to_sys_path()
+        return target
+
+    def _check_location(self):
+        """Refuse a Project directory or environment that is not a real directory in place."""
+        _check_project_location(self.project_dir, self.safe_name)
+        expected = DAVOS_PROJECT_DIR.resolve() / self.safe_name / ENV_DIRNAME
+        if self.env_dir.is_symlink() or self.env_dir.resolve() != expected:
+            raise ProjectEnvironmentError(
+                f"{self.env_dir} is a symbolic link (or resolves elsewhere); davos "
+                "creates Project environments only as real directories inside "
+                f"{self.project_dir}. Remove the link (or the Project) and try again."
+            )
+
+    def _usable_target(self):
+        """
+        The created environment, after checking it can be used.
+
+        Repairs a missing `_davos_parent.pth`; raises
+        `ProjectEnvironmentError` for a Python minor-version mismatch or
+        missing parts (which davos does not rebuild over installed
+        packages).
+        """
         kind = self.kind
-        assert kind is not None    # the environment exists
-        return self._target(kind)
+        assert kind is not None    # created
+        created = self._version_mismatch()
+        if created is not None:
+            raise ProjectEnvironmentError(self._mismatch_message(created, ''))
+        missing = self._missing_env_parts(kind)
+        if missing:
+            raise ProjectEnvironmentError(
+                f"the environment of Project {self.name!r} is incomplete: "
+                f"{', '.join(missing)} missing. davos does not rebuild it over "
+                "its installed packages; remove the Project with "
+                f"davos.get_project({self.name!r}).remove() and smuggle again."
+            )
+        target = self._target(kind)
+        if not target.site_packages.joinpath(PARENT_PTH).is_file():
+            try:
+                self._write_parent_pth()
+            except OSError as e:
+                raise ProjectEnvironmentError(
+                    f"can't write {target.site_packages / PARENT_PTH} "
+                    f"({type(e).__name__}: {e})"
+                ) from e
+        return target
 
     def _prepare_project_dir(self):
         """Make sure the Project directory exists and is writable."""
@@ -563,19 +724,15 @@ class Project(metaclass=ProjectChecker):
         """
         Remove what an interrupted creation left at `env_dir`.
 
-        Never follows or clears a symbolic link, or the running
+        Only called with the creation lock held and without metadata, so
+        no other process has used what is there. Never clears the running
         interpreter's own environment.
         """
         env_dir = self.env_dir
-        if env_dir.is_symlink():
-            raise ProjectEnvironmentError(
-                f"{env_dir} is a symbolic link; davos creates Project "
-                f"environments only as real directories inside {self.project_dir}. "
-                "Remove the link (or the Project) and try again."
-            )
+        # links were refused by `_check_location()`
         if not env_dir.exists():
             return
-        if any(_same_path(env_dir, p) for p in (sys.prefix, sys.base_prefix)):
+        if any(same_path(env_dir, p) for p in (sys.prefix, sys.base_prefix)):
             raise ProjectEnvironmentError(
                 f"{env_dir} is the running interpreter's environment; davos "
                 "never creates or changes a Project environment there"
@@ -596,17 +753,24 @@ class Project(metaclass=ProjectChecker):
         site_packages = self.site_packages_dir
         site_packages.mkdir(parents=True, exist_ok=True)
         lines = ''.join(f'{d}\n' for d in _parent_site_dirs())
-        site_packages.joinpath(PARENT_PTH).write_text(lines, encoding='utf-8')
+        _atomic_write(site_packages.joinpath(PARENT_PTH), lines)
 
     def _create_env(self):
-        """Create the environment, its `_davos_parent.pth` and metadata."""
-        self._prepare_project_dir()
+        """
+        Create the environment, its `_davos_parent.pth` and metadata.
+
+        Called with the creation lock held. The metadata is written last:
+        it marks the environment complete, so other processes never use
+        a half-built one, and a crash leaves only a leftover that the
+        next creator clears.
+        """
         kind = _planned_env_kind()
         created_with, cmd, env = self._env_command(kind)
         self._clear_leftover_env()
         try:
             run_command(cmd, live=False, env=env)
             self._write_parent_pth()
+            # last: marks the environment complete
             self._write_metadata({
                 'davos_version': _davos_version(),
                 'kind': kind,
@@ -616,7 +780,8 @@ class Project(metaclass=ProjectChecker):
             })
         except subprocess.CalledProcessError as e:
             # `env_dir` is a real directory below `project_dir` (checked
-            # above), so cleaning up after a failed creation is safe
+            # above) without metadata, built by this process while it
+            # holds the lock, so no other process uses it
             shutil.rmtree(self.env_dir, ignore_errors=True)
             output = '\n'.join(o for o in (e.output, e.stderr) if o).strip()
             raise ProjectEnvironmentError(
@@ -660,7 +825,18 @@ class Project(metaclass=ProjectChecker):
         active; `ensure_env()` adds it to `sys.path` once created.
         """
         self._active = True
-        if self._added_paths or not self.env_exists():
+        if self._added_paths:
+            return
+        try:
+            self._check_location()
+        except ProjectEnvironmentError as e:
+            warnings.warn(
+                f"{e} The Project's packages are not used.",
+                category=UserWarning,
+                stacklevel=2
+            )
+            return
+        if not self.env_exists():
             return
         created = self._version_mismatch()
         if created is not None:
@@ -774,6 +950,7 @@ class Project(metaclass=ProjectChecker):
         as a safeguard against unintentionally deleting a project, since
         non-interactive mode disables all user input and confirmation.
         """
+        _check_project_location(self.project_dir, self.safe_name)
         if not yes:
             if config.noninteractive:
                 raise DavosProjectError(
@@ -788,7 +965,13 @@ class Project(metaclass=ProjectChecker):
         was_active = self._active
         # the environment's paths go away with it
         self.deactivate()
-        shutil.rmtree(self.project_dir)
+        try:
+            shutil.rmtree(self.project_dir)
+        except BaseException:
+            # still `config.project`: keep using what is left
+            if was_active:
+                self.activate()
+            raise
         if self == config.project:
             self.project_dir.mkdir()
         # still the active Project: a new environment is added to
@@ -845,6 +1028,8 @@ class Project(metaclass=ProjectChecker):
             return
         new_safe_name = _filepath_to_safename(new_project_name)
         new_project_dir = DAVOS_PROJECT_DIR.joinpath(new_safe_name)
+        _check_project_location(self.project_dir, self.safe_name)
+        _check_project_location(new_project_dir, new_safe_name)
         if new_project_dir.is_dir() and not _dir_is_empty(new_project_dir):
             # new project dir exists and is non-empty
             raise DavosProjectError(
@@ -1202,21 +1387,7 @@ def cleanup_project_dir_atexit(dirpath):
     dirpath : pathlib.Path
         The path to the project directory to be removed.
     """
-    if dirpath.is_dir() and _dir_is_empty(dirpath):
-        try:
-            dirpath.rmdir()
-        except OSError as e:
-            if e.errno == errno.ENOTEMPTY:
-                # dirpath is empty except for a .DS_Store file
-                try:
-                    dirpath.joinpath('.DS_Store').unlink()
-                except FileNotFoundError:
-                    # shouldn't be possible to get here, but silently
-                    # handle errors just in case so we don't interfere
-                    # with shutdown
-                    pass
-                else:
-                    dirpath.rmdir()
+    _remove_dir_if_empty(dirpath)
 
 
 def get_notebook_path():
@@ -1461,6 +1632,12 @@ def prune_projects(yes=False):
     for project_dir in _project_dirs():
         if current_project is not None and project_dir.name == current_project.safe_name:
             # skip the project currently in use
+            continue
+        try:
+            _check_project_location(project_dir, project_dir.name)
+        except ProjectEnvironmentError as e:
+            # never delete through a link
+            warnings.warn(f"Skipping {project_dir}: {e}", category=UserWarning)
             continue
 
         project_dirname = project_dir.name

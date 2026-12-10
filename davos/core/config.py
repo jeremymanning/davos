@@ -18,6 +18,7 @@ via attributes of the top-level `davos` module.
 __all__ = ['DavosConfig']
 
 
+import contextlib
 import os
 import pprint
 import shlex
@@ -404,17 +405,23 @@ class DavosConfig(metaclass=SingletonConfig):
         # the old Project's environment leaves `sys.path`, the new one's
         # joins it (or will, once its environment is created)
         old_proj = self._project
+        if proj is old_proj:
+            # already the active Project (or still none): nothing changes
+            return
         if old_proj is not None:
             old_proj.deactivate()
         try:
             if proj is not None:
                 proj.activate()
         except BaseException:
-            # e.g. a warning turned into an error: keep the old Project
+            # e.g. a warning turned into an error: keep the old Project,
+            # without letting the restore raise (or warn) a second time
             if proj is not None:
                 proj.deactivate()
             if old_proj is not None:
-                old_proj.activate()
+                with warnings.catch_warnings(), contextlib.suppress(Exception):
+                    warnings.simplefilter('ignore')
+                    old_proj.activate()
             raise
         self._project = proj
 
