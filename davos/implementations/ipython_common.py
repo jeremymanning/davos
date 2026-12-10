@@ -8,47 +8,9 @@ __all__ = []
 
 import sys
 import textwrap
-from subprocess import CalledProcessError
-
-from IPython.utils.process import system as _run_shell_cmd
 
 from davos import config
 from davos.core.exceptions import DavosParserError
-
-
-def _run_shell_command_helper(command):
-    """
-    Run a shell command in a subprocess, piping stdout & stderr.
-
-    `IPython` implementation of helper function for
-    `davos.core.core.run_shell_command`. stdout & stderr streams are
-    captured or suppressed by the outer function. If the command runs
-    successfully, return its exit status (`0`). Otherwise, raise an
-    error.
-
-    Parameters
-    ----------
-    command : str
-        The command to execute.
-
-    Returns
-    -------
-    int
-        The exit code of the command. This will always be `0` if the
-        function returns. Otherwise, an error is raised.
-
-    Raises
-    ------
-    subprocess.CalledProcessError :
-        If the command returned a non-zero exit status.
-
-    See Also
-    --------
-    IPython.utils.process.system : `IPython` shell command runner.
-    """
-    retcode = _run_shell_cmd(command)
-    if retcode != 0:
-        raise CalledProcessError(returncode=retcode, cmd=command)
 
 
 def _set_custom_showsyntaxerror():

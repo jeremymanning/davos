@@ -53,17 +53,13 @@ if import_environment == 'Python':
     from davos.implementations.python import (
         _activate_helper,
         _deactivate_helper,
-        _run_shell_command_helper,
         auto_restart_rerun,
         generate_parser_func,
         prompt_restart_rerun_buttons
     )
 else:
     # noinspection PyUnresolvedReferences
-    from davos.implementations.ipython_common import (
-        _run_shell_command_helper,
-        _set_custom_showsyntaxerror
-    )
+    from davos.implementations.ipython_common import _set_custom_showsyntaxerror
 
     _set_custom_showsyntaxerror()
 
@@ -83,7 +79,8 @@ else:
             prompt_restart_rerun_buttons
         )
 
-from davos.core.core import smuggle, parse_line
+from davos.core.core import parse_line
+from davos.core.engine import smuggle
 
 
 # Implementation-specific wrapper around davos.core.core.parse_line

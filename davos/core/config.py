@@ -676,10 +676,7 @@ def _get_jupyter_interface():
          ability to query running processes and/or the notebook server,
          causing this function to return whatever is chosen as the
          fallback/default value.
-    3. `subprocess.check_output` is called directly rather than using
-       `davos.core.core.run_shell_command` like most other davos
-       functions that run shell commands. In IPython environments,
-       `run_shell_command` internally calls
+    3. `subprocess.check_output` is called directly rather than through
        `IPython.utils.process.system`, which for some strange reason
        truncates the stdout from this particular command at 80 columns
        rather than wrapping it like it does with seemingly every other

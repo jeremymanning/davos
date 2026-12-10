@@ -79,35 +79,29 @@ class TestTimeoutError(DavosAssertionError):
 ########################################
 #           HELPER FUNCTIONS           #
 ########################################
-def expected_onion_parser_output(
-        args_str: str,
-        **installer_kwargs: Union[bool, int, str]
-) -> Tuple[str, str, Dict[str, _InstallerKwargVals]]:
-    installer_kwargs_ = {'editable': False, 'spec': args_str}
-    installer_kwargs_.update(installer_kwargs)
-    return '"pip"', f'"""{args_str}"""', installer_kwargs_
-
-
 def expected_parser_output(
         name: str,
         as_: Optional[str] = None,
         args_str: Optional[str] = None,
-        **installer_kwargs: _InstallerKwargVals
-) -> Union[List[str], str]:
+        installer: str = 'pip'
+) -> List[str]:
+    """
+    The input transformer's output for a single smuggled name.
+
+    The binding is `as_`, else `name`; a dotted `name` without `as_`
+    binds its top-level package (`smuggle a.b` -> `a = smuggle("a.b",
+    top_level=True)`).
+    """
+    top_level = ''
     if as_ is not None:
-        as_ = f'"{as_}"'
-    expected = f'smuggle(name="{name}", as_={as_}'
-    if args_str is not None or any(installer_kwargs):
-        installer, args_str, inst_kwargs = expected_onion_parser_output(
-            args_str, **installer_kwargs
-        )
-        expected += (f', installer={installer}, '
-                     f'args_str={args_str}, '
-                     f'installer_kwargs={inst_kwargs}')
-    expected += ')'
-    if IPython.version_info[0] >= 7:
-        expected = [f'{expected}\n']
-    return expected
+        binding = as_
+    elif '.' in name:
+        binding = name.split('.', maxsplit=1)[0]
+        top_level = ', top_level=True'
+    else:
+        binding = name
+    onion = '' if args_str is None else f", {f'{installer}: {args_str}'!r}"
+    return [f'{binding} = smuggle("{name}"{onion}{top_level})\n']
 
 
 def format_traceback(err: _E) -> str:

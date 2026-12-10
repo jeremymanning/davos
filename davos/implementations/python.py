@@ -13,13 +13,6 @@ __all__ = [
 ]
 
 
-import locale
-import shlex
-import signal
-import sys
-from subprocess import CalledProcessError, PIPE, Popen
-
-
 # noinspection PyUnusedLocal
 def _activate_helper(smuggle_func, parser_func):    # pylint: disable=unused-argument
     """
@@ -33,7 +26,7 @@ def _activate_helper(smuggle_func, parser_func):    # pylint: disable=unused-arg
     ----------
     smuggle_func : callable
         Function to be injected into the module namespace under the
-        name "`smuggle`" (typically, `davos.core.core.smuggle`).
+        name "`smuggle`" (typically, `davos.core.engine.smuggle`).
     parser_func : callable
         Function called to parse the Python module as plain text and
         replace `smuggle` statements with the `smuggle()` function.
@@ -52,53 +45,6 @@ def _deactivate_helper(smuggle_func, parser_func):    # pylint: disable=unused-a
     smuggle_func : callable
     parser_func : callable
     """
-
-
-def _run_shell_command_helper(command):
-    """
-    Run a shell command in a subprocess, piping stdout & stderr.
-
-    Pure Python implementation of helper function for
-    `davos.core.core.run_shell_command`. stdout & stderr streams are
-    captured or suppressed by the outer function. If the command runs
-    successfully, return its exit status (`0`). Otherwise, raise an
-    error.
-
-    Parameters
-    ----------
-    command : str
-        The command to execute.
-
-    Returns
-    -------
-    int
-        The exit code of the command. This will always be `0` if the
-        function returns. Otherwise, an error is raised.
-
-    Raises
-    ------
-    subprocess.CalledProcessError :
-        If the command returned a non-zero exit status.
-    """
-    cmd = shlex.split(command)
-    process = Popen(cmd,    # pylint: disable=consider-using-with
-                    stdout=PIPE,
-                    stderr=PIPE,
-                    encoding=locale.getpreferredencoding())
-    try:
-        while True:
-            retcode = process.poll()
-            if retcode is None:
-                output = process.stdout.readline()
-                if output:
-                    sys.stdout.write(output)
-            elif retcode != 0:
-                # processed returned with non-zero exit status
-                raise CalledProcessError(returncode=retcode, cmd=cmd)
-    except KeyboardInterrupt:
-        # forward CTRL + C to process before raising
-        process.send_signal(signal.SIGINT)
-        raise
 
 
 # noinspection PyUnusedLocal

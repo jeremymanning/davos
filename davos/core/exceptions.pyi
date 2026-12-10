@@ -4,7 +4,7 @@ from typing import Final, Literal
 from davos.core.installers.base import PlannedChange
 
 __all__ = list[Literal['DavosError', 'DavosConfigError', 'DavosParserError', 'DavosProjectError', 'InstallerError',
-                       'OnionParserError', 'OnionArgumentError', 'ParserNotImplementedError',
+                       'OnionParserError', 'OnionArgumentError',
                        'ProjectEnvironmentError', 'ProjectNotebookNotFoundError', 'SmugglerError',
                        'ImportedPackageConflictError', 'InstallerFallbackWarning', 'InstallerUnavailableError',
                        'OutsideProjectError', 'OutsideProjectWarning']]
@@ -26,7 +26,6 @@ class OnionParserError(DavosParserError): ...
 class OnionArgumentError(ArgumentError, OnionParserError):
     def __init__(self, msg: str | None = ..., argument: str | None = ..., onion_txt: str | None = ...) -> None: ...
 
-class ParserNotImplementedError(OnionParserError, NotImplementedError): ...
 
 class DavosProjectError(DavosError): ...
 

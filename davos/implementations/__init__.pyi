@@ -1,9 +1,11 @@
 from collections.abc import Callable
 from typing import Final, Literal, NoReturn, Protocol
 from davos.core.config import DavosConfig
-from davos.core.core import SmuggleFunc
 
 __all__ = list[Literal['auto_restart_rerun', 'full_parser', 'generate_parser_func', 'prompt_restart_rerun_buttons']]
+
+class SmuggleFunc(Protocol):
+    def __call__(self, name: str, onion: str | None = ..., *, top_level: bool = ...) -> object: ...
 
 class IPyPost7FullParserFunc(Protocol):
     has_side_effects: Literal[True]
@@ -14,7 +16,6 @@ FullParserFunc = LineParserFunc | IPyPost7FullParserFunc
 
 _activate_helper: Callable[[SmuggleFunc, FullParserFunc], None]
 _deactivate_helper: Callable[[SmuggleFunc, FullParserFunc], None]
-_run_shell_command_helper: Callable[[str], None]
 _set_custom_showsyntaxerror: Callable[[], None]
 auto_restart_rerun: Callable[[list[str]], NoReturn]
 full_parser: FullParserFunc

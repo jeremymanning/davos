@@ -22,7 +22,7 @@ def _activate_helper(smuggle_func, parser_func):
     ----------
     smuggle_func : callable
         Function to be added to the `IPython` user namespace under the
-        name "`smuggle`" (typically, `davos.core.core.smuggle`).
+        name "`smuggle`" (typically, `davos.core.engine.smuggle`).
     parser_func : callable
         Function to be registered as an `IPython` input transformer (for
         `IPython>=7.0.0`, the return value of
@@ -30,7 +30,7 @@ def _activate_helper(smuggle_func, parser_func):
 
     See Also
     --------
-    davos.core.core.smuggle : The `smuggle` function.
+    davos.core.engine.smuggle : The `smuggle` function.
     generate_parser_func : Function that creates the `davos` parser.
     """
     ipy_shell = config._ipython_shell
@@ -58,7 +58,7 @@ def _deactivate_helper(smuggle_func, parser_func):
     smuggle_func : callable
         Function expected to be the value of "`smuggle`" in the
         `IPython` user namespace. Used to confirm that variable should
-        be deleted (typically, `davos.core.core.smuggle`).
+        be deleted (typically, `davos.core.engine.smuggle`).
     parser_func : callable
         Function that should be removed from the set of `IPython` input
         transformers (for `IPython>=7.0.0`, the return value of
@@ -66,7 +66,7 @@ def _deactivate_helper(smuggle_func, parser_func):
 
     See Also
     --------
-    davos.core.core.smuggle : The `smuggle` function.
+    davos.core.engine.smuggle : The `smuggle` function.
     generate_parser_func : Function that creates the `davos` parser.
 
     Notes

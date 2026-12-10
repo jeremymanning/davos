@@ -10,7 +10,6 @@ __all__ = [
     'DavosParserError',
     'OnionParserError',
     'OnionArgumentError',
-    'ParserNotImplementedError',
     'DavosProjectError',
     'ProjectEnvironmentError',
     'ProjectNotebookNotFoundError',
@@ -165,19 +164,6 @@ class OnionArgumentError(ArgumentError, OnionParserError):
         OnionParserError.__init__(self, msg=msg, target_text=onion_txt,
                                   target_offset=target_offset)
         self.argument_name = argument
-
-
-class ParserNotImplementedError(OnionParserError, NotImplementedError):
-    """
-    Class for errors related to yet-to-be-implemented onion parsers.
-
-    This exception is an onion comment-specific subclass of the built-in
-    `NotImplementedError` that also inherits from `OnionParserError`,
-    allowing it to be raised during IPython's pre-execution phase (due
-    to inheriting from `DavosParserError`). This error is specifically
-    raised when a user specifies an installer program (via an onion
-    comment) whose command line parser has not yet been added to `davos`
-    """
 
 
 class DavosProjectError(DavosError):
