@@ -5,7 +5,7 @@ from typing import Final, Literal, NoReturn
 from davos.core.onion import InstallerName
 
 __all__ = list[Literal['conda_parser', 'EditableAction', 'get_parser', 'mamba_parser', 'OnionParser', 'pip_parser',
-                       'RESERVED_OPTIONS', 'ReservedAction', 'SubtractAction', 'uv_parser']]
+                       'PINNED_VERSIONS', 'RESERVED_OPTIONS', 'ReservedAction', 'SubtractAction', 'uv_parser']]
 
 class OnionParser(ArgumentParser):
     _args: str | None
@@ -15,6 +15,7 @@ class OnionParser(ArgumentParser):
     def long_option_strings(self) -> frozenset[str]: ...
     def option_tokens(self, options: Mapping[str, object]) -> tuple[tuple[str, str | None], ...]: ...
     def parse_args(self, args: Sequence[str], namespace: Namespace | None = ...) -> Namespace: ...
+    def _reject_dash_values(self, ns: Namespace) -> None: ...
     def error(self, message: str) -> NoReturn: ...
 
 class EditableAction(Action):

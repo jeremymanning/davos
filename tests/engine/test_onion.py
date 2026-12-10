@@ -190,3 +190,78 @@ def test_onion_is_frozen_and_hashable():
     with pytest.raises(AttributeError):
         o.requirement = "x"  # type: ignore[misc]
     assert hash(o) == hash(Onion.parse("pip: tabulate"))
+
+
+# ---- bypass routes around the reserved options (review fix round 1) ----
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "pip: -- --target=/x",
+        'pip: "--user"',
+        "pip: '--user'",
+        "uv: -- --system",
+        "conda: -- --prefix=/x",
+        "mamba: -- -n base",
+        "pip: -e=--target=/x",
+        "pip: -e --target=/x",
+        "uv: -e '--system'",
+        "pip: --extra-index-url=--system tabulate",
+        "uv: --index=-x tabulate",
+        "conda: -c=--prefix tabulate",
+    ],
+)
+def test_option_like_requirements_and_values_rejected(text):
+    with pytest.raises(OnionArgumentError):
+        Onion.parse(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "pip: -vt /x tabulate",
+        "pip: -vt/x tabulate",
+        "conda: -yn base tabulate",
+        "conda: -yqn base tabulate",
+        "conda: -yp /x tabulate",
+        "uv: -np /x tabulate",
+        "mamba: -yn base tabulate",
+    ],
+)
+def test_short_option_clusters_reach_reserved_options(text):
+    with pytest.raises(OnionArgumentError, match="is reserved by davos"):
+        Onion.parse(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["pip: --tar /x tabulate", "pip: --us tabulate", "uv: --sys tabulate", "conda: --pre /x tabulate", "mamba: --pref /x tabulate"],
+)
+def test_abbreviated_options_rejected(text):
+    with pytest.raises(OnionArgumentError):
+        Onion.parse(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "option"),
+    [
+        ("uv: --config-file x.toml tabulate", "--config-file"),
+        ("conda: --console json tabulate", "--console"),
+        ("pip: --only-deps tabulate", "--only-deps"),
+    ],
+)
+def test_more_reserved_options(text, option):
+    with pytest.raises(OnionArgumentError, match=f"'{option}' is reserved by davos"):
+        Onion.parse(text)
+
+
+def test_cache_key_keeps_value_order_of_repeated_options():
+    a = Onion.parse("uv: --index https://a/simple --index https://b/simple tabulate")
+    b = Onion.parse("uv: --index https://b/simple --index https://a/simple tabulate")
+    assert a.cache_key == "uv;tabulate;--index=https://a/simple;--index=https://b/simple"
+    assert a.cache_key != b.cache_key
+    # different options are still order-insensitive
+    assert (
+        Onion.parse("uv: --no-deps -U tabulate").cache_key == Onion.parse("uv: -U --no-deps tabulate").cache_key
+    )

@@ -156,8 +156,13 @@ class Onion:
     @staticmethod
     def _make_cache_key(installer, requirement, is_editable, options):
         parser = get_parser(installer)
-        tokens = ['--editable'] if is_editable else []
-        for opt, value in parser.option_tokens(options):
+        pairs = [('--editable', None)] if is_editable else []
+        pairs.extend(parser.option_tokens(options))
+        # stable sort by option name: the order of values given to one
+        # repeated option (e.g., uv `--index a --index b`) is kept
+        pairs.sort(key=lambda pair: pair[0])
+        tokens = []
+        for opt, value in pairs:
             if value is None:
                 tokens.append(opt)
             elif opt in parser.path_options:
@@ -165,7 +170,7 @@ class Onion:
             else:
                 tokens.append(f'{opt}={value}')
         return (f'{installer};{_cache_key_requirement(requirement)}' +
-                ''.join(f';{token}' for token in sorted(tokens)))
+                ''.join(f';{token}' for token in tokens))
 
     def option_args(self):
         """

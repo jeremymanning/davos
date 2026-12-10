@@ -16,6 +16,7 @@ __all__ = [
     'mamba_parser',
     'OnionParser',
     'pip_parser',
+    'PINNED_VERSIONS',
     'RESERVED_OPTIONS',
     'ReservedAction',
     'SubtractAction',
@@ -61,9 +62,10 @@ class OnionParser(ArgumentParser):
 
     Notes
     -----
-    Currently supported arguments are based on `pip` v21.1.3, regardless
-    of the user's local `pip` version. However, the vast majority of
-    arguments are consistent across versions.
+    The accepted options of each installer's parser are based on the
+    versions in `PINNED_VERSIONS`, regardless of the user's local
+    version. However, the vast majority of options are consistent across
+    versions.
     """
 
     def __init__(self, *args, **kwargs):
@@ -159,6 +161,7 @@ class OnionParser(ArgumentParser):
             raise OnionArgumentError(msg=e.args[0],
                                      onion_txt=self._args) from None
         else:
+            self._reject_dash_values(ns)
             if extras:
                 msg = f"Unrecognized arguments: {' '.join(extras)}"
                 raise OnionArgumentError(msg=msg,
@@ -168,6 +171,26 @@ class OnionParser(ArgumentParser):
         finally:
             # noinspection PyAttributeOutsideInit
             self._args = None
+
+    def _reject_dash_values(self, ns):
+        """
+        Reject requirements and option values that start with '-'.
+
+        Such values (`-- --target=/x`, `'--user'`, `--index=--system`,
+        `-e=--prefix=/x`) would be read as options by the real installer,
+        bypassing the reserved-option checks.
+        """
+        for dest, value in vars(ns).items():
+            values = value if isinstance(value, list) else [value]
+            for val in values:
+                if isinstance(val, str) and val.strip('\'"').startswith('-'):
+                    what = 'requirement' if dest == 'spec' else f'value of {dest}'
+                    raise OnionArgumentError(
+                        msg=f"The {what} {val!r} cannot start with '-': it "
+                            "would be read as an installer option",
+                        argument=val,
+                        onion_txt=self._args
+                    )
 
     def error(self, message):
         """
@@ -368,7 +391,7 @@ PINNED_VERSIONS = {
 _OPTIONS = {
     'pip': {
         'flag': (
-            '--no-deps --only-deps --pre -U/--upgrade --force-reinstall '
+            '--no-deps --pre -U/--upgrade --force-reinstall '
             '-I/--ignore-installed --ignore-requires-python '
             '--no-build-isolation --check-build-dependencies '
             '--break-system-packages --compile --no-compile '
@@ -408,7 +431,7 @@ _OPTIONS = {
             '--cert --torch-backend --default-index -i/--index-url '
             '--index-strategy --keyring-provider --resolution --prerelease '
             '--fork-strategy --exclude-newer --link-mode --cache-dir '
-            '--color --config-file'
+            '--color'
         ),
         'multi': (
             '--no-editable-package -c/--constraints --overrides --excludes '
@@ -436,7 +459,7 @@ _OPTIONS = {
         ),
         'value': (
             '--environment-specifier/--env-spec --format '
-            '--exclude-newer --solver --console'
+            '--exclude-newer --solver'
         ),
         'multi': '-c/--channel --repodata-fn --experimental --shortcuts-only',
         'count': '-v/--verbose',
@@ -470,6 +493,7 @@ _OPTIONS = {
 _LOCATION = "davos installs only into the active Project environment"
 _INTERNAL = "davos uses this option internally"
 _SOURCE = "an onion comment names exactly one package"
+_ONLY_DEPS = "the smuggled package itself would not be installed"
 _PLATFORM = "only valid with a different install target"
 
 # (reason, arity, options) rows, in the same notation as `_OPTIONS`
@@ -479,6 +503,7 @@ _RESERVED = {
         (_LOCATION, 'value', '-t/--target --root --prefix --src --python'),
         (_INTERNAL, 'flag', '--dry-run'),
         (_INTERNAL, 'value', '--report'),
+        (_ONLY_DEPS, 'flag', '--only-deps'),
         (_SOURCE, 'value', '-r/--requirement --requirements-from-script '
                            '--group'),
         (_PLATFORM, 'value', '--platform --python-version --implementation '
@@ -487,7 +512,7 @@ _RESERVED = {
     'uv': (
         (_LOCATION, 'flag', '--system --user'),
         (_LOCATION, 'value', '-t/--target --prefix -p/--python --directory '
-                             '--project'),
+                             '--project --config-file'),
         (_INTERNAL, 'flag', '--dry-run --check'),
         (_INTERNAL, 'value', '--output-format'),
         (_SOURCE, 'value', '-r/--requirements --group'),
@@ -496,6 +521,7 @@ _RESERVED = {
     'conda': (
         (_LOCATION, 'value', '-n/--name -p/--prefix --revision'),
         (_INTERNAL, 'flag', '-d/--dry-run --json --download-only'),
+        (_INTERNAL, 'value', '--console'),
         (_SOURCE, 'flag', '--update-all/--all --only-deps'),
         (_SOURCE, 'value', '-f/--file'),
     ),
@@ -522,8 +548,8 @@ _VALUE_CHOICES = {
 _PATH_OPTIONS = {
     'pip': ('--constraint --build-constraint --log --cert --client-cert '
             '--cache-dir'),
-    'uv': ('--cert --cache-dir --config-file --constraints --overrides '
-           '--excludes --build-constraints'),
+    'uv': ('--cert --cache-dir --constraints --overrides --excludes '
+           '--build-constraints'),
     'conda': '',
     'mamba': '--cacert-path --rc-file',
 }
