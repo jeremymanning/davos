@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from .helpers import run_in_kernel
+from .helpers import _run_cells, run_in_kernel
 
 
 def test_import_without_ipython(plain_venv, run_script):
@@ -166,3 +166,83 @@ def test_config_repr_shows_every_field(run_script):
     assert r.returncode == 0, r.stderr
     for field in ("allow_outside_project=False", "bubbles=True", "conda_avail=", "smuggled={}"):
         assert field in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("case", ["clean", "unusable-home", "symlinked-project"])
+def test_import_never_raises_with_warnings_as_errors(plain_venv, tmp_path, case):
+    """`python -W error -c "import davos"`: a warning davos gives while importing goes to stderr, not up as an error.
+
+    `unusable-home` warns from `davos/__init__.py` (the projects directory
+    can't be created); `symlinked-project` warns while the default Project
+    is activated (its directory is a link).
+    """
+    home = tmp_path / "home"
+    expected = ""
+    if case == "unusable-home":
+        home.write_text("")
+        expected = f"UserWarning: davos could not create its projects directory {home / 'projects'} "
+    elif case == "symlinked-project":
+        (home / "projects").mkdir(parents=True)
+        (tmp_path / "elsewhere").mkdir()
+        (home / "projects" / "python-shell").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+        expected = "python-shell is a symbolic link; davos creates, changes and deletes Projects only as real directories"
+    r = subprocess.run([plain_venv, "-W", "error", "-c", "import davos; print('ok', davos.config.project.name)"],
+                       capture_output=True, text=True, env={**os.environ, "DAVOS_HOME": str(home)}, check=False)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "ok python-shell", r.stdout
+    if expected:
+        assert expected in r.stderr, r.stderr
+        assert "Traceback" not in r.stderr, r.stderr
+    else:
+        assert r.stderr == "", r.stderr
+
+
+# `-W error` for every warning but DeprecationWarning: Colab's pins (IPython
+# 7.34, jupyter_client 7.4.9) raise their own DeprecationWarnings on Python
+# 3.12+ while IPython or the kernel starts, and die before `import davos`.
+# davos gives no DeprecationWarnings.
+ERROR_BUT_DEPRECATION = ["error", "ignore::DeprecationWarning"]
+
+
+def test_import_in_ipython_terminal_never_raises_with_warnings_as_errors(tmp_path):
+    """`python -W error -m IPython -c "import davos"`: the terminal-shell RuntimeWarning goes to stderr."""
+    env = {**os.environ, "DAVOS_HOME": str(tmp_path / "home")}
+    warn_args = [arg for spec in ERROR_BUT_DEPRECATION for arg in ("-W", spec)]
+    r = subprocess.run(
+        [sys.executable, *warn_args, "-m", "IPython", "--no-banner", "-c",
+         "import sys, davos; print(sys.warnoptions, 'ok', davos.config.project.name)"],
+        capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=600, check=False,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+    # (IPython 7 may put a terminal-title escape sequence before it)
+    assert r.stdout.strip().splitlines()[-1].endswith(f"{ERROR_BUT_DEPRECATION} ok ipython-shell"), r.stdout + r.stderr
+    assert "RuntimeWarning: davos does not officially support IPython terminal shells." in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("notebook", ["not-found", "missing-file"])
+def test_kernel_import_never_raises_with_warnings_as_errors(tmp_path, notebook):
+    """A kernel run with warnings as errors, no notebook found: `import davos` gives davos-fallback, the warning on stderr."""
+    from jupyter_client.manager import start_new_kernel
+
+    env = {k: v for k, v in os.environ.items() if k != "JPY_SESSION_NAME"} | {
+        "DAVOS_HOME": str(tmp_path / "h"),
+        "PYTHONWARNINGS": ",".join(ERROR_BUT_DEPRECATION),
+    }
+    if notebook == "missing-file":
+        env["JPY_SESSION_NAME"] = str(tmp_path / "gone.ipynb")
+        expected = f"UserWarning: The file for the default project {str(tmp_path / 'gone.ipynb')!r} does not exist."
+    else:
+        expected = "UserWarning: Failed to identify notebook path (ProjectNotebookNotFoundError: "
+    manager, client = start_new_kernel(kernel_name="python3", env=env, cwd=str(tmp_path))
+    try:
+        out = _run_cells(client, [
+            "import sys\nprint(sys.warnoptions)",
+            "import davos\nprint('ok', davos.config.project.name)",
+        ], 120, include_stderr=True)
+    finally:
+        client.stop_channels()
+        manager.shutdown_kernel(now=True)
+    lines = out.splitlines()
+    assert lines[0] == str(ERROR_BUT_DEPRECATION), out
+    assert "ok davos-fallback" in lines, out
+    assert expected in out, out

@@ -1,4 +1,4 @@
-"""davos-specific exception classes."""
+"""davos-specific exception and warning classes, and `warn_safely`."""
 
 
 from __future__ import annotations
@@ -23,6 +23,9 @@ __all__ = [
 ]
 
 
+import contextlib
+import sys
+import warnings
 from argparse import ArgumentError
 from subprocess import CalledProcessError
 from textwrap import indent
@@ -347,3 +350,30 @@ def _tail(text):
         return '\n'.join(lines)
     skipped = len(lines) - OUTPUT_TAIL_LINES
     return '\n'.join([f'[... {skipped} earlier lines ...]', *lines[-OUTPUT_TAIL_LINES:]])
+
+
+def warn_safely(message, category=UserWarning, stacklevel=1):
+    """
+    Like `warnings.warn`, but it never raises.
+
+    When warnings are errors (`-W error`, `PYTHONWARNINGS=error`) or
+    showing the warning fails, the message goes to stderr instead, as
+    "<category name>: <message>" (or nowhere, if that fails too). davos
+    uses it wherever raising would be worse than the problem it warns
+    about: in `import davos` (which never raises) and where a warning
+    would replace the error the user needs to see.
+
+    Parameters
+    ----------
+    message : str
+        The warning text.
+    category : type of Warning, optional
+        The warning category (default: `UserWarning`).
+    stacklevel : int, optional
+        As for `warnings.warn`, counted from the caller of this function.
+    """
+    try:
+        warnings.warn(message, category=category, stacklevel=stacklevel + 1)
+    except Exception:    # pylint: disable=broad-exception-caught
+        with contextlib.suppress(Exception):
+            print(f"{category.__name__}: {message}", file=sys.stderr)

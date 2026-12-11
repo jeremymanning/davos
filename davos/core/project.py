@@ -87,7 +87,8 @@ from davos.core.core import prompt_input
 from davos.core.exceptions import (
     DavosProjectError,
     InstallerError,
-    ProjectEnvironmentError
+    ProjectEnvironmentError,
+    warn_safely
 )
 from davos.core.installers.base import (
     PARENT_PTH,
@@ -139,7 +140,7 @@ def _davos_config_dir():
     try:
         return Path.home() / '.davos'
     except (RuntimeError, KeyError, OSError) as e:
-        warnings.warn(
+        warn_safely(
             f"davos could not determine your home directory ({e}), so it has "
             "no place to keep its projects. Set the DAVOS_HOME environment "
             "variable to a writable directory; installing packages will fail "
@@ -1417,7 +1418,7 @@ def _notebook_path_or_fallback():
     except Exception as e:    # pylint: disable=broad-exception-caught
         if not _FALLBACK_WARNED:
             _FALLBACK_WARNED.append(True)
-            warnings.warn(
+            warn_safely(
                 "Failed to identify notebook path "
                 f"({type(e).__name__}: {e}). Falling back to generic default "
                 "project",
@@ -1645,10 +1646,17 @@ def use_default_project():
     if isinstance(project, AbstractProject):
         # the notebook/script the environment points to does not exist
         # (e.g., a stale JPY_SESSION_NAME); `import davos` must not raise
-        warnings.warn(
+        warn_safely(
             f"The file for the default project {proj_name!r} does not exist. "
             "Falling back to generic default project",
             category=UserWarning
         )
         project = Project("davos-fallback")
-    config.project = project
+    # `import davos` never raises: a warning from activating the Project
+    # is shown, but can't raise (even under `-W error`). (Setting
+    # `davos.project` by hand still raises it then, and keeps the old one.)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        config.project = project
+    for w in caught:
+        warn_safely(str(w.message), w.category)

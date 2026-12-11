@@ -1,13 +1,25 @@
 from argparse import ArgumentError
 from subprocess import CalledProcessError
-from typing import Final, Literal
+from typing import Final
 from davos.core.installers.base import PlannedChange
 
-__all__ = list[Literal['DavosError', 'DavosConfigError', 'DavosParserError', 'DavosProjectError', 'InstallerError',
-                       'OnionParserError', 'OnionArgumentError',
-                       'ProjectEnvironmentError', 'ProjectNotebookNotFoundError', 'SmugglerError',
-                       'ImportedPackageConflictError', 'InstallerFallbackWarning', 'InstallerUnavailableError',
-                       'OutsideProjectError', 'OutsideProjectWarning']]
+__all__ = [
+    'DavosError',
+    'DavosConfigError',
+    'DavosParserError',
+    'OnionParserError',
+    'OnionArgumentError',
+    'DavosProjectError',
+    'ProjectEnvironmentError',
+    'ProjectNotebookNotFoundError',
+    'SmugglerError',
+    'ImportedPackageConflictError',
+    'InstallerFallbackWarning',
+    'InstallerUnavailableError',
+    'OutsideProjectError',
+    'OutsideProjectWarning',
+    'InstallerError'
+]
 
 OUTPUT_TAIL_LINES: Final[int]
 
@@ -24,7 +36,7 @@ class DavosParserError(SyntaxError, DavosError):
 class OnionParserError(DavosParserError): ...
 
 class OnionArgumentError(ArgumentError, OnionParserError):
-    def __init__(self, msg: str | None = ..., argument: str | None = ..., onion_txt: str | None = ...) -> None: ...
+    def __init__(self, msg: str | None, argument: str | None = ..., onion_txt: str | None = ...) -> None: ...
 
 
 class DavosProjectError(DavosError): ...
@@ -63,3 +75,5 @@ class InstallerError(SmugglerError, CalledProcessError):
     def __str__(self) -> str: ...
 
 def _tail(text: str) -> str: ...
+
+def warn_safely(message: str, category: type[Warning] = ..., stacklevel: int = ...) -> None: ...

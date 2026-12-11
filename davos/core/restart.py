@@ -49,9 +49,7 @@ import json
 import os
 import re
 import secrets
-import sys
 import time
-import warnings
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Final
@@ -59,7 +57,7 @@ from typing import Final
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
-from davos.core.exceptions import ImportedPackageConflictError
+from davos.core.exceptions import ImportedPackageConflictError, warn_safely
 from davos.core.installers.base import PlannedChange
 
 __all__ = [
@@ -174,26 +172,16 @@ def _marker_path() -> Path | None:
     return None if project is None else project.project_dir / _marker_name()
 
 
-def _warn(message: str) -> None:
-    """
-    Warn with `message` (a RuntimeWarning). It can't raise, even when
-    warnings are errors (`-W error`): then the message goes to stderr.
-    """
-    try:
-        warnings.warn(message, category=RuntimeWarning, stacklevel=3)
-    except Exception:  # pylint: disable=broad-exception-caught
-        with contextlib.suppress(Exception):
-            print(f"RuntimeWarning: {message}", file=sys.stderr)
-
-
 def _warn_once_marker(path: Path, error: BaseException) -> None:
     global _warned_marker  # pylint: disable=global-statement
     if _warned_marker:
         return
     _warned_marker = True
-    _warn(
+    warn_safely(
         f"davos ignored an unusable restart marker {path.name} in its Project folder "
-        f"({type(error).__name__}: {error})."
+        f"({type(error).__name__}: {error}).",
+        RuntimeWarning,
+        stacklevel=2,
     )
 
 
@@ -311,9 +299,11 @@ def _write_marker(keys: set[tuple[str, str | None]]) -> Path | None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(data)
     except OSError as e:
-        _warn(
+        warn_safely(
             f"davos could not write its restart marker in its Project folder "
-            f"({type(e).__name__}: {e}), so it did not ask the notebook to restart the kernel."
+            f"({type(e).__name__}: {e}), so it did not ask the notebook to restart the kernel.",
+            RuntimeWarning,
+            stacklevel=2,
         )
         return None
     return path
@@ -390,9 +380,11 @@ def handle_conflict(error: ImportedPackageConflictError) -> None:
         note = _restart_note(error)
     except Exception as e:  # pylint: disable=broad-exception-caught
         # the conflict error itself must reach the user
-        _warn(
+        warn_safely(
             f"davos could not offer a kernel restart for this conflict "
-            f"({type(e).__name__}: {e})."
+            f"({type(e).__name__}: {e}).",
+            RuntimeWarning,
+            stacklevel=2,
         )
         note = None
     if note is not None:

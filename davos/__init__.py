@@ -49,7 +49,7 @@ config = DavosConfig()
 
 import davos.implementations
 from davos.core.engine import smuggle
-from davos.core.exceptions import DavosConfigError, DavosError
+from davos.core.exceptions import DavosConfigError, DavosError, warn_safely
 from davos.core.project import (
     DAVOS_CONFIG_DIR,
     DAVOS_PROJECT_DIR,
@@ -438,7 +438,7 @@ try:
 except OSError as _e:
     # `import davos` must never raise. Smuggling will fail with a clear
     # error when it first needs the directory.
-    warnings.warn(
+    warn_safely(
         f"davos could not create its projects directory {DAVOS_PROJECT_DIR} "
         f"({type(_e).__name__}: {_e}). Set the DAVOS_HOME environment "
         "variable to a writable directory; installing packages will fail "

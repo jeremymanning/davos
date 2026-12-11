@@ -34,7 +34,8 @@ from pathlib import Path
 
 from davos.core.exceptions import (
     DavosConfigError,
-    ProjectNotebookNotFoundError
+    ProjectNotebookNotFoundError,
+    warn_safely
 )
 
 
@@ -178,7 +179,7 @@ class DavosConfig(metaclass=SingletonConfig):
                         f"not be available in this IPython session. Use "
                         f"davos.smuggle() from Python code, or upgrade "
                         f"IPython.")
-                warnings.warn(_msg, category=RuntimeWarning)
+                warn_safely(_msg, category=RuntimeWarning)
                 self._ipython_shell = None
                 self._environment = 'Python'
             else:
@@ -191,7 +192,7 @@ class DavosConfig(metaclass=SingletonConfig):
                     _msg = ("davos does not officially support IPython "
                             "terminal shells. Some features may not work as "
                             "expected.")
-                    warnings.warn(_msg, category=RuntimeWarning)
+                    warn_safely(_msg, category=RuntimeWarning)
                 if 'google.colab' in str(self._ipython_shell):
                     self._environment = 'Colaboratory'
                 else:
