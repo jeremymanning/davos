@@ -39,6 +39,12 @@ def ide_note(ide: str) -> str:
     return f"Restart the kernel, then run the cells again (in {ide}: the notebook toolbar's Restart button)."
 
 
+# "No wait": the tests that must not wait set restart_timeout = 30, so a wait
+# would take at least 30 s. The time measured includes the installer's dry
+# run (0.6 s locally, up to 2.6 s on CI's macOS runners), so the bound is
+# well above that and well below the timeout.
+NO_WAIT = 10
+
 # the conflicting smuggle; prints what the conflict error carried, as JSON
 CONFLICT_CELL = (
     "t = time.monotonic()\n"
@@ -82,7 +88,7 @@ def test_restart_marker_stops_a_second_restart(nb_env):  # Review Focus 4
     (project_dir / MARKER).write_text(json.dumps({"dists": ["termcolor"], "time": time.time()}))
     seen_dir, res = run_conflict(conflict_cells("davos.auto_rerun = True; davos.restart_timeout = 30"), nb_env)
     assert seen_dir == project_dir
-    assert res["elapsed"] < 2, res
+    assert res["elapsed"] < NO_WAIT, res
     assert res["notes"] == [LOOP_NOTE], res
     assert not (project_dir / MARKER).exists()
 
@@ -106,7 +112,7 @@ def test_vscode_and_pycharm_get_manual_messages(nb_env, ide):
     else:
         nb_env["PYCHARM_HOSTED"] = "1"
     project_dir, res = run_conflict(conflict_cells(setup), nb_env)
-    assert res["elapsed"] < 2, res
+    assert res["elapsed"] < NO_WAIT, res
     assert res["notes"] == [ide_note(ide)], res
     assert not (project_dir / MARKER).exists()
 
@@ -114,7 +120,7 @@ def test_vscode_and_pycharm_get_manual_messages(nb_env, ide):
 def test_conflict_without_auto_rerun_gets_manual_note(nb_env):
     """Jupyter without auto_rerun: the restart prompt is displayed without waiting; the note says how to restart."""
     project_dir, res = run_conflict(conflict_cells("davos.restart_timeout = 30"), nb_env)
-    assert res["elapsed"] < 2, res
+    assert res["elapsed"] < NO_WAIT, res
     assert res["notes"] == [MANUAL_NOTE], res
     assert not (project_dir / MARKER).exists()
 
@@ -133,7 +139,7 @@ def test_startup_import_does_not_offer_restart(nb_env, tmp_path):
     nb_env["PYTHONPATH"] = os.pathsep.join(p for p in (str(parent), nb_env.get("PYTHONPATH", "")) if p)
     cells = conflict_cells("davos.auto_rerun = True; davos.restart_timeout = 30", before="import termcolor\n")
     project_dir, res = run_conflict(cells, nb_env)
-    assert res["elapsed"] < 2, res
+    assert res["elapsed"] < NO_WAIT, res
     assert res["notes"] == [], res
     assert "termcolor was imported before davos was" in res["msg"], res
     assert res["msg"].endswith(
