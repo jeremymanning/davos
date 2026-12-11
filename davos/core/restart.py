@@ -37,8 +37,11 @@ gets a restart as usual. A marker written by the reading process itself
 is no sign of a restart (e.g. the user stopped the wait), so it is
 dropped; a process is recognized by a random token, not its pid (a
 restarted kernel can get the old pid, e.g. in a fresh container). The
-loop note is given once per restart: after it, the same conflict gets a
-restart request again (e.g. once the cell above is fixed).
+loop guard for a conflict ends with the cell that got the loop note
+(IPython's `post_run_cell`): the same conflict later in that cell (a
+retry after catching the error) gets the loop note again, and a later
+run of a cell gets a restart request again (e.g. once the cell above is
+fixed).
 """
 
 from __future__ import annotations
@@ -93,6 +96,8 @@ _restarted_for: frozenset[tuple[str, str | None]] = frozenset()
 # whether an unusable marker was reported in this session (at most once;
 # session state, not a constant)
 _warned_marker = False  # pylint: disable=invalid-name
+# loop-guard entries to drop when the running cell finishes
+_forget_pending: set[tuple[str, str | None]] = set()
 
 
 def _manual_note(ide: str | None) -> str:
@@ -274,6 +279,39 @@ def _forget(keys: set[tuple[str, str | None]]) -> None:
     _restarted_for = _restarted_for - keys
 
 
+def _forget_after_cell(keys: set[tuple[str, str | None]]) -> None:
+    """
+    Drop `keys` from the loop guard when the running cell finishes.
+
+    Until then, the same conflict again in that cell (a retry after
+    catching the error) gets the loop note, not a restart. The end of a
+    cell is IPython's `post_run_cell` event. Without an IPython shell
+    there are no cells and davos asks for no restart (`_restart_note`
+    returns before), so the keys are dropped at once.
+    """
+    from davos import config
+
+    events = getattr(config.ipython_shell, "events", None)
+    if events is None:
+        _forget(keys)
+        return
+    if not _forget_pending:
+        events.register("post_run_cell", _forget_pending_keys)
+    _forget_pending.update(keys)
+
+
+def _forget_pending_keys(result: object = None) -> None:  # pylint: disable=unused-argument
+    """`post_run_cell` callback: drop the finished cell's loop-guard entries; unregister."""
+    from davos import config
+
+    _forget(set(_forget_pending))
+    _forget_pending.clear()
+    events = getattr(config.ipython_shell, "events", None)
+    if events is not None:
+        with contextlib.suppress(ValueError):
+            events.unregister("post_run_cell", _forget_pending_keys)
+
+
 def _write_marker(keys: set[tuple[str, str | None]]) -> Path | None:
     """
     Write this kernel's restart marker for the conflicts `keys`; its
@@ -323,9 +361,9 @@ def _restart_note(error: ImportedPackageConflictError) -> str | None:
     # a marker can also be in a Project activated after `import davos`
     consume_restart_marker()
     if keys <= _restarted_for:
-        # once per restart: a rerun of this cell (e.g. after the cell
-        # above is fixed) gets a restart request again
-        _forget(keys)
+        # until this cell ends: a later run (e.g. after the cell above is
+        # fixed) gets a restart request again
+        _forget_after_cell(keys)
         return _LOOP_NOTE
     dists = sorted({dist for dist, _ in keys})
     if config.environment == "Colaboratory":
@@ -367,8 +405,8 @@ def handle_conflict(error: ImportedPackageConflictError) -> None:
     In order: plain Python, or a conflicting package imported before
     davos -> nothing. VS Code / PyCharm -> a note on restarting by hand.
     The same conflicts again after a restart davos asked for -> a note
-    that restarting didn't resolve them (once per restart). Colab -> Colab's restart button
-    and a note. An IPython shell without a kernel -> a note. Jupyter
+    that restarting didn't resolve them (for the rest of that cell too).
+    Colab -> Colab's restart button and a note. An IPython shell without a kernel -> a note. Jupyter
     with `auto_rerun` and a Project -> write the restart marker, ask the
     notebook to restart the kernel and rerun the cells, wait up to
     `restart_timeout` seconds; if this returns, delete the marker and

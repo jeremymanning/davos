@@ -215,6 +215,34 @@ def test_loop_note_is_given_once_per_restart(nb_env, kernels):  # Task 6 re-revi
     assert markers(project_dir) == []
 
 
+def test_loop_guard_lasts_until_the_cell_ends(nb_env, kernels):  # Task 6 re-review 2, N1
+    """
+    A cell that catches the conflict error and smuggles the same version again
+    gets the loop note both times, without a restart; the next run gets a
+    restart request again.
+    """
+    kernels.append(k := Kernel(nb_env))
+    project_dir = restart_during_wait(k)
+    retry_cell = (
+        "results = []\n"
+        "for attempt in range(2):\n"
+        "    t = time.monotonic()\n"
+        "    try:\n"
+        "        smuggle termcolor  # pip: termcolor==2.3.0\n"
+        "    except davos.core.exceptions.ImportedPackageConflictError as e:\n"
+        "        results.append({'elapsed': time.monotonic() - t, 'notes': getattr(e, '__notes__', [])})\n"
+        "print(json.dumps(results))"
+    )
+    out = k.run([first_cell("davos.auto_rerun = True; davos.restart_timeout = 30"), SMUGGLE_240, retry_cell])
+    results = json.loads(out.splitlines()[-1])
+    assert [r["notes"] for r in results] == [[LOOP_NOTE], [LOOP_NOTE]], results
+    assert all(r["elapsed"] < NO_WAIT for r in results), results
+    assert markers(project_dir) == []
+    res = last_json(k.run(["davos.restart_timeout = 2", conflict_cell()]))
+    assert res["notes"] == [timeout_note(2)], res
+    assert markers(project_dir) == []
+
+
 def test_marker_of_another_process_with_the_same_pid_counts(nb_env, kernels):  # fix round 2, item 1
     """
     A restarted kernel can get the old kernel's pid (e.g. a fresh container):

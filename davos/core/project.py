@@ -1659,4 +1659,5 @@ def use_default_project():
         warnings.simplefilter('always')
         config.project = project
     for w in caught:
-        warn_safely(str(w.message), w.category)
+        # shown where it was given, as it would be without `record`
+        warn_safely(w.message, w.category, origin=(w.filename, w.lineno))

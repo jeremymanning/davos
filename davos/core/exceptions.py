@@ -352,7 +352,7 @@ def _tail(text):
     return '\n'.join([f'[... {skipped} earlier lines ...]', *lines[-OUTPUT_TAIL_LINES:]])
 
 
-def warn_safely(message, category=UserWarning, stacklevel=1):
+def warn_safely(message, category=UserWarning, stacklevel=1, *, origin=None):
     """
     Like `warnings.warn`, but it never raises.
 
@@ -365,15 +365,39 @@ def warn_safely(message, category=UserWarning, stacklevel=1):
 
     Parameters
     ----------
-    message : str
-        The warning text.
+    message : str or Warning
+        The warning text, or a Warning instance (its class is then the
+        category).
     category : type of Warning, optional
         The warning category (default: `UserWarning`).
     stacklevel : int, optional
         As for `warnings.warn`, counted from the caller of this function.
+    origin : tuple of (str, int), optional
+        The (filename, line number) to attribute the warning to, instead
+        of a frame of the stack: to show again a warning recorded with
+        `warnings.catch_warnings(record=True)`, where it was first given
+        (its module and that module's "once" registry included).
     """
+    if isinstance(message, Warning):
+        category = type(message)
     try:
-        warnings.warn(message, category=category, stacklevel=stacklevel + 1)
+        if origin is None:
+            warnings.warn(message, category=category, stacklevel=stacklevel + 1)
+        else:
+            filename, lineno = origin
+            module, module_globals = _module_of(filename)
+            registry = (None if module_globals is None
+                        else module_globals.setdefault('__warningregistry__', {}))
+            warnings.warn_explicit(message, category, filename, lineno, module=module,
+                                   registry=registry, module_globals=module_globals)
     except Exception:    # pylint: disable=broad-exception-caught
         with contextlib.suppress(Exception):
             print(f"{category.__name__}: {message}", file=sys.stderr)
+
+
+def _module_of(filename):
+    """Name and globals of the loaded module whose file is `filename` (else `None, None`)."""
+    for name, module in list(sys.modules.items()):
+        if getattr(module, '__file__', None) == filename:
+            return name, vars(module)
+    return None, None

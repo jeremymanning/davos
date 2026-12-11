@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -246,3 +247,41 @@ def test_kernel_import_never_raises_with_warnings_as_errors(tmp_path, notebook):
     assert lines[0] == str(ERROR_BUT_DEPRECATION), out
     assert "ok davos-fallback" in lines, out
     assert expected in out, out
+
+
+def test_activation_warning_at_import_keeps_its_origin(plain_venv, tmp_path):
+    """
+    A Project activation warning that `import davos` shows again is attributed
+    where activation gives it (davos/core/config.py, the `project` setter),
+    as when the Project is set by hand: same category, file and line, and a
+    filter on its module (`-W ignore::UserWarning:davos.core.config`) applies.
+    """
+    home = tmp_path / "home"
+    (home / "projects").mkdir(parents=True)
+    (tmp_path / "elsewhere").mkdir()
+    (home / "projects" / "python-shell").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    env = {**os.environ, "DAVOS_HOME": str(home)}
+    code = (
+        "import json, warnings\n"
+        "def seen(rec):\n"
+        "    return [[w.category.__name__, w.filename, w.lineno] for w in rec if 'symbolic link' in str(w.message)]\n"
+        "with warnings.catch_warnings(record=True) as rec:\n"
+        "    warnings.simplefilter('always')\n"
+        "    import davos\n"
+        "at_import = seen(rec)\n"
+        "from davos.core.project import Project\n"
+        "davos.config.project = Project('other-project')\n"
+        "with warnings.catch_warnings(record=True) as rec:\n"
+        "    warnings.simplefilter('always')\n"
+        "    davos.config.project = Project('python-shell')\n"
+        "print(json.dumps({'import': at_import, 'by_hand': seen(rec)}))\n"
+    )
+    r = subprocess.run([plain_venv, "-c", code], capture_output=True, text=True, env=env, check=False)
+    assert r.returncode == 0, r.stderr
+    res = json.loads(r.stdout.splitlines()[-1])
+    assert len(res["import"]) == 1 and res["import"] == res["by_hand"], res
+    assert res["import"][0][1].endswith(os.path.join("davos", "core", "config.py")), res
+    r = subprocess.run([plain_venv, "-W", "ignore::UserWarning:davos.core.config", "-c", "import davos; print('ok')"],
+                       capture_output=True, text=True, env=env, check=False)
+    assert r.returncode == 0 and r.stdout.strip() == "ok", r.stderr
+    assert r.stderr == "", r.stderr
