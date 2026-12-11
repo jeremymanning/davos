@@ -20,7 +20,7 @@ import pytest
 
 from davos.core.notebook_path import LOOKUP_BUDGET, LOOKUP_TIMEOUT, notebook_from_sessions, running_servers
 
-from .helpers import make_notebook, open_session, require_or_skip, run_in_kernel, run_in_session_kernel, start_jupyter_server
+from .helpers import _api, make_notebook, open_session, require_or_skip, run_in_kernel, run_in_session_kernel, start_jupyter_server
 
 FAILED = "Failed to identify notebook path"
 
@@ -518,3 +518,46 @@ def test_running_servers_connect_host_only_for_wildcard_listeners(tmp_path):
         os.utime(path, (now - int(n), now - int(n)))
     servers = running_servers(runtime)
     assert [(s.url, s.connect_host) for s in servers] == [(url, expected) for _, url, expected in cases.values()]
+
+
+def test_session_without_file_name_falls_back_to_server_lookup(tmp_path):  # Task 7 (nbclassic)
+    """nbclassic opens sessions with an empty name, so jupyter_server sets JPY_SESSION_NAME to the
+    notebook's directory plus "/": that names no notebook, so davos asks the servers instead."""
+    _require_servers()
+    nb = make_notebook(tmp_path / "root" / "sub" / "nb.ipynb")
+    with start_jupyter_server("server", tmp_path / "root", env=_env(tmp_path)) as s:
+        body = {"path": "sub/nb.ipynb", "name": "", "type": "notebook", "kernel": {"name": "python3"}}
+        kid = str(_api(s, "POST", "api/sessions", body, timeout=120)["kernel"]["id"])
+        out = run_in_session_kernel(
+            s,
+            kid,
+            "import os, json, davos\nfrom davos.core.notebook_path import get_notebook_path\n"
+            "print(json.dumps([os.environ['JPY_SESSION_NAME'], get_notebook_path(), davos.config.project.name]))",
+        )
+    jpy, path, project = json.loads(out.strip().splitlines()[-1])
+    assert jpy.endswith(os.sep) and Path(jpy).resolve() == nb.parent.resolve(), jpy
+    assert path == str(nb.resolve())
+    assert project == str(nb.resolve())
+
+
+def test_console_session_import_falls_back_without_raising(tmp_path):  # Task 7
+    """A JupyterLab console's kernel: jupyter_server sets JPY_SESSION_NAME to "<cwd>/Console 1", which is
+    no notebook or script path. `import davos` doesn't raise; it warns and uses the generic fallback Project."""
+    _require_servers()
+    (tmp_path / "root").mkdir(parents=True)
+    with start_jupyter_server("server", tmp_path / "root", env=_env(tmp_path)) as s:
+        body = {"path": "console-1-abc", "name": "Console 1", "type": "console", "kernel": {"name": "python3"}}
+        kid = str(_api(s, "POST", "api/sessions", body, timeout=120)["kernel"]["id"])
+        out = run_in_session_kernel(
+            s,
+            kid,
+            "import os, json, warnings\n"
+            "with warnings.catch_warnings(record=True) as rec:\n"
+            "    warnings.simplefilter('always')\n"
+            "    import davos\n"
+            "print(json.dumps([os.environ['JPY_SESSION_NAME'], davos.config.project.name, [str(w.message) for w in rec]]))",
+        )
+    jpy, project, warned = json.loads(out.strip().splitlines()[-1])
+    assert jpy.endswith(os.sep + "Console 1"), jpy
+    assert project == "davos-fallback"
+    assert any("is not a valid project name" in w for w in warned), warned

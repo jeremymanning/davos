@@ -1,17 +1,33 @@
 """Helper function implementations specific to Jupyter notebooks."""
 
 
-__all__ = ['auto_restart_rerun', 'prompt_restart_rerun_buttons']
+__all__ = ['JS_SETTLE', 'auto_restart_rerun', 'prompt_restart_rerun_buttons']
 
 
+import json
 import sys
 import time
 from textwrap import dedent
 
 from IPython.display import display, Javascript
 
-from davos import config
 from davos.implementations.js_functions import JS_FUNCTIONS
+
+
+# seconds after which the JavaScript output of `auto_restart_rerun` is
+# replaced (it has run by then), so a saved notebook doesn't contain it
+JS_SETTLE = 3.0
+# how much longer than the kernel's wait the restart request stays valid
+# (the JavaScript's replay guard)
+_REQUEST_MARGIN = 5.0
+
+
+def _restart_message(pkgs):
+    return (
+        "davos asked the notebook to restart the kernel and rerun the "
+        f"cells up to this one (needed for {', '.join(pkgs)}). If the "
+        "kernel restarts but the cells don't run again, run them yourself."
+    )
 
 
 def auto_restart_rerun(pkgs, timeout):
@@ -19,13 +35,24 @@ def auto_restart_rerun(pkgs, timeout):
     Jupyter-specific implementation of `auto_restart_rerun`.
 
     Asks the notebook front-end to restart the kernel and rerun the
-    cells up to and including the running one (a JavaScript output that
-    calls `JS_FUNCTIONS.jupyter.restartRunCellsAbove`, which needs the
-    classic Notebook's `Jupyter.notebook` object), then waits up to
-    `timeout` seconds for the restart. Called by
+    cells up to and including the running one, then waits until
+    `timeout` seconds (counted from the call) have passed. Called by
     `davos.core.restart.handle_conflict` when `davos.auto_rerun` is
     `True` and restarting the kernel can resolve an imported-package
     conflict.
+
+    Prints a note saying what was asked (always, even with
+    `davos.suppress_stdout`: it stays in the cell if the cells aren't
+    rerun), then displays a JavaScript output
+    (`JS_FUNCTIONS.jupyter.requestRestart`): in JupyterLab and Notebook
+    7 it runs the notebook's "restart kernel and run up to selected
+    cell" command on this cell (JupyterLab asks first), or, where it
+    can't find that command, restarts the kernel through the Jupyter
+    server's REST API; in the classic Notebook it restarts the kernel
+    and reruns the cells. After `JS_SETTLE` seconds the JavaScript
+    output is replaced by empty text, so a saved notebook doesn't
+    contain it; the JavaScript also refuses to act when it is not run
+    for this live request (a saved output in a reopened notebook).
 
     Parameters
     ----------
@@ -40,55 +67,47 @@ def auto_restart_rerun(pkgs, timeout):
         Only if the kernel was not restarted within `timeout` seconds
         (a restart ends this process). The kernel never restarts itself.
 
-    See Also
-    --------
-    JS_FUNCTIONS.jupyter.restartRunCellsAbove :
-        JavaScript function that restarts kernel and reruns cells above
-
     Notes
     -----
-    1. The message displayed before restarting the kernel can be
-       silenced by setting `davos.suppress_stdout` to `True`.
-    2. The wait keeps this cell, and the cells queued after it, from
-       running while the restart is on its way (a restart is often not
-       instantaneous). It is bounded, so a front-end that can't run the
-       JavaScript, or a restart that is cancelled, never hangs the
-       kernel.
+    The wait keeps this cell, and the cells queued after it, from
+    running while the restart is on its way. It is bounded, so a
+    front-end that can't run the JavaScript, or a restart that is
+    cancelled, never hangs the kernel.
     """
-    msg = (
-        "Restarting kernel and rerunning cells (required to smuggle "
-        f"{', '.join(pkgs)})..."
-    )
-
-    js_full = dedent(f"""
-        {JS_FUNCTIONS.jupyter.restartRunCellsAbove};
-        console.log('restartRunCellsAbove defined');
-
-        console.log(`{msg}`);
-        restartRunCellsAbove();
-    """)
-
-    if not config.suppress_stdout:
-        print(f"\033[0;31;1m{msg}\033[0m")
-
-    # flush output before creating display
-    sys.stdout.flush()
+    start = time.monotonic()
+    # the note first: if the kernel is restarted before JS_SETTLE and the
+    # cells aren't rerun, it is what the cell shows (and what is saved)
+    print(_restart_message(pkgs), flush=True)
     sys.stderr.flush()
-
+    # pylint: disable-next=import-outside-toplevel
+    from davos.core.notebook_path import current_kernel_id
+    call = (
+        f"davosRequestRestart(element, {json.dumps(current_kernel_id())}, "
+        f"{time.time():.3f}, {float(timeout) + _REQUEST_MARGIN:g});"
+    )
+    js_full = '\n'.join((
+        f"{JS_FUNCTIONS.jupyter.restartRunCellsAbove};",
+        f"{JS_FUNCTIONS.jupyter.requestRestart};",
+        call,
+    ))
     # noinspection PyTypeChecker
-    display(Javascript(js_full))
-    time.sleep(timeout)
+    handle = display(Javascript(js_full), display_id=True)
+    time.sleep(max(0.0, min(JS_SETTLE, timeout - (time.monotonic() - start))))
+    handle.update({'text/plain': ''}, raw=True)
+    time.sleep(max(0.0, timeout - (time.monotonic() - start)))
 
 
 def prompt_restart_rerun_buttons(pkgs):
     """
     Jupyter-specific implementation of `prompt_restart_rerun_buttons`.
 
-    Displays a button (via `JS_FUNCTIONS.jupyter.displayButtonPrompt`)
-    that restarts the kernel and reruns the cells up to the current
-    one, for a restart that can resolve an imported-package conflict
-    with `pkgs`. Never blocks: the conflict error is raised right after
-    (its note says how to restart by hand).
+    In the classic Notebook, displays a "Restart Kernel and Rerun
+    Cells" button (via `JS_FUNCTIONS.jupyter.displayButtonPrompt`) that
+    restarts the kernel and reruns the cells up to the current one, for
+    a restart that can resolve an imported-package conflict with
+    `pkgs`. JupyterLab and Notebook 7 show no button (the conflict
+    error's note says how to restart). Never blocks: the conflict error
+    is raised right after.
 
     Parameters
     ----------
@@ -100,25 +119,18 @@ def prompt_restart_rerun_buttons(pkgs):
     JS_FUNCTIONS.jupyter.displayButtonPrompt :
         JavaScript function that displays buttons.
     """
-    # noinspection JSUnusedLocalSymbols,JSUnresolvedFunction
-    button_args = dedent("""
-        const buttonArgs = [
-            {
-                text: 'Restart Kernel and Rerun Cells',
-                onClick: () => {restartRunCellsAbove();},
-            },
-        ]
-    """)
     display_button_prompt_full = dedent(f"""
-        {JS_FUNCTIONS.jupyter.restartRunCellsAbove};
-        console.log('restartRunCellsAbove defined');
-
-        {JS_FUNCTIONS.jupyter.displayButtonPrompt};
-        console.log('displayButtonPrompt defined');
-
-        {button_args};
-        console.warn(`davos: restart the kernel to replace {', '.join(pkgs)}`);
-        displayButtonPrompt(buttonArgs, false);
+        if (typeof Jupyter !== 'undefined' && Jupyter.notebook) {{
+            {JS_FUNCTIONS.jupyter.restartRunCellsAbove};
+            {JS_FUNCTIONS.jupyter.displayButtonPrompt};
+            console.warn({json.dumps('davos: restart the kernel to replace ' + ', '.join(pkgs))});
+            displayButtonPrompt([
+                {{
+                    text: 'Restart Kernel and Rerun Cells',
+                    onClick: () => {{restartRunCellsAbove();}},
+                }},
+            ]);
+        }}
     """)
 
     # flush output before creating button display

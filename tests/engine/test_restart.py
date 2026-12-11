@@ -35,7 +35,7 @@ LOOP_NOTE = (
     "Change that cell, then restart the kernel and run the cells again."
 )
 # what Jupyter's auto_restart_rerun prints just before it waits
-WAITING = "Restarting kernel and rerunning cells"
+WAITING = "davos asked the notebook to restart the kernel and rerun the cells"
 
 
 def timeout_note(timeout: float) -> str:

@@ -1642,7 +1642,18 @@ def use_default_project():
     "python-shell".
     """
     proj_name = default_project_name()
-    project = Project(proj_name)
+    try:
+        project = Project(proj_name)
+    except DavosProjectError as e:
+        # e.g. a JupyterLab console: jupyter_server names its kernel's
+        # session "<cwd>/Console 1", which is no notebook or script path;
+        # `import davos` must not raise
+        warn_safely(
+            f"The default project name {proj_name!r} is not a valid project "
+            f"name ({e}). Falling back to generic default project",
+            category=UserWarning
+        )
+        project = Project("davos-fallback")
     if isinstance(project, AbstractProject):
         # the notebook/script the environment points to does not exist
         # (e.g., a stale JPY_SESSION_NAME); `import davos` must not raise

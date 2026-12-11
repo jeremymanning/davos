@@ -97,6 +97,53 @@ jobs:
       - name: Run tests
         run: pytest tests/ -v
 
+  browser:
+    # davos's kernel restart in real front-ends (tests/browser): real Jupyter
+    # servers and Playwright's Chromium. The JupyterLab / Notebook 7 restart
+    # finds JupyterLab's command registry through React internals, so the
+    # legs cover the oldest supported releases, the newest releases, and
+    # (canary) the newest pre-releases: a JupyterLab change that breaks the
+    # lookup fails here before users meet it. nbclassic in every leg.
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {jupyter: oldest, python: "3.11"}
+          - {jupyter: newest, python: "3.13"}
+          - {jupyter: canary, python: "3.13"}
+    name: browser (${{ matrix.jupyter }} JupyterLab/Notebook, py${{ matrix.python }})
+    env:
+      JUPYTER_LEG: ${{ matrix.jupyter }}
+      DAVOS_REQUIRE_TOOLS: uv,jupyter-servers,chromium
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Install davos, the test dependencies and the Jupyter front-ends
+        # The CI runner's own Python is the throwaway environment (--system).
+        run: |
+          case "$JUPYTER_LEG" in
+            oldest)
+              uv pip install --system -e ".[tests]" "jupyterlab==4.0.*" "notebook==7.0.*" nbclassic "playwright>=1.65" ;;
+            newest)
+              uv pip install --system -e ".[tests,notebook-tests]"
+              uv pip install --system --upgrade jupyterlab notebook nbclassic ;;
+            canary)
+              uv pip install --system -e ".[tests,notebook-tests]"
+              uv pip install --system --prerelease=allow --upgrade-package jupyterlab --upgrade-package notebook --upgrade-package nbclassic jupyterlab notebook nbclassic ;;
+          esac
+      - name: Show the front-end versions
+        run: python -c 'import jupyterlab, notebook, nbclassic, jupyter_server, playwright.sync_api; from importlib.metadata import version; print("jupyterlab", jupyterlab.__version__, "notebook", notebook.__version__, "nbclassic", nbclassic.__version__, "jupyter_server", jupyter_server.__version__, "playwright", version("playwright"))'
+      - name: Install Chromium for Playwright
+        run: python -m playwright install --with-deps chromium
+      - name: Run the browser tests
+        run: pytest tests/browser -v
+
   colab-like:
     # The notebooks and the test suite in a Colab-like kernel: Colab's
     # published pip freeze (tests/colab/colab-pins.txt) and Python, and

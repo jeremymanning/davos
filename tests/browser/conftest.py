@@ -1,0 +1,393 @@
+"""Real Jupyter front-ends in a real browser: fixtures and helpers for tests/browser.
+
+Each test gets its own Jupyter server (`start_jupyter_server`: isolated
+Jupyter dirs, `sys.executable -m <app>`) with `DAVOS_HOME` in the test's
+tmp dir, and its own Playwright Chromium page. `notebook_page(app, cells)`
+writes `nb.ipynb` (with a python3 `kernelspec`: without one JupyterLab
+opens a blocking "Select Kernel" dialog), signs it with `jupyter trust`
+using the server's isolated dirs (`trusted=True`), opens it in JupyterLab
+("lab"), Notebook 7 ("notebook") or the classic Notebook ("nbclassic"),
+and waits until its kernel is idle.
+
+Helpers take the page (and, in JupyterLab, `notebook=<file name>` to pick
+one of several open notebooks); cell texts are read with `textContent`, so
+a notebook in a hidden tab can be read too.
+
+Chromium comes from `python -m playwright install chromium` (set
+`PLAYWRIGHT_BROWSERS_PATH` to where it was installed); without it the
+tests skip, or fail when `DAVOS_REQUIRE_TOOLS` names `chromium`.
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+import weakref
+from urllib.parse import urlsplit
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from engine.helpers import ServerHandle, _api, make_notebook, require_or_skip, start_jupyter_server
+
+APPS = ("lab", "notebook", "nbclassic")
+# the dialog JupyterLab / Notebook 7 show (Restart Kernel?), and a classic Notebook modal
+DIALOG = ".jp-Dialog, .modal.in"
+
+
+@dataclass
+class PageInfo:
+    app: str
+    server: ServerHandle
+    root: Path
+    console: list[str] = field(default_factory=list)
+    # "<METHOD> <path> <status>" of every request to a kernel's restart endpoint
+    restarts: list[str] = field(default_factory=list)
+
+
+_PAGES: weakref.WeakKeyDictionary[Any, PageInfo] = weakref.WeakKeyDictionary()
+
+
+def info(page: Any) -> PageInfo:
+    return _PAGES[page]
+
+
+def restart_requests(page: Any) -> list[str]:
+    """The page's requests to a kernel's restart endpoint so far, as "<METHOD> <path> <status>".
+
+    Playwright delivers page events only during a Playwright call, so this makes one first.
+    """
+    page.wait_for_timeout(1)
+    return list(info(page).restarts)
+
+
+def page_log(page: Any) -> str:
+    """The page's console messages and restart requests (for assertion messages)."""
+    i = info(page)
+    return "restart requests: {}\nconsole:\n{}".format(i.restarts, "\n".join(i.console[-60:]))
+
+
+@pytest.fixture(scope="session")
+def browser() -> Iterator[Any]:
+    """A Playwright Chromium browser for the whole session."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        require_or_skip("chromium", "Playwright is not installed (pip install '.[notebook-tests]')")
+    manager = sync_playwright().start()
+    try:
+        try:
+            chromium = manager.chromium.launch()
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            require_or_skip("chromium", f"Playwright's Chromium could not be launched ({str(e).splitlines()[0]})")
+        try:
+            yield chromium
+        finally:
+            chromium.close()
+    finally:
+        manager.stop()
+
+
+def _write_notebook(path: Path, cells: Sequence[str]) -> None:
+    make_notebook(path, cells)
+    nb = json.loads(path.read_text())
+    nb["metadata"]["kernelspec"] = {"name": "python3", "display_name": "Python 3 (ipykernel)", "language": "python"}
+    path.write_text(json.dumps(nb, indent=1))
+
+
+def _jupyter_dirs_env(root: Path) -> dict[str, str]:
+    """The isolated Jupyter dirs `start_jupyter_server` gives the server serving `root`."""
+    base = root.parent
+    return {
+        "JUPYTER_CONFIG_DIR": str(base / "jupyter-config"),
+        "JUPYTER_DATA_DIR": str(base / "jupyter-data"),
+        "JUPYTER_RUNTIME_DIR": str(base / "runtime"),
+    }
+
+
+def _sign(path: Path, root: Path) -> None:
+    env = {k: v for k, v in os.environ.items() if k not in ("JUPYTER_PATH", "JUPYTER_CONFIG_PATH")}
+    env |= _jupyter_dirs_env(root)
+    proc = subprocess.run(
+        [sys.executable, "-m", "jupyter", "trust", str(path)], env=env, capture_output=True, text=True, timeout=120
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def _quiet_lab_settings(root: Path) -> None:
+    """Turn off JupyterLab's news notification (a toast that can cover cells) in the server's isolated settings."""
+    path = root.parent / "lab-settings" / "@jupyterlab" / "apputils-extension" / "notification.jupyterlab-settings"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"fetchNews": "false", "checkForUpdates": False}))
+
+
+def wait_for(predicate: Callable[[], object], timeout: float, interval: float = 0.25, message: Callable[[], str] | str = "") -> Any:
+    """Poll `predicate` until it returns something truthy (returned); fail after `timeout` seconds."""
+    deadline = time.monotonic() + timeout
+    while True:
+        value = predicate()
+        if value:
+            return value
+        if time.monotonic() > deadline:
+            pytest.fail(f"timed out after {timeout} s waiting for {getattr(predicate, '__name__', predicate)}: "
+                        f"{message() if callable(message) else message}")
+        time.sleep(interval)
+
+
+def _kernel_state(server: ServerHandle, name: str) -> str | None:
+    for session in _api(server, "GET", "api/sessions"):
+        if session.get("path") == name or session.get("notebook", {}).get("path") == name:
+            return str(session["kernel"]["execution_state"])
+    return None
+
+
+def kernel_id(page: Any, notebook: str = "nb.ipynb") -> str:
+    for session in _api(info(page).server, "GET", "api/sessions"):
+        if session.get("path") == notebook:
+            return str(session["kernel"]["id"])
+    raise AssertionError(f"no session for {notebook}")
+
+
+def _wait_ready(page: Any, name: str) -> None:
+    i = info(page)
+    cells = ".jp-Notebook .jp-Cell" if i.app != "nbclassic" else "#notebook .cell"
+    page.wait_for_selector(cells, state="attached", timeout=120_000)
+    wait_for(lambda: _kernel_state(i.server, name) == "idle", 120, message=lambda: page_log(page))
+    # the page connects to the kernel after the server reports it idle
+    time.sleep(1.5)
+
+
+def open_notebook(page: Any, name: str, cells: Sequence[str]) -> None:
+    """Write `name` next to the page's notebook and open it too (JupyterLab: from the file browser)."""
+    i = info(page)
+    assert i.app == "lab", "only JupyterLab shows several notebooks in one page"
+    _write_notebook(i.root / name, cells)
+    _sign(i.root / name, i.root)
+    page.locator("[title='Refresh the file browser'], [data-command='filebrowser:refresh']").first.click()
+    page.locator(".jp-DirListing-itemText", has_text=name).first.dblclick()
+    wait_for(lambda: _panel_id(page, name), 60)
+    _wait_ready(page, name)
+
+
+@pytest.fixture
+def notebook_page(browser: Any, tmp_path: Path) -> Iterator[Callable[..., Any]]:
+    """`notebook_page(app, cells, *, name="nb.ipynb", trusted=True, base_url="/", env=None, test_options=None) -> Page`.
+
+    `test_options` (a dict) is set as `window.__davos_test_options__` before
+    the page's scripts run: davos's test-only switches (`{"skipRegistry":
+    True}`: the restart JS skips JupyterLab's command registry and uses its
+    REST fallback). davos never sets it.
+    """
+    assert importlib.util.find_spec("termcolor") is None, (
+        "termcolor must not be installed in the test environment: the tests smuggle it into Projects"
+    )
+    stack = contextlib.ExitStack()
+
+    def _open(
+        app: str,
+        cells: Sequence[str],
+        *,
+        name: str = "nb.ipynb",
+        trusted: bool = True,
+        base_url: str = "/",
+        env: Mapping[str, str] | None = None,
+        test_options: Mapping[str, object] | None = None,
+    ) -> Any:
+        assert app in APPS, app
+        root = tmp_path / "root"
+        root.mkdir(parents=True, exist_ok=True)
+        _write_notebook(root / name, cells)
+        if trusted:
+            _sign(root / name, root)
+        _quiet_lab_settings(root)
+        server_env = {"DAVOS_HOME": str(tmp_path / "davos-home"), **(env or {})}
+        server = stack.enter_context(start_jupyter_server(app, root, server_env, base_url=base_url))
+        context = browser.new_context(viewport={"width": 1400, "height": 1000})
+        stack.callback(context.close)
+        if test_options is not None:
+            context.add_init_script(f"window.__davos_test_options__ = {json.dumps(dict(test_options))};")
+        page = context.new_page()
+        page_info = PageInfo(app=app, server=server, root=root)
+        _PAGES[page] = page_info
+        page.on("console", lambda m: page_info.console.append(f"{m.type}: {m.text}"[:500]))
+        page.on("dialog", lambda d: d.accept())  # e.g. "leave page?" on reload
+        page.on(
+            "response",
+            lambda r: page_info.restarts.append(f"{r.request.method} {urlsplit(r.url).path} {r.status}")
+            if re.search(r"/api/kernels/[^/]+/restart", r.url) else None,
+        )
+        path = {
+            "lab": f"lab/workspaces/{uuid.uuid4().hex[:12]}/tree/{name}?reset&",
+            "notebook": f"notebooks/{name}?",
+            "nbclassic": f"nbclassic/notebooks/{name}?",
+        }[app]
+        page.goto(f"{server.url}{path}token={server.token}")
+        _wait_ready(page, name)
+        return page
+
+    try:
+        yield _open
+    finally:
+        stack.close()
+
+
+# --- reading and driving a notebook ------------------------------------------------------------
+
+
+def _panel_id(page: Any, notebook: str) -> str | None:
+    """The DOM id of the JupyterLab notebook panel showing `notebook` (from its tab)."""
+    return page.evaluate(
+        """(name) => {
+            for (const tab of document.querySelectorAll('.lm-TabBar-tab')) {
+                const label = tab.querySelector('.lm-TabBar-tabLabel');
+                const id = tab.getAttribute('data-id');
+                if (label && label.textContent.trim() === name && id && document.getElementById(id)
+                    && document.getElementById(id).classList.contains('jp-NotebookPanel')) return id;
+            }
+            return null;
+        }""",
+        notebook,
+    )
+
+
+def _scope(page: Any, notebook: str | None) -> str:
+    """CSS selector of the notebook's cell container."""
+    i = info(page)
+    if i.app == "nbclassic":
+        return "#notebook"
+    if notebook is None:
+        return ".jp-NotebookPanel"
+    panel = _panel_id(page, notebook)
+    assert panel, f"{notebook} is not open"
+    return f"#{panel}"
+
+
+def _cells(page: Any, notebook: str | None) -> str:
+    return f"{_scope(page, notebook)} " + ("#notebook-container > .cell" if info(page).app == "nbclassic" else ".jp-Notebook .jp-Cell")
+
+
+def _cell(page: Any, i: int, notebook: str | None) -> Any:
+    return page.locator(_cells(page, notebook)).nth(i)
+
+
+def _prompt_selector(page: Any) -> str:
+    return ".input_prompt" if info(page).app == "nbclassic" else ".jp-InputArea-prompt"
+
+
+def prompts(page: Any, notebook: str | None = None) -> list[str]:
+    """Each cell's input prompt, e.g. "[3]:" ("In [3]:" in classic)."""
+    return page.evaluate(
+        "([cells, sel]) => Array.from(document.querySelectorAll(cells)).map(c => (c.querySelector(sel) || {textContent: ''}).textContent.trim())",
+        [_cells(page, notebook), _prompt_selector(page)],
+    )
+
+
+def cell_outputs(page: Any, notebook: str | None = None) -> list[str]:
+    """Each cell's output text."""
+    out = ".output_wrapper" if info(page).app == "nbclassic" else ".jp-Cell-outputWrapper"
+    return page.evaluate(
+        "([cells, sel]) => Array.from(document.querySelectorAll(cells)).map(c => (c.querySelector(sel) || {textContent: ''}).textContent.trim())",
+        [_cells(page, notebook), out],
+    )
+
+
+def run_cell(page: Any, i: int, key: str = "Shift+Enter", wait: bool = True, notebook: str | None = None, timeout: float = 180) -> None:
+    """Select cell `i` (click its prompt) and press `key`; with `wait`, until it has run."""
+    cell = _cell(page, i, notebook)
+    prompt = cell.locator(_prompt_selector(page)).first
+    # the prompt shows "[*]" while the cell runs: record that it did, even if briefly
+    prompt.evaluate(
+        """(el) => {
+            el.__davosSawBusy = false;
+            if (el.__davosObserver) el.__davosObserver.disconnect();
+            el.__davosObserver = new MutationObserver(() => { if (el.textContent.includes('*')) el.__davosSawBusy = true; });
+            el.__davosObserver.observe(el, {childList: true, characterData: true, subtree: true});
+        }"""
+    )
+    prompt.click()
+    page.keyboard.press(key)
+    if not wait:
+        return
+
+    def ran() -> bool:
+        text = prompt.text_content() or ""
+        return bool(prompt.evaluate("(el) => el.__davosSawBusy")) and "*" not in text and re.search(r"\[\d+\]", text) is not None
+
+    wait_for(ran, timeout, message=lambda: f"cell {i}: prompts {prompts(page, notebook)}, outputs {cell_outputs(page, notebook)}\n{page_log(page)}")
+
+
+def select_cell(page: Any, i: int, notebook: str | None = None) -> None:
+    """Click cell `i`'s prompt (selects it)."""
+    _cell(page, i, notebook).locator(_prompt_selector(page)).first.click()
+
+
+def edit_cell(page: Any, i: int, source: str, notebook: str | None = None) -> None:
+    """Replace cell `i`'s source with `source` (select all in its editor, then insert the text)."""
+    cell = _cell(page, i, notebook)
+    editor = cell.locator(".CodeMirror" if info(page).app == "nbclassic" else ".cm-content").first
+    editor.click()
+    page.keyboard.press("ControlOrMeta+a")
+    page.keyboard.insert_text(source)
+    page.keyboard.press("Escape")
+
+
+def save(page: Any, name: str = "nb.ipynb", contains: str | None = None) -> dict[str, Any]:
+    """Save the notebook with the keyboard shortcut; return the saved file's JSON (once it contains `contains`)."""
+    path = info(page).root / name
+    before = path.stat().st_mtime_ns
+    page.keyboard.press("ControlOrMeta+s")
+
+    def saved() -> dict[str, Any] | None:
+        if path.stat().st_mtime_ns == before:
+            return None
+        text = path.read_text()
+        return json.loads(text) if contains is None or contains in text else None
+
+    return wait_for(saved, 30)
+
+
+def accept_restart_dialog(page: Any, timeout: float) -> str:
+    """Wait for JupyterLab's restart dialog, click its accept button; return the dialog's text."""
+    dialog = page.locator(".jp-Dialog")
+    try:
+        dialog.first.wait_for(state="visible", timeout=timeout * 1000)
+    except Exception:  # pylint: disable=broad-exception-caught
+        pytest.fail(f"no dialog within {timeout} s; outputs {cell_outputs(page)}\n{page_log(page)}")
+    text = dialog.first.inner_text()
+    dialog.first.locator(".jp-mod-accept").first.click()
+    dialog.first.wait_for(state="detached", timeout=10_000)
+    return text
+
+
+def reject_restart_dialog(page: Any, timeout: float) -> str:
+    """Wait for JupyterLab's restart dialog, click Cancel; return the dialog's text."""
+    dialog = page.locator(".jp-Dialog")
+    dialog.first.wait_for(state="visible", timeout=timeout * 1000)
+    text = dialog.first.inner_text()
+    dialog.first.locator(".jp-mod-reject").first.click()
+    dialog.first.wait_for(state="detached", timeout=10_000)
+    return text
+
+
+def assert_no_dialog(page: Any, seconds: float) -> None:
+    """Fail if a dialog appears within `seconds`."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        dialogs = page.locator(DIALOG)
+        if dialogs.count() and dialogs.first.is_visible():
+            pytest.fail(f"unexpected dialog: {dialogs.first.inner_text()!r}\n{page_log(page)}")
+        time.sleep(0.25)
+
+
+def wait_idle(page: Any, notebook: str = "nb.ipynb", timeout: float = 120) -> None:
+    """Wait until the notebook's kernel is idle (server's view)."""
+    wait_for(lambda: _kernel_state(info(page).server, notebook) == "idle", timeout, message=lambda: page_log(page))

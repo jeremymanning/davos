@@ -303,6 +303,7 @@ def start_jupyter_server(
     # pre-commit secrets check matches the name followed by ":" or "="
     password
     : str | None = None,
+    base_url: str = "/",
 ) -> Iterator[ServerHandle]:
     """Run a real Jupyter server (`<app>` with this interpreter) serving `root`; stop it (and its kernels) on exit.
 
@@ -315,8 +316,10 @@ def start_jupyter_server(
     fresh random token; `None` or "" means no token (authentication off
     unless a password is given). A `password` (keyword) is hashed into the
     `PasswordIdentityProvider` and the token is empty: a password-only server.
-    The server counts as ready when `GET /api/status` gets any HTTP reply
-    (an unauthenticated request gets 403).
+    The server counts as ready when `GET <base_url>api/status` gets any HTTP
+    reply (an unauthenticated request gets 403). `base_url` (keyword; starts
+    and ends with "/") is the server's `ServerApp.base_url`, as JupyterHub
+    sets it (e.g. "/jh/user/"); `ServerHandle.url` includes it.
     """
     from jupyter_server.auth import passwd
 
@@ -333,6 +336,10 @@ def start_jupyter_server(
         sys.executable, "-m", module, "--no-browser", f"--port={port}", "--ServerApp.port_retries=0",
         f"--IdentityProvider.token={token}", f"--ServerApp.root_dir={root}",
     ]
+    if not (base_url.startswith("/") and base_url.endswith("/")):
+        raise ValueError(f"base_url must start and end with '/': {base_url!r}")
+    if base_url != "/":
+        cmd.append(f"--ServerApp.base_url={base_url}")
     if password is not None:
         cmd += ["--PasswordIdentityProvider.hashed_password", passwd(password)]
     full_env = {k: v for k, v in os.environ.items() if k not in _USER_JUPYTER_VARS}
@@ -347,7 +354,7 @@ def start_jupyter_server(
     log_path = base / f"server-{app}-{port}.log"
     with open(log_path, "wb") as log:
         proc = subprocess.Popen(cmd, env=full_env, stdout=log, stderr=subprocess.STDOUT, cwd=root)
-    server = ServerHandle(url=f"http://localhost:{port}/", token=token, runtime_dir=runtime_dir, pid=proc.pid)
+    server = ServerHandle(url=f"http://localhost:{port}{base_url}", token=token, runtime_dir=runtime_dir, pid=proc.pid)
 
     def log_tail() -> str:
         text = log_path.read_text(errors="replace")[-3000:]
@@ -361,7 +368,7 @@ def start_jupyter_server(
             if time.monotonic() > deadline:
                 raise RuntimeError(f"jupyter {app} did not answer within 120 s:\n{log_tail()}")
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}{base_url}api/status", timeout=2):
                     break
             except urllib.error.HTTPError:
                 break  # any HTTP reply (403 without a token) means the server is up

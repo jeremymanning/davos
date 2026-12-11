@@ -5,7 +5,8 @@ A notebook's default davos Project is named for the notebook's absolute
 path. The kernel doesn't know that path for certain, so
 `get_notebook_path()` asks, in order:
     1. the `JPY_SESSION_NAME` environment variable, which Jupyter
-       Server >= 2 sets in the kernels it starts;
+       Server >= 2 sets in the kernels it starts (unless it names a
+       directory: nbclassic's sessions have no file name);
     2. (Colab, instead of 3 and 4) the notebook's *name*, from
        `colab_notebook_name()`: the Colab runtime's Jupyter server
        session for this kernel, else Colab's front-end;
@@ -612,9 +613,14 @@ def _lookup():
     """One lookup: `(True, path)` or `(False, message)`."""
     deadline = time.monotonic() + LOOKUP_BUDGET
     session_name = os.environ.get('JPY_SESSION_NAME')
-    if session_name:
+    if session_name and not session_name.endswith(('/', os.sep)):
         return True, _from_session_name(session_name)
-    tried = ['JPY_SESSION_NAME (not set)']
+    if session_name:
+        # a session opened without a file name (nbclassic sends an empty
+        # one): jupyter_server sets `<kernel cwd>/`, which names no notebook
+        tried = ['JPY_SESSION_NAME (names a directory, not a notebook)']
+    else:
+        tried = ['JPY_SESSION_NAME (not set)']
 
     kernel_id = current_kernel_id()
     if config.environment == 'Colaboratory':
