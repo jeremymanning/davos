@@ -35,7 +35,10 @@ after `import davos`). If the rerun cells recreate the same conflicts
 another restart, and says so; a different change of the same package
 gets a restart as usual. A marker written by the reading process itself
 is no sign of a restart (e.g. the user stopped the wait), so it is
-dropped.
+dropped; a process is recognized by a random token, not its pid (a
+restarted kernel can get the old pid, e.g. in a fresh container). The
+loop note is given once per restart: after it, the same conflict gets a
+restart request again (e.g. once the cell above is fixed).
 """
 
 from __future__ import annotations
@@ -45,6 +48,8 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import sys
 import time
 import warnings
 from collections.abc import Iterable
@@ -68,7 +73,8 @@ __all__ = [
 # the marker's name where there is no kernel id; with one, it is
 # `.davos-restart-<kernel id>.json`. Either is in the active Project's
 # folder: {"conflicts": [[<dist>, <new version or null>], ...],
-# "pid": <the writing process>, "time": <epoch seconds>}
+# "pid": <the writing process>, "token": <the writing process's token>,
+# "time": <epoch seconds>}
 RESTART_MARKER: Final = ".davos-restart.json"
 _MARKER_PREFIX: Final = ".davos-restart-"
 _MARKER_GLOB: Final = ".davos-restart-*.json"
@@ -78,8 +84,10 @@ _KERNEL_ID_RE: Final = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 _LOOP_NOTE: Final = (
     "Restarting the kernel did not resolve this conflict: a cell above imports the old "
-    "version again."
+    "version again. Change that cell, then restart the kernel and run the cells again."
 )
+# identifies this process in the markers it writes
+_PROCESS_TOKEN: Final = secrets.token_hex(16)
 
 # the conflicts (distribution, new version) of the restart davos asked
 # for before this kernel session started (read from restart markers)
@@ -166,16 +174,26 @@ def _marker_path() -> Path | None:
     return None if project is None else project.project_dir / _marker_name()
 
 
+def _warn(message: str) -> None:
+    """
+    Warn with `message` (a RuntimeWarning). It can't raise, even when
+    warnings are errors (`-W error`): then the message goes to stderr.
+    """
+    try:
+        warnings.warn(message, category=RuntimeWarning, stacklevel=3)
+    except Exception:  # pylint: disable=broad-exception-caught
+        with contextlib.suppress(Exception):
+            print(f"RuntimeWarning: {message}", file=sys.stderr)
+
+
 def _warn_once_marker(path: Path, error: BaseException) -> None:
     global _warned_marker  # pylint: disable=global-statement
     if _warned_marker:
         return
     _warned_marker = True
-    warnings.warn(
+    _warn(
         f"davos ignored an unusable restart marker {path.name} in its Project folder "
-        f"({type(error).__name__}: {error}).",
-        category=RuntimeWarning,
-        stacklevel=2,
+        f"({type(error).__name__}: {error})."
     )
 
 
@@ -195,12 +213,12 @@ def _read_marker(path: Path) -> set[tuple[str, str | None]]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("not a JSON object")
-    conflicts, when, pid = data.get("conflicts"), data.get("time"), data.get("pid")
+    conflicts, when, token = data.get("conflicts"), data.get("time"), data.get("token")
     if isinstance(when, bool) or not isinstance(when, (int, float)):
         raise ValueError("no time")
     if not abs(time.time() - float(when)) <= _MARKER_MAX_AGE:
         return set()
-    if pid == os.getpid():
+    if token == _PROCESS_TOKEN:
         # this process wrote it: no restart happened since
         return set()
     if not isinstance(conflicts, list):
@@ -263,6 +281,11 @@ def consume_restart_marker() -> None:
         return
 
 
+def _forget(keys: set[tuple[str, str | None]]) -> None:
+    global _restarted_for  # pylint: disable=global-statement
+    _restarted_for = _restarted_for - keys
+
+
 def _write_marker(keys: set[tuple[str, str | None]]) -> Path | None:
     """
     Write this kernel's restart marker for the conflicts `keys`; its
@@ -273,7 +296,12 @@ def _write_marker(keys: set[tuple[str, str | None]]) -> Path | None:
     if path is None:
         return None
     data = json.dumps(
-        {"conflicts": sorted(map(list, keys), key=str), "pid": os.getpid(), "time": time.time()}
+        {
+            "conflicts": sorted(map(list, keys), key=str),
+            "pid": os.getpid(),
+            "token": _PROCESS_TOKEN,
+            "time": time.time(),
+        }
     )
     try:
         if path.parent.is_symlink():
@@ -283,11 +311,9 @@ def _write_marker(keys: set[tuple[str, str | None]]) -> Path | None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(data)
     except OSError as e:
-        warnings.warn(
+        _warn(
             f"davos could not write its restart marker in its Project folder "
-            f"({type(e).__name__}: {e}), so it did not ask the notebook to restart the kernel.",
-            category=RuntimeWarning,
-            stacklevel=2,
+            f"({type(e).__name__}: {e}), so it did not ask the notebook to restart the kernel."
         )
         return None
     return path
@@ -307,6 +333,9 @@ def _restart_note(error: ImportedPackageConflictError) -> str | None:
     # a marker can also be in a Project activated after `import davos`
     consume_restart_marker()
     if keys <= _restarted_for:
+        # once per restart: a rerun of this cell (e.g. after the cell
+        # above is fixed) gets a restart request again
+        _forget(keys)
         return _LOOP_NOTE
     dists = sorted({dist for dist, _ in keys})
     if config.environment == "Colaboratory":
@@ -348,7 +377,7 @@ def handle_conflict(error: ImportedPackageConflictError) -> None:
     In order: plain Python, or a conflicting package imported before
     davos -> nothing. VS Code / PyCharm -> a note on restarting by hand.
     The same conflicts again after a restart davos asked for -> a note
-    that restarting didn't resolve them. Colab -> Colab's restart button
+    that restarting didn't resolve them (once per restart). Colab -> Colab's restart button
     and a note. An IPython shell without a kernel -> a note. Jupyter
     with `auto_rerun` and a Project -> write the restart marker, ask the
     notebook to restart the kernel and rerun the cells, wait up to
@@ -361,11 +390,9 @@ def handle_conflict(error: ImportedPackageConflictError) -> None:
         note = _restart_note(error)
     except Exception as e:  # pylint: disable=broad-exception-caught
         # the conflict error itself must reach the user
-        warnings.warn(
+        _warn(
             f"davos could not offer a kernel restart for this conflict "
-            f"({type(e).__name__}: {e}).",
-            category=RuntimeWarning,
-            stacklevel=2,
+            f"({type(e).__name__}: {e})."
         )
         note = None
     if note is not None:

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import secrets
 import shutil
 import subprocess
 import time
@@ -29,7 +30,10 @@ from .helpers import _run_cells, ipython_script, require_or_skip, run_in_kernel
 
 MARKER_GLOB = ".davos-restart*.json"
 MANUAL_NOTE = "Restart the kernel, then run the cells again."
-LOOP_NOTE = "Restarting the kernel did not resolve this conflict: a cell above imports the old version again."
+LOOP_NOTE = (
+    "Restarting the kernel did not resolve this conflict: a cell above imports the old version again. "
+    "Change that cell, then restart the kernel and run the cells again."
+)
 # what Jupyter's auto_restart_rerun prints just before it waits
 WAITING = "Restarting kernel and rerunning cells"
 
@@ -200,6 +204,36 @@ def test_restart_marker_stops_a_second_restart(nb_env, kernels):  # Review Focus
     assert markers(project_dir) == []
 
 
+def test_loop_note_is_given_once_per_restart(nb_env, kernels):  # Task 6 re-review (fix round 2, item 4)
+    """After the loop note, the same conflict (e.g. once the cell above is fixed) gets a restart request again."""
+    kernels.append(k := Kernel(nb_env))
+    project_dir = restart_during_wait(k)
+    res = last_json(k.run(conflict_cells("davos.auto_rerun = True; davos.restart_timeout = 120")))
+    assert res["notes"] == [LOOP_NOTE], res
+    res = last_json(k.run(["davos.restart_timeout = 2", conflict_cell()]))
+    assert res["notes"] == [timeout_note(2)], res
+    assert markers(project_dir) == []
+
+
+def test_marker_of_another_process_with_the_same_pid_counts(nb_env, kernels):  # fix round 2, item 1
+    """
+    A restarted kernel can get the old kernel's pid (e.g. a fresh container):
+    a marker from another process is a restart even when its pid is this one.
+    """
+    kernels.append(k := Kernel(nb_env))
+    project_dir = Path(k.run([first_cell("davos.auto_rerun = True; davos.restart_timeout = 30")]).splitlines()[-1])
+    pid = int(k.run(["import os; print(os.getpid())"]).splitlines()[-1])
+    k.run([SMUGGLE_240])
+    # what the previous kernel process (same pid, its own token) wrote before the restart
+    (project_dir / k.marker_name).write_text(json.dumps({
+        "conflicts": [["termcolor", "2.3.0"]], "pid": pid, "token": secrets.token_hex(16), "time": time.time(),
+    }))
+    res = last_json(k.run([conflict_cell()]))
+    assert res["notes"] == [LOOP_NOTE], res
+    assert res["elapsed"] < NO_WAIT, res
+    assert markers(project_dir) == []
+
+
 def test_loop_guard_keys_on_the_version_restarted_for(nb_env, kernels):  # Task 6 review I2
     """After a restart for 2.4.0 -> 2.3.0, a later change 2.3.0 -> 2.2.0 gets a restart as usual."""
     kernels.append(k := Kernel(nb_env))
@@ -353,6 +387,51 @@ def test_symlinked_project_folder_gets_no_marker(nb_env, kernels, tmp_path):  # 
     assert markers(moved) == []
 
 
+STDOUT_CLOSED = "import io, sys\n_stdout = sys.stdout\nsys.stdout = io.StringIO()\nsys.stdout.close()\n"
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores directory permissions")
+@pytest.mark.parametrize("failure", ["unwritable-folder", "closed-stdout"])
+def test_warnings_as_errors_cannot_replace_the_conflict_error(nb_env, kernels, failure):  # fix round 2, item 2
+    """
+    With warnings as errors, davos's restart warnings go to stderr; the conflict error is raised.
+
+    `-W error::RuntimeWarning` (PYTHONWARNINGS): davos's warnings are
+    RuntimeWarnings, so for davos this is `-W error`; a plain `error` also
+    turns jupyter_client 7.4.9's own DeprecationWarnings (Colab's pin) into
+    errors, and that kernel then dies at startup.
+    """
+    nb_env["PYTHONWARNINGS"] = "error::RuntimeWarning"
+    kernels.append(k := Kernel(nb_env))
+    project_dir = Path(k.run([first_cell("davos.auto_rerun = True; davos.restart_timeout = 30")]).splitlines()[-1])
+    assert k.run(["import sys; print(sys.warnoptions)"]).strip() == "['error::RuntimeWarning']"
+    k.run([SMUGGLE_240])
+    cell = (
+        "try:\n"
+        "    smuggle termcolor  # pip: termcolor==2.3.0\n"
+        "except davos.core.exceptions.ImportedPackageConflictError as e:\n"
+        "    err = e\n"
+    )
+    if failure == "closed-stdout":
+        cell = STDOUT_CLOSED + cell + "sys.stdout = _stdout\n"
+    cell += "print(json.dumps({'type': type(err).__name__, 'notes': getattr(err, '__notes__', [])}))"
+    if failure == "unwritable-folder":
+        project_dir.chmod(0o555)
+    try:
+        out = _run_cells(k.client, [cell], 300, include_stderr=True)
+    finally:
+        project_dir.chmod(0o755)
+    res = json.loads(next(line for line in out.splitlines() if line.startswith("{")))
+    assert res["type"] == "ImportedPackageConflictError", out
+    if failure == "unwritable-folder":
+        assert res["notes"] == [MANUAL_NOTE], out
+        assert "RuntimeWarning: davos could not write its restart marker" in out, out
+    else:
+        assert res["notes"] == [], out
+        assert "RuntimeWarning: davos could not offer a kernel restart for this conflict (ValueError" in out, out
+    assert markers(project_dir) == []
+
+
 def test_restart_failure_is_reported_as_a_warning(nb_env, kernels):  # review M3
     """Something failing inside the restart logic: the conflict error still arrives, a warning names the failure."""
     kernels.append(k := Kernel(nb_env))
@@ -360,7 +439,7 @@ def test_restart_failure_is_reported_as_a_warning(nb_env, kernels):  # review M3
     k.run([SMUGGLE_240])
     # a closed stdout: auto_restart_rerun's message can't be printed
     res = last_json(k.run([conflict_cell(
-        before="import io, sys\n_stdout = sys.stdout\nsys.stdout = io.StringIO()\nsys.stdout.close()\n",
+        before=STDOUT_CLOSED,
         after="sys.stdout = _stdout\n",
     )]))
     assert res["msg"].startswith("termcolor 2.4.0 is already imported"), res
