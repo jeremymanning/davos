@@ -203,6 +203,10 @@ def _parse_assignment(text, assign):
     after_chars = text[assign.end() + match.end('FULL_CMD'):]
     if groups['SEMICOLON_SEP'] is not None:
         after_chars = f'; {parse_line(after_chars.lstrip("; "))}'
+    elif after_chars.strip() and not after_chars.lstrip().startswith('#'):
+        # anything but a comment after the name (`x = smuggle a if b else c`)
+        # isn't the assignment form; `_split_statements()` already cut at `;`
+        return None
     return assign.group('INDENT'), call, after_chars
 
 
