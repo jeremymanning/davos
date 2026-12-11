@@ -413,7 +413,20 @@ def run_in_session_kernel(
     client.load_connection_file(str(connection_file))
     client.start_channels()
     try:
-        client.wait_for_ready(timeout=timeout)
+        while True:
+            try:
+                client.wait_for_ready(timeout=max(1.0, deadline - time.monotonic()))
+                break
+            except RuntimeError:
+                # A kernel still importing (a Colab kernel imports google.colab
+                # and numpy before it starts its heartbeat) can miss heartbeats,
+                # which jupyter_client 7's `wait_for_ready` reports as "Kernel
+                # died before replying to kernel_info". Wait on while the
+                # server still has the kernel (a 404 here raises).
+                if time.monotonic() > deadline:
+                    raise
+                _api(server, "GET", f"api/kernels/{kernel_id}")
+                time.sleep(0.5)
         return _run_cells(client, [code] if isinstance(code, str) else code, timeout, include_stderr)
     finally:
         client.stop_channels()

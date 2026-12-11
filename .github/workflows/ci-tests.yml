@@ -94,6 +94,9 @@ jobs:
         # install into it directly (--system) rather than into a virtualenv.
         run: uv pip install --system -e ".[tests,notebook-tests]" -r tests/kernel-requirements.txt "$IPYTHON_SPEC"
       - name: Run tests
+        env:
+          # tests/colab/make_pins.py reads GitHub's API (60 requests/hour without a token)
+          GITHUB_TOKEN: ${{ github.token }}
         run: pytest tests/ -v
 
   colab-like:
@@ -120,7 +123,12 @@ jobs:
       - name: Read the Colab runtime
         id: runtime
         run: |
-          python3 -c 'import json; r = json.load(open("tests/colab/colab-runtime.json")); print(f"python={r[\"python\"]}\ncolabtools_sha={r[\"colabtools_sha\"]}")' >> "$GITHUB_OUTPUT"
+          python3 - >> "$GITHUB_OUTPUT" <<'EOF'
+          import json
+          runtime = json.load(open("tests/colab/colab-runtime.json"))
+          print("python=" + runtime["python"])
+          print("colabtools_sha=" + runtime["colabtools_sha"])
+          EOF
           echo "IPYTHON_VERSION=$(sed -n 's/^ipython==//p' tests/colab/colab-pins.txt)" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v7
         with:
@@ -158,4 +166,7 @@ jobs:
       - name: Show the kernel stack
         run: python -c 'import IPython, ipykernel, jupyter_client, google.colab._kernel; print("IPython", IPython.__version__, "ipykernel", ipykernel.__version__, "jupyter_client", jupyter_client.__version__)'
       - name: Run tests
+        env:
+          # tests/colab/make_pins.py reads GitHub's API (60 requests/hour without a token)
+          GITHUB_TOKEN: ${{ github.token }}
         run: pytest tests/ -v

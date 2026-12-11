@@ -209,11 +209,12 @@ def test_install_kernel_writes_colab_spec(tmp_path):
 def test_make_pins_reproduces_committed_files(tmp_path):
     """make_pins.py at the committed backend-info commit gives exactly the committed pins (the weekly refresh step)."""
     runtime: dict[str, Any] = json.loads((HERE / "colab-runtime.json").read_text())
-    subprocess.run(
+    proc = subprocess.run(
         [sys.executable, str(HERE / "make_pins.py"), "--ref", runtime["backend_info_sha"], "--out-dir", str(tmp_path)],
-        check=True,
         capture_output=True,
+        text=True,
     )
+    assert proc.returncode == 0, proc.stderr
     assert json.loads((tmp_path / "colab-runtime.json").read_text()) == runtime
     assert (tmp_path / "colab-pins.txt").read_text() == (HERE / "colab-pins.txt").read_text()
     pins = (HERE / "colab-pins.txt").read_text().splitlines()
