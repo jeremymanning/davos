@@ -96,16 +96,17 @@ def test_lookup_skips_dead_and_unauthorized_servers(tmp_path):
         runtime = owner.runtime_dir
         with start_jupyter_server("server", tmp_path / "dead", env) as dead:
             dead_file = runtime / f"jpserver-{dead.pid}.json"
-            dead_info = dead_file.read_text()
-        # the server removed its file on exit; a crash would have left it behind
-        assert not dead_file.exists()
+            assert dead_file.exists()
+            # a crash: the server gets no chance to remove its file
+            os.kill(dead.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+        # (leaving the block reaped the process)
+        assert dead_file.exists()
         with pytest.raises(ProcessLookupError):
             os.kill(dead.pid, 0)
         # a random password, hashed into the server's PasswordIdentityProvider (empty token)
         login = {"password": secrets.token_hex(16)}
         with start_jupyter_server("server", tmp_path / "pw", env, **login) as pw:
             assert pw.token == ""
-            dead_file.write_text(dead_info)
             # newest first: the stale file, then the password-only server, then the owner
             now = time.time()
             os.utime(runtime / f"jpserver-{owner.pid}.json", (now - 20, now - 20))
