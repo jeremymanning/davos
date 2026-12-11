@@ -81,16 +81,46 @@ def test_runner_reports_timeout_once_for_every_test(pytester, monkeypatch):
     assert (pytester.path / "runs.txt").read_text() == "x"
 
 
-def test_required_tool_turns_skip_into_failure(pytester, monkeypatch):
-    # The helpers are loaded by file path: a package named `tests` that some
-    # environments install (seen with IPython 7.34 in CI) shadows `tests.engine`.
+def _helpers_test_file(pytester, call):
+    # The helpers are loaded by file path, not as `tests.engine.helpers`:
+    # IPython 7.34 appends its own `IPython/extensions` directory to sys.path
+    # when it is imported (IPython/__init__.py), and that directory holds a
+    # regular package `tests/` that wins over this repository's namespace
+    # package `tests` (verified; IPython 8 and later do not do this).
+    helpers = REPO / "tests" / "engine" / "helpers.py"
     pytester.makepyfile(
         "import importlib.util\n"
-        f"spec = importlib.util.spec_from_file_location('davos_engine_helpers', {str(REPO / 'tests' / 'engine' / 'helpers.py')!r})\n"
+        f"spec = importlib.util.spec_from_file_location('davos_engine_helpers', {str(helpers)!r})\n"
         "helpers = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(helpers)\n"
-        "def test_x():\n    helpers.require_or_skip('nosuchtool', 'demo')\n"
+        f"def test_x():\n    helpers.require_or_skip({call})\n"
     )
+
+
+def test_required_tool_turns_skip_into_failure(pytester, monkeypatch):
+    _helpers_test_file(pytester, "'colab-kernel', 'demo'")
+    monkeypatch.delenv("DAVOS_REQUIRE_TOOLS", raising=False)
     pytester.runpytest().assert_outcomes(skipped=1)
-    monkeypatch.setenv("DAVOS_REQUIRE_TOOLS", "uv,nosuchtool")
+    monkeypatch.setenv("DAVOS_REQUIRE_TOOLS", "uv,colab-kernel")
     pytester.runpytest().assert_outcomes(failed=1)
+
+
+def test_unknown_required_tool_name_fails_loudly(pytester, monkeypatch):
+    _helpers_test_file(pytester, "'colab-kernel', 'demo'")
+    monkeypatch.setenv("DAVOS_REQUIRE_TOOLS", "uv,jupyter-server")  # typo: missing the s
+    result = pytester.runpytest()
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(["*unknown tool name(s)*jupyter-server*"])
+    monkeypatch.delenv("DAVOS_REQUIRE_TOOLS")
+    _helpers_test_file(pytester, "'nosuchtool', 'demo'")
+    pytester.runpytest().assert_outcomes(failed=1)
+
+
+def test_workflow_required_tools_are_known():
+    import re
+
+    from .helpers import KNOWN_TOOLS
+
+    text = (REPO / ".github" / "workflows" / "ci-tests.yml").read_text()
+    for value in re.findall(r"DAVOS_REQUIRE_TOOLS:\s*(\S+)", text):
+        assert set(value.split(",")) <= set(KNOWN_TOOLS), value

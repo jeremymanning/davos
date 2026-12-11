@@ -19,14 +19,24 @@ from jupyter_client.manager import start_new_kernel
 REPO = Path(__file__).resolve().parents[2]
 
 
+# The tool names `require_or_skip` and `DAVOS_REQUIRE_TOOLS` know.
+KNOWN_TOOLS = ("uv", "conda", "mamba", "jupyter-servers", "chromium", "colab-kernel")
+
+
 def require_or_skip(tool: str, reason: str) -> NoReturn:
     """Skip the calling test because `tool` is missing, or fail if CI requires `tool`.
 
-    `DAVOS_REQUIRE_TOOLS` is a comma-separated list of tool names (`uv`,
-    `conda`, `mamba`, `jupyter-servers`, `chromium`, `colab-kernel`) that must
-    be present: for those a missing tool is a failure, not a skip.
+    `DAVOS_REQUIRE_TOOLS` is a comma-separated list of names from `KNOWN_TOOLS`
+    that must be present: for those a missing tool is a failure, not a skip.
+    An unknown name (in the variable or as `tool`) always fails, so a typo
+    cannot silently turn enforcement off.
     """
-    required = {t.strip() for t in os.environ.get("DAVOS_REQUIRE_TOOLS", "").split(",")}
+    required = {t.strip() for t in os.environ.get("DAVOS_REQUIRE_TOOLS", "").split(",") if t.strip()}
+    unknown = sorted(({tool} | required) - set(KNOWN_TOOLS))
+    if unknown:
+        pytest.fail(
+            f"unknown tool name(s) {unknown} (DAVOS_REQUIRE_TOOLS or require_or_skip); known: {list(KNOWN_TOOLS)}"
+        )
     if tool in required:
         pytest.fail(f"{tool} is required (DAVOS_REQUIRE_TOOLS) but is not installed: {reason}")
     pytest.skip(f"{tool} is not installed: {reason}")
