@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import configparser
 import json
+import locale
 import re
 import sys
 import tempfile
@@ -56,14 +58,37 @@ def _moves_install(key: str, value: str) -> bool:
     return key != "user" or value.strip().strip("'\"").lower() not in _FALSE_VALUES
 # `pip config debug` lines: a variant (`env_var:`, `env:`, `global:`, ...),
 # then per file `  <path>, exists: <bool>` and its `    <section>.<key>: <value>`
-_DEBUG_FILE_RE: Final = re.compile(r"  (\S.*), exists: (?:True|False)")
+_DEBUG_FILE_RE: Final = re.compile(r"  (\S.*), exists: (True|False)")
 _DEBUG_SETTING_RE: Final = re.compile(r"    ([^.\s]+)\.([^:\s]+): (.*)")
 _DEBUG_ENV_VAR_RE: Final = re.compile(r"  PIP_(\w+)=(.*)")
 
 
+def _file_settings(path: str) -> list[tuple[str, str]]:
+    """`(section.key, value)` per setting in pip configuration file `path`, read as pip reads it."""
+    parser = configparser.RawConfigParser()
+    try:
+        parser.read(path, encoding=locale.getpreferredencoding(False))
+    except (OSError, UnicodeDecodeError, configparser.Error):
+        # pip can't read it either and fails on its own
+        return []
+    # keys normalized as pip normalizes them (and prints them in `pip config debug`)
+    return [
+        (f"{section}.{key.lower().replace('_', '-')}", value)
+        for section in parser.sections()
+        for key, value in parser.items(section)
+    ]
+
+
 def location_settings(debug_output: str) -> list[tuple[str, str, str]]:
-    """`(setting, value, where it is set)` per location setting in `pip config debug` output."""
-    found = []
+    """`(setting, value, where it is set)` per location setting in `pip config debug` output.
+
+    Every configuration file the output lists as existing is also read
+    directly: some pip versions print no settings at all (pip 26.2.2 with
+    `user = yes` in a `[global]` section runs `pip config debug` as if
+    `--user` were given, so it shows only the per-user files' settings,
+    while `pip install` still applies the setting).
+    """
+    found: list[tuple[str, str, str]] = []
     source = ""
     for line in debug_output.splitlines():
         if not line.startswith(" "):
@@ -78,12 +103,18 @@ def location_settings(debug_output: str) -> list[tuple[str, str, str]]:
         file_line = _DEBUG_FILE_RE.fullmatch(line)
         if file_line is not None:
             source = file_line.group(1)
+            if file_line.group(2) == "True":
+                for name, value in _file_settings(source):
+                    key = name.partition(".")[2].lower().replace("_", "-")
+                    if _moves_install(key, value) and (name, value, source) not in found:
+                        found.append((name, value, source))
             continue
         setting = _DEBUG_SETTING_RE.fullmatch(line)
         if setting is not None and source:
             key = setting.group(2).lower().replace("_", "-")
-            if _moves_install(key, setting.group(3)):
-                found.append((f"{setting.group(1)}.{setting.group(2)}", setting.group(3), source))
+            entry = (f"{setting.group(1)}.{setting.group(2)}", setting.group(3), source)
+            if _moves_install(key, setting.group(3)) and entry not in found:
+                found.append(entry)
     return found
 
 

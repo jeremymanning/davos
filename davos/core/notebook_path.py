@@ -6,7 +6,9 @@ path. The kernel doesn't know that path for certain, so
 `get_notebook_path()` asks, in order:
     1. the `JPY_SESSION_NAME` environment variable, which Jupyter
        Server >= 2 sets in the kernels it starts;
-    2. (Colab) the Colab runtime's Jupyter server;
+    2. (Colab, instead of 3 and 4) the notebook's *name*, from
+       `colab_notebook_name()`: the Colab runtime's Jupyter server
+       session for this kernel, else Colab's front-end;
     3. the Jupyter servers listed in the user's Jupyter runtime
        directory (the `jpserver-*.json` / `nbserver-*.json` files that
        `jupyter server list` reads): `GET <server>/api/sessions` with
@@ -22,9 +24,11 @@ warning or an exception message (which name server URLs only).
 
 
 __all__ = [
+    'COLAB_LOOKUP_TIMEOUT',
     'LOOKUP_BUDGET',
     'LOOKUP_TIMEOUT',
     'ServerInfo',
+    'colab_notebook_name',
     'current_kernel_id',
     'get_notebook_path',
     'notebook_from_sessions',
@@ -43,7 +47,7 @@ import time
 from dataclasses import dataclass, field
 from http.client import HTTPConnection, HTTPSConnection
 from pathlib import Path
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from davos import config
 from davos.core.exceptions import ProjectNotebookNotFoundError
@@ -53,6 +57,8 @@ from davos.core.exceptions import ProjectNotebookNotFoundError
 LOOKUP_TIMEOUT = 2.0
 # seconds for the whole lookup
 LOOKUP_BUDGET = 5.0
+# seconds for each step of the Colab name lookup
+COLAB_LOOKUP_TIMEOUT = 1.0
 
 # server info files, in the order they are read (jupyter_server writes
 # `jpserver-<pid>.json`, the classic NotebookApp wrote `nbserver-<pid>.json`)
@@ -256,11 +262,19 @@ def _get_json(url, token, timeout):
 
     def request():
         try:
-            sock = _connect(host, port, deadline)
+            raw_sock = _connect(host, port, deadline)
             if parts.scheme == 'https':
-                sock = ssl.create_default_context().wrap_socket(
-                    sock, server_hostname=host, do_handshake_on_connect=False
-                )
+                try:
+                    sock = ssl.create_default_context().wrap_socket(
+                        raw_sock, server_hostname=host, do_handshake_on_connect=False
+                    )
+                except BaseException:
+                    # not yet `connection.sock`, so `connection.close()`
+                    # below wouldn't close it
+                    raw_sock.close()
+                    raise
+            else:
+                sock = raw_sock
             with lock:
                 connection.sock = sock
                 if abandoned:
@@ -362,24 +376,101 @@ def _from_session_name(session_name):
     return str(Path.cwd() / Path(session_name).name)
 
 
-def _colab_notebook_name(servers, kernel_id, deadline):
-    """
-    (Colab) The notebook's name from the Colab runtime's server.
-
-    Colab notebooks aren't files on the VM, so the session's notebook
-    name is used (unquoted, as M1 did, until Task 5 replaces this
-    lookup).
-    """
-    for server in servers:
+def _colab_name_from_servers(kernel_id, timeout, deadline):
+    """(Colab) This kernel's notebook name from a server session, or `None`."""
+    for server in running_servers():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        session = _session_for_kernel(server, kernel_id, min(LOOKUP_TIMEOUT, remaining))
-        notebook = None if session is None else session.get('notebook')
+        session = _session_for_kernel(server, kernel_id, min(timeout, remaining))
+        if session is None:
+            continue
+        notebook = session.get('notebook')
         name = notebook.get('name') if isinstance(notebook, dict) else None
         if isinstance(name, str) and name:
-            return unquote(name)
+            return name
+        path = session.get('path')
+        if not isinstance(path, str) or not path:
+            path = notebook.get('path') if isinstance(notebook, dict) else None
+        if isinstance(path, str) and path:
+            name = path.rstrip('/').rpartition('/')[2]
+            if name:
+                return name
     return None
+
+
+def _colab_name_from_frontend(timeout):
+    """
+    (Colab) The notebook name from Colab's front-end, or `None`.
+
+    Asks with `google.colab._message.blocking_request('get_ipynb')`
+    and reads `reply['ipynb']['metadata']['colab']['name']` (the shape
+    of the reply with a browser front-end is unconfirmed: U1). Without
+    a front-end (e.g. `colab run`), the request gets no reply and
+    returns `None` after `timeout` seconds.
+    """
+    if timeout <= 0 or 'google.colab' not in sys.modules:
+        # not a Colab kernel; or no time left (a timeout of 0 would
+        # make blocking_request wait forever)
+        return None
+    # google.colab exists only in Colab (and Colab-like) environments
+    # pylint: disable-next=import-outside-toplevel,import-error
+    from google.colab import _message
+    reply = _message.blocking_request('get_ipynb', timeout_sec=timeout)
+    for key in ('ipynb', 'metadata', 'colab', 'name'):
+        if not isinstance(reply, dict):
+            return None
+        reply = reply.get(key)
+    if isinstance(reply, str) and reply:
+        return reply
+    return None
+
+
+def _colab_name(kernel_id, timeout, deadline):
+    """`colab_notebook_name` with a deadline (see there); never raises."""
+    try:
+        if kernel_id is not None:
+            name = _colab_name_from_servers(kernel_id, timeout, deadline)
+            if name is not None:
+                return name
+        return _colab_name_from_frontend(min(timeout, deadline - time.monotonic()))
+    except Exception:    # pylint: disable=broad-exception-caught
+        return None
+
+
+def colab_notebook_name(timeout=COLAB_LOOKUP_TIMEOUT):
+    """
+    The name of the Colab notebook this kernel runs, or `None`.
+
+    Colab notebooks aren't files on the VM, so a Colab notebook's
+    default Project is named for the notebook's name. In order:
+        1. the session for this kernel on the servers listed in the
+           Jupyter runtime directory (`running_servers()`): the
+           session's notebook name, or the last part of its path;
+        2. Colab's front-end, asked with `get_ipynb`: the name in the
+           notebook's `metadata.colab.name`;
+        3. `None`.
+    The name is used as given (not URL-unquoted). Outside a Colab
+    kernel, step 2 is skipped (google.colab isn't imported).
+
+    Parameters
+    ----------
+    timeout : float, optional
+        Seconds for each request (default: `COLAB_LOOKUP_TIMEOUT`); the
+        whole call takes at most `LOOKUP_BUDGET` seconds.
+
+    Returns
+    -------
+    str or None
+        The notebook's name, or `None` if neither step found it. Never
+        raises.
+    """
+    deadline = time.monotonic() + LOOKUP_BUDGET
+    try:
+        kernel_id = current_kernel_id()
+    except Exception:    # pylint: disable=broad-exception-caught
+        kernel_id = None
+    return _colab_name(kernel_id, timeout, deadline)
 
 
 def _ask_servers(kernel_id, deadline, tried):
@@ -387,12 +478,6 @@ def _ask_servers(kernel_id, deadline, tried):
     runtime_dir = _runtime_dir()
     servers = [] if runtime_dir is None else running_servers(runtime_dir)
     where = 'no Jupyter runtime directory' if runtime_dir is None else str(runtime_dir)
-    if config.environment == 'Colaboratory':
-        name = _colab_notebook_name(servers, kernel_id, deadline)
-        if name is not None:
-            return name
-        tried.append(f"Colab notebook name from the servers in {where}")
-        return None
     asked = []
     for server in servers:
         remaining = deadline - time.monotonic()
@@ -424,13 +509,23 @@ def _lookup():
     tried = ['JPY_SESSION_NAME (not set)']
 
     kernel_id = current_kernel_id()
-    if kernel_id is None:
+    if config.environment == 'Colaboratory':
+        name = _colab_name(kernel_id, COLAB_LOOKUP_TIMEOUT, deadline)
+        if name is not None:
+            return True, name
+        runtime_dir = _runtime_dir()
+        where = 'no Jupyter runtime directory' if runtime_dir is None else str(runtime_dir)
+        tried.append(
+            f"Colab notebook name from the server sessions in {where} and "
+            "from the Colab front-end (get_ipynb: no name within "
+            f"{COLAB_LOOKUP_TIMEOUT:g} s)"
+        )
+    elif kernel_id is None:
         tried.append('Jupyter server sessions (not running in a Jupyter kernel)')
     else:
         found = _ask_servers(kernel_id, deadline, tried)
         if found is not None:
             return True, found
-
     if config.environment != 'Colaboratory':
         shell = config.ipython_shell
         vsc_file = None if shell is None else shell.user_ns.get('__vsc_ipynb_file__')

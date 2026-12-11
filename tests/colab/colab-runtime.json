@@ -1,0 +1,10 @@
+{
+  "backend_info_sha": "0bd27fcc86cb9b0934d1414bf5a2b5c1f020c119",
+  "python": "3.13.18",
+  "colabtools_sha": "4a3dea601e06c4acff67efde6988e273e2ee8034",
+  "undeclared": [
+    "anywidget",
+    "pillow",
+    "httplib2"
+  ]
+}

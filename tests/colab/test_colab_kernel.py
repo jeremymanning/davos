@@ -1,0 +1,220 @@
+"""
+davos in a Colab-like kernel (spec §5.4, §6; Review Focus 5).
+
+The kernel is the `colab` kernelspec written by `install_kernel.py`: an
+environment pinned to Colab's published pip freeze (`make_pins.py`)
+running `google.colab._kernel.Kernel`, as hosted Colab does. Hosted
+Colab itself is Task 12.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from jupyter_client.kernelspec import find_kernel_specs
+from jupyter_client.manager import start_new_kernel
+
+from engine.helpers import _run_cells, open_session, require_or_skip, run_in_kernel, run_in_session_kernel, start_jupyter_server
+
+from .frontend import ColabFrontend
+
+HERE = Path(__file__).resolve().parent
+KERNEL = "colab"
+
+
+def _colab_spec_dir() -> Path:
+    """The `colab` kernelspec's directory; skips (or fails, if required) when it isn't installed."""
+    spec = find_kernel_specs().get(KERNEL)
+    if spec is None:
+        require_or_skip(
+            "colab-kernel",
+            "no 'colab' kernelspec (tests/colab/install_kernel.py): the Colab-like kernel tests need it",
+        )
+    return Path(spec)
+
+
+def _kernel_env(tmp_path: Path) -> dict[str, str]:
+    """This process's environment for the kernel, without `JPY_SESSION_NAME` (hosted Colab doesn't set it, E9)."""
+    env = {k: v for k, v in os.environ.items() if k != "JPY_SESSION_NAME"}
+    runtime = tmp_path / "rt"
+    runtime.mkdir()
+    # F9: an empty runtime dir: no Jupyter server to ask
+    env |= {"DAVOS_HOME": str(tmp_path), "JUPYTER_RUNTIME_DIR": str(runtime)}
+    return env
+
+
+def test_colab_import_is_fast_with_one_warning(tmp_path):  # Review Focus 5
+    _colab_spec_dir()
+    out = run_in_kernel(
+        "import time, warnings\nwarnings.simplefilter('always')\n"
+        "with warnings.catch_warnings(record=True) as w:\n    t = time.monotonic(); import davos; dt = time.monotonic() - t\n"
+        "print(davos.config.environment, davos.config.project.name, round(dt, 2),"
+        " sum('notebook path' in str(x.message) for x in w))",
+        env=_kernel_env(tmp_path),
+        kernel_name=KERNEL,
+    )
+    env_name, project, dt, warns = out.split()
+    assert (env_name, project, warns) == ("Colaboratory", "davos-fallback", "1") and float(dt) < 3.0, out
+
+
+def test_colab_name_from_server_session(tmp_path):
+    spec_dir = _colab_spec_dir()
+    env = {"DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_PATH": str(spec_dir.parents[1])}
+    with start_jupyter_server("server", tmp_path / "root", env) as s:
+        # Colab notebooks aren't files on the VM: no file is created
+        kernel_id = open_session(s, "Untitled0.ipynb", kernel_name=KERNEL)
+        out = run_in_session_kernel(
+            s,
+            kernel_id,
+            # jupyter_server sets JPY_SESSION_NAME; hosted Colab doesn't (E9), so the lookup has to ask (F6)
+            "import os, time\nos.environ.pop('JPY_SESSION_NAME', None)\n"
+            "t = time.monotonic()\nimport davos\ndt = time.monotonic() - t\n"
+            "print(davos.config.environment, '|', davos.config.project.name, '|', round(dt, 2))",
+        )
+    env_name, project, dt = (part.strip() for part in out.split("|"))
+    # Colab names Projects by notebook name
+    assert (env_name, project) == ("Colaboratory", "Untitled0.ipynb"), out
+    assert float(dt) < 3.0, out
+
+
+def test_colab_name_with_space_from_server_session(tmp_path):
+    """The session's notebook name is used as the server returns it (no URL-unquoting; U1)."""
+    spec_dir = _colab_spec_dir()
+    env = {"DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_PATH": str(spec_dir.parents[1])}
+    with start_jupyter_server("server", tmp_path / "root", env) as s:
+        kernel_id = open_session(s, "my notebook 100%25.ipynb", kernel_name=KERNEL)
+        out = run_in_session_kernel(
+            s,
+            kernel_id,
+            "import os, json\nos.environ.pop('JPY_SESSION_NAME', None)\nimport davos\n"
+            "from davos.core.notebook_path import colab_notebook_name\n"
+            "print(json.dumps([davos.config.project.name, colab_notebook_name()]))",
+        )
+    assert json.loads(out) == ["my notebook 100%25.ipynb", "my notebook 100%25.ipynb"], out
+
+
+def _run_answering_colab_requests(code: str, env: dict[str, str], ipynb: dict[str, Any], timeout: float = 120) -> tuple[str, list[str]]:
+    """Run `code` in a `colab` kernel while `ColabFrontend` answers its `get_ipynb` requests with `ipynb`.
+
+    Returns stdout and the request types the front-end saw.
+    """
+    manager, client = start_new_kernel(kernel_name=KERNEL, env=env)
+    try:
+        with ColabFrontend(manager.connection_file, ipynb) as frontend:
+            out = _run_cells(client, [code], timeout)
+        return out, frontend.requests
+    finally:
+        client.stop_channels()
+        manager.shutdown_kernel(now=True)
+
+
+LOOKUP_CELL = (
+    "import json, time, warnings\n"
+    "with warnings.catch_warnings(record=True) as w:\n"
+    "    warnings.simplefilter('always')\n"
+    "    t = time.monotonic(); import davos; dt = time.monotonic() - t\n"
+    "print(json.dumps({'project': davos.config.project.name, 'dt': dt,"
+    " 'warnings': [str(x.message) for x in w]}))"
+)
+
+
+@pytest.mark.parametrize("name", ["From Frontend.ipynb", "Week 1: intro.ipynb"])
+def test_colab_name_from_frontend_get_ipynb(tmp_path, name):
+    """No server session for this kernel: the name comes from the front-end's `get_ipynb` reply (U1 shape).
+
+    The name is the Project's name as given, whatever characters it holds
+    (Colab allows ':'); other names are handled as in Jupyter (a simple name
+    is a concrete Project).
+    """
+    _colab_spec_dir()
+    ipynb = {"metadata": {"colab": {"name": name}}, "cells": []}
+    cell = LOOKUP_CELL.replace(
+        "'warnings':",
+        "'type': type(davos.config.project).__name__,"
+        " 'simple': type(davos.Project('simple-name')).__name__, 'warnings':",
+    )
+    out, requests = _run_answering_colab_requests(cell, _kernel_env(tmp_path), ipynb)
+    res = json.loads(out)
+    assert requests == ["get_ipynb"], requests
+    assert (res["project"], res["type"], res["simple"]) == (name, "ConcreteProject", "ConcreteProject"), res
+    assert not [m for m in res["warnings"] if "notebook path" in m], res
+    assert res["dt"] < 3.0, res
+
+
+def test_colab_jupyter_only_options_accept_false(tmp_path):
+    """auto_rerun and noninteractive are unavailable in Colab: True raises, False (their only value there) is accepted."""
+    _colab_spec_dir()
+    cell = (
+        "import davos\n"
+        "from davos.core.exceptions import DavosConfigError\n"
+        "davos.configure(noninteractive=False, auto_rerun=False)\n"
+        "davos.noninteractive = False\n"
+        "davos.auto_rerun = False\n"
+        "raised = []\n"
+        "for field in ('noninteractive', 'auto_rerun'):\n"
+        "    try:\n"
+        "        setattr(davos, field, True)\n"
+        "    except DavosConfigError as e:\n"
+        "        raised.append(field)\n"
+        "print(davos.config.environment, davos.noninteractive, davos.auto_rerun, *raised)"
+    )
+    out = run_in_kernel(cell, env=_kernel_env(tmp_path), kernel_name=KERNEL)
+    assert out.split() == ["Colaboratory", "False", "False", "noninteractive", "auto_rerun"], out
+
+
+def test_colab_frontend_reply_without_name_falls_back(tmp_path):
+    """A `get_ipynb` reply without the name's key path: the fallback Project, one warning, nothing raised."""
+    _colab_spec_dir()
+    out, requests = _run_answering_colab_requests(LOOKUP_CELL, _kernel_env(tmp_path), {"metadata": {}, "cells": []})
+    res = json.loads(out)
+    assert requests == ["get_ipynb"], requests
+    assert res["project"] == "davos-fallback", res
+    failed = [m for m in res["warnings"] if "notebook path" in m]
+    assert len(failed) == 1 and "get_ipynb" in failed[0], res
+    assert res["dt"] < 3.0, res
+
+
+def test_colab_notebook_name_outside_colab_is_none(tmp_path):
+    """Outside a Colab kernel (here: this test process, no kernel) the lookup returns None at once, without raising."""
+    code = (
+        "import sys, time\n"
+        "from davos.core.notebook_path import colab_notebook_name\n"
+        "t = time.monotonic(); name = colab_notebook_name(); dt = time.monotonic() - t\n"
+        "print(name, 'google.colab' in sys.modules, dt < 0.5)"
+    )
+    env = {**os.environ, "DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_RUNTIME_DIR": str(tmp_path / "rt")}
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True).stdout
+    assert out.split() == ["None", "False", "True"], out
+
+
+def test_install_kernel_writes_colab_spec(tmp_path):
+    subprocess.run(
+        [sys.executable, str(HERE / "install_kernel.py"), "--python", sys.executable, "--prefix", str(tmp_path)],
+        check=True,
+        capture_output=True,
+    )
+    spec = json.loads((tmp_path / "share" / "jupyter" / "kernels" / "colab" / "kernel.json").read_text())
+    assert spec["argv"] == [
+        str(Path(sys.executable).absolute()), "-m", "ipykernel_launcher", "-f", "{connection_file}",
+        "--IPKernelApp.kernel_class=google.colab._kernel.Kernel",
+    ]
+
+
+def test_make_pins_reproduces_committed_files(tmp_path):
+    """make_pins.py at the committed backend-info commit gives exactly the committed pins (the weekly refresh step)."""
+    runtime: dict[str, Any] = json.loads((HERE / "colab-runtime.json").read_text())
+    subprocess.run(
+        [sys.executable, str(HERE / "make_pins.py"), "--ref", runtime["backend_info_sha"], "--out-dir", str(tmp_path)],
+        check=True,
+        capture_output=True,
+    )
+    assert json.loads((tmp_path / "colab-runtime.json").read_text()) == runtime
+    assert (tmp_path / "colab-pins.txt").read_text() == (HERE / "colab-pins.txt").read_text()
+    pins = (HERE / "colab-pins.txt").read_text().splitlines()
+    assert "ipython==7.34.0" in pins and not [p for p in pins if " @ " in p or p.startswith("#")]

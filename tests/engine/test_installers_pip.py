@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -17,7 +18,7 @@ from davos.core.installers.base import (
     installed_versions,
     installer_env,
 )
-from davos.core.installers.pip import PIP_LOCATION_ENV
+from davos.core.installers.pip import PIP_LOCATION_ENV, location_settings
 from davos.core.process import run_command
 
 from .helpers import git_project, parent_version
@@ -261,6 +262,26 @@ def test_pip_refuses_location_settings_in_config_file(venv_target, tmp_path, mon
             call()
         assert f"{section}.{key} = {value}" in str(exc.value) and str(conf) in str(exc.value)
     assert not outside.exists() and installed_versions(venv_target) == {}
+
+
+def test_location_settings_read_files_pip_config_debug_hides(tmp_path, uv_exe):
+    """pip 26.2.2 (Colab's pin) runs `pip config debug` as `pip config --user debug` when a
+    configuration file sets `[global] user = yes`, so it prints none of that file's settings,
+    while `pip install` still applies them; davos reads the listed files itself."""
+    venv = tmp_path / "pip-26.2.2"
+    subprocess.run([str(uv_exe), "venv", "--python", sys.executable, str(venv)], check=True, capture_output=True)
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    subprocess.run(
+        [str(uv_exe), "pip", "install", "--python", str(python), "pip==26.2.2"], check=True, capture_output=True
+    )
+    conf = tmp_path / "pip.conf"
+    conf.write_text("[global]\nuser = yes\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PIP_")} | {"PIP_CONFIG_FILE": str(conf)}
+    out = subprocess.run(
+        [str(python), "-m", "pip", "config", "debug"], env=env, check=True, capture_output=True, text=True
+    ).stdout
+    assert f"{conf}, exists: True" in out and "global.user" not in out, out  # the pip behavior
+    assert location_settings(out) == [("global.user", "yes", str(conf))]
 
 
 def test_pip_refuses_location_settings_in_target_site_config(venv_target, tmp_path):

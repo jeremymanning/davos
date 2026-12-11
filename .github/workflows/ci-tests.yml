@@ -7,7 +7,16 @@ on:
   pull_request:
     paths-ignore:
       - "paper/**"
+  # weekly: the colab-like job against Colab's newest published runtime
+  # (scheduled runs start once this file is on the default branch)
+  schedule:
+    - cron: "23 7 * * 1"
   workflow_dispatch:
+    inputs:
+      refresh_colab_pins:
+        description: "colab-like job: regenerate the Colab pins from the newest googlecolab/backend-info commit first"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,6 +29,7 @@ concurrency:
 
 jobs:
   lint:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -46,6 +56,7 @@ jobs:
         run: uvx --from actionlint-py actionlint .github/workflows/ci-tests.yml
 
   tests:
+    if: github.event_name != 'schedule'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -82,5 +93,69 @@ jobs:
         # The CI runner's own Python is the throwaway kernel environment, so
         # install into it directly (--system) rather than into a virtualenv.
         run: uv pip install --system -e ".[tests,notebook-tests]" -r tests/kernel-requirements.txt "$IPYTHON_SPEC"
+      - name: Run tests
+        run: pytest tests/ -v
+
+  colab-like:
+    # The notebooks and the test suite in a Colab-like kernel: Colab's
+    # published pip freeze (tests/colab/colab-pins.txt) and Python, and
+    # google.colab's kernel class. davos is this checkout, installed
+    # editable (C6). Linux only: `!cmd` in a Colab kernel needs select.epoll.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      DAVOS_TEST_KERNEL_NAME: colab
+      DAVOS_TEST_NOTEBOOK_TYPE: colab
+      DAVOS_REQUIRE_TOOLS: colab-kernel
+    steps:
+      - uses: actions/checkout@v7
+      - name: Refresh the Colab pins from the newest backend-info commit
+        if: github.event_name == 'schedule' || inputs.refresh_colab_pins
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 tests/colab/make_pins.py
+          git diff --stat -- tests/colab
+          git diff -- tests/colab/colab-runtime.json
+      - name: Read the Colab runtime
+        id: runtime
+        run: |
+          python3 -c 'import json; r = json.load(open("tests/colab/colab-runtime.json")); print(f"python={r[\"python\"]}\ncolabtools_sha={r[\"colabtools_sha\"]}")' >> "$GITHUB_OUTPUT"
+          echo "IPYTHON_VERSION=$(sed -n 's/^ipython==//p' tests/colab/colab-pins.txt)" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ steps.runtime.outputs.python }}
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Install the Colab-like environment and davos
+        # The runner's Python is the throwaway Colab-like environment, so
+        # install into it directly (--system). anywidget, pillow and
+        # httplib2 are imported by google.colab without being declared;
+        # google is in Colab's freeze (a notebook test reads its version).
+        env:
+          COLABTOOLS_SHA: ${{ steps.runtime.outputs.colabtools_sha }}
+        run: >
+          uv pip install --system
+          "google-colab @ git+https://github.com/googlecolab/colabtools@${COLABTOOLS_SHA}"
+          anywidget pillow httplib2 google -e ".[tests]"
+          -c tests/colab/colab-pins.txt
+      - name: Install the kernel requirements
+        # A Colab pin that tests/kernel-requirements.txt pins differently
+        # (tqdm) gives way; every other Colab pin still applies.
+        run: |
+          python - <<'EOF'
+          import os, re
+          def name(line):
+              return re.split(r"[=<>!~;\[ ]", line.strip(), maxsplit=1)[0].lower().replace("_", "-")
+          pinned = {name(line) for line in open("tests/kernel-requirements.txt") if "==" in line}
+          pins = open("tests/colab/colab-pins.txt").read().splitlines(keepends=True)
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "kernel-constraints.txt"), "w") as f:
+              f.writelines(line for line in pins if name(line) not in pinned)
+          print("Colab pins replaced by tests/kernel-requirements.txt:", sorted(pinned & {name(line) for line in pins}))
+          EOF
+          uv pip install --system -r tests/kernel-requirements.txt -c "$RUNNER_TEMP/kernel-constraints.txt"
+      - name: Install the colab kernelspec
+        run: python tests/colab/install_kernel.py --python "$(command -v python)"
+      - name: Show the kernel stack
+        run: python -c 'import IPython, ipykernel, jupyter_client, google.colab._kernel; print("IPython", IPython.__version__, "ipykernel", ipykernel.__version__, "jupyter_client", jupyter_client.__version__)'
       - name: Run tests
         run: pytest tests/ -v

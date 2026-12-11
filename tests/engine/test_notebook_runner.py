@@ -3,10 +3,18 @@
 from pathlib import Path
 
 import nbformat
+import pytest
 
 from .helpers import REPO
 
 TESTS_DIR = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture(autouse=True)
+def _default_runner_mode(monkeypatch):
+    """These tests run the runner in its default mode (Jupyter, `python3` kernel), whatever mode the outer run uses."""
+    monkeypatch.delenv("DAVOS_TEST_NOTEBOOK_TYPE", raising=False)
+    monkeypatch.delenv("DAVOS_TEST_KERNEL_NAME", raising=False)
 
 
 def test_runner_reports_pass_fail_skip(pytester):
@@ -126,3 +134,24 @@ def test_workflow_required_tools_are_known():
     text = (REPO / ".github" / "workflows" / "ci-tests.yml").read_text()
     for value in re.findall(r"DAVOS_REQUIRE_TOOLS:\s*(\S+)", text):
         assert set(value.split(",")) <= set(KNOWN_TOOLS), value
+
+
+def test_runner_colab_mode(pytester, monkeypatch):
+    """DAVOS_TEST_NOTEBOOK_TYPE=colab: `$NOTEBOOK_TYPE$` is colab, `$DAVOS_SOURCE$` is checkout (C6), no
+    JPY_SESSION_NAME, colab-marked tests run and jupyter-marked ones are skipped (also by pytest)."""
+    monkeypatch.setenv("DAVOS_TEST_NOTEBOOK_TYPE", "colab")
+    monkeypatch.setenv("JPY_SESSION_NAME", "/not/this/notebook.ipynb")
+    pytester.makeconftest((TESTS_DIR / "conftest.py").read_text())
+    (pytester.path / "utils.py").write_text((TESTS_DIR / "utils.py").read_text())
+    _write_nb(pytester, "test_colabmode.ipynb", [
+        NB_TYPE,
+        "import os, sys\nfrom utils import mark, run_tests",
+        "def test_values():\n    assert (NOTEBOOK_TYPE, '$DAVOS_SOURCE$') == ('colab', 'checkout')\n"
+        "    assert 'JPY_SESSION_NAME' not in os.environ\n"
+        "    assert os.environ['DAVOS_TEST_KERNEL_PYTHON'] == sys.executable",
+        "@mark.colab\ndef test_colab_only():\n    pass",
+        "@mark.jupyter\ndef test_jupyter_only():\n    pass",
+        "run_tests()"])
+    result = pytester.runpytest("test_colabmode.ipynb", "-p", "no:cacheprovider", "-rs")
+    result.assert_outcomes(passed=2, skipped=1)
+    result.stdout.fnmatch_lines(["*Test requires Jupyter notebooks*"])

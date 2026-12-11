@@ -1218,7 +1218,8 @@ def _get_project_name_type(project_name):
     str
         The valid project name in a standardized format: a fully
         substituted, OS-specific, absolute path to a Jupyter notebook
-        (.ipynb) file, or a simple/general project name.
+        (.ipynb) file, or a simple/general project name (in Colab, also
+        the current notebook's name, as given).
     type
         The class of the Project object to be instantiated. If the
         project's name is a path to a notebook file that is
@@ -1237,6 +1238,16 @@ def _get_project_name_type(project_name):
         )
 
     if (
+            config.environment == 'Colaboratory' and
+            project_name == _notebook_path_or_fallback()
+    ):
+        # A Colab notebook isn't a file on the VM: the current notebook's
+        # Project is named for the notebook's name (the lookup's cached
+        # result), whatever characters Colab allows in it. Any other
+        # name (a simple name, a path to a file on the VM, a Project
+        # directory name) is handled as in Jupyter below.
+        return project_name, ConcreteProject
+    if (
             project_name == '' or
             ':' in project_name or
             # disallow backslash on non-Windows systems only
@@ -1249,14 +1260,6 @@ def _get_project_name_type(project_name):
         )
 
     project_type = ConcreteProject
-    if config.environment == 'Colaboratory':
-        # colab name/type logic works slightly differently -- there's
-        # only ever one "real" notebook per VM session, but it doesn't
-        # exist on the VM filesystem
-        curr_notebook_name = _notebook_path_or_fallback()
-        if project_name == curr_notebook_name:
-            return project_name, project_type
-        return project_name, AbstractProject
     if project_name.endswith('.ipynb'):
         # `project_name` is a path to a notebook file, either the
         # default (absolute path to the current notebook) or

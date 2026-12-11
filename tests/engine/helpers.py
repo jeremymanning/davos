@@ -53,9 +53,18 @@ def require_or_skip(tool: str, reason: str) -> NoReturn:
 
 
 def run_in_kernel(
-    code: str | Sequence[str], env: Mapping[str, str], timeout: float = 120, cwd: Path | None = None
+    code: str | Sequence[str],
+    env: Mapping[str, str],
+    timeout: float = 120,
+    cwd: Path | None = None,
+    *,
+    kernel_name: str = "python3",
 ) -> str:
     """Run `code` (one cell, or a sequence of cells run in order) in a real ipykernel; return its stdout.
+
+    `kernel_name` selects the kernelspec (e.g. "colab", the Colab-like kernel
+    from tests/colab/install_kernel.py). `env` is the kernel's whole
+    environment.
 
     `smuggle` syntax is a `SyntaxError` in the cell that runs `import davos`,
     so tests that use it put `import davos` in cell 1.
@@ -66,7 +75,7 @@ def run_in_kernel(
     an error.
     """
     manager, client = start_new_kernel(
-        kernel_name="python3", env=dict(env), **({} if cwd is None else {"cwd": str(cwd)})
+        kernel_name=kernel_name, env=dict(env), **({} if cwd is None else {"cwd": str(cwd)})
     )
     try:
         return _run_cells(client, [code] if isinstance(code, str) else code, timeout)

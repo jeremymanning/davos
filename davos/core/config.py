@@ -262,7 +262,8 @@ class DavosConfig(metaclass=SingletonConfig):
         if not isinstance(value, bool):
             raise DavosConfigError('auto_rerun',
                                    "field may be 'True' or 'False'")
-        if self._environment == 'Colaboratory':
+        if value and self._environment == 'Colaboratory':
+            # False (the default) is the only value in Colab
             raise DavosConfigError(
                 'auto_rerun',
                 'automatic rerunning of cells not available in Colaboratory'
@@ -330,7 +331,8 @@ class DavosConfig(metaclass=SingletonConfig):
         if not isinstance(value, bool):
             raise DavosConfigError('noninteractive',
                                    "field may be 'True' or 'False'")
-        if self._environment == 'Colaboratory':
+        if value and self._environment == 'Colaboratory':
+            # False (the default) is the only value in Colab
             raise DavosConfigError(
                 'noninteractive',
                 "noninteractive mode not available in Colaboratory"

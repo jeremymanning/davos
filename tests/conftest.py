@@ -8,10 +8,24 @@ code cells. The notebook is executed once, top to bottom, in a real
 ipykernel via nbclient (the last cell calls ``utils.run_tests()``, which
 renders one ``<div id='<name>_result'>`` per test). Each item then reports
 the result parsed from that output.
+
+Environment variables:
+- ``DAVOS_TEST_KERNEL_NAME``: the kernelspec the notebooks run in (default
+  ``python3``; ``colab`` is the Colab-like kernel of tests/colab).
+- ``DAVOS_TEST_NOTEBOOK_TYPE``: ``$NOTEBOOK_TYPE$`` (default ``jupyter``).
+  With ``colab``, ``JPY_SESSION_NAME`` is not set for the kernel (hosted
+  Colab doesn't set it), ``colab``-marked tests run and ``jupyter``-marked
+  tests are skipped.
+- ``DAVOS_TEST_KERNEL_PYTHON`` is set for the kernel to the selected
+  kernelspec's interpreter.
+``$DAVOS_SOURCE$`` is always ``checkout``: davos comes from this checkout,
+installed in the kernel's environment (C6); only the hosted-Colab job
+substitutes ``github``.
 """
 from __future__ import annotations
 
 import ast
+import contextlib
 import html
 import os
 import re
@@ -44,6 +58,44 @@ _RESULT_REGEX = re.compile(
 )
 # markers handled inside the notebook (by utils.mark), not by pytest
 _NOTEBOOK_ONLY_MARKS = frozenset({"skipif"})
+_NOTEBOOK_TYPES = ("jupyter", "colab")
+
+
+def notebook_type() -> str:
+    """``$NOTEBOOK_TYPE$`` for this run, from ``DAVOS_TEST_NOTEBOOK_TYPE`` (default ``jupyter``)."""
+    value = os.environ.get("DAVOS_TEST_NOTEBOOK_TYPE", "jupyter")
+    if value not in _NOTEBOOK_TYPES:
+        raise pytest.UsageError(f"DAVOS_TEST_NOTEBOOK_TYPE={value!r}; expected one of {_NOTEBOOK_TYPES}")
+    return value
+
+
+def kernel_name() -> str:
+    """The kernelspec the notebooks run in, from ``DAVOS_TEST_KERNEL_NAME`` (default ``python3``)."""
+    return os.environ.get("DAVOS_TEST_KERNEL_NAME", "python3")
+
+
+def kernel_python(name: str) -> str:
+    """The interpreter kernelspec `name` runs (its ``argv[0]``), resolved the way jupyter_client resolves it."""
+    from jupyter_client.kernelspec import KernelSpecManager
+
+    exe = KernelSpecManager().get_kernel_spec(name).argv[0]
+    v = sys.version_info
+    # jupyter_client runs a bare "python"/"python3"/"python3.X" as sys.executable
+    if exe in {"python", f"python{v[0]}", f"python{v[0]}.{v[1]}"}:
+        return sys.executable
+    return exe
+
+
+_KERNEL_PYTHON_VERSIONS: dict[str, str] = {}
+
+
+def kernel_python_version(python: str) -> str:
+    """``major.minor`` of interpreter `python` (the kernel's, which may differ from this process's)."""
+    if python not in _KERNEL_PYTHON_VERSIONS:
+        code = "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"
+        out = subprocess.run([python, "-c", code], check=True, capture_output=True, text=True).stdout
+        _KERNEL_PYTHON_VERSIONS[python] = out.strip()
+    return _KERNEL_PYTHON_VERSIONS[python]
 
 
 def _git_head() -> str:
@@ -56,8 +108,9 @@ def _git_head() -> str:
 def substitute_template_vars(nb: nbformat.NotebookNode) -> None:
     """Replace the ``$VAR$`` placeholders in every cell of `nb`, in place."""
     values = {
-        "$NOTEBOOK_TYPE$": "jupyter",
-        "$PYTHON_VERSION$": f"{sys.version_info.major}.{sys.version_info.minor}",
+        "$NOTEBOOK_TYPE$": notebook_type(),
+        "$DAVOS_SOURCE$": "checkout",
+        "$PYTHON_VERSION$": kernel_python_version(kernel_python(kernel_name())),
         "$IPYTHON_VERSION$": os.environ.get("IPYTHON_VERSION", "latest"),
         "$GITHUB_USERNAME$": os.environ.get("GITHUB_USERNAME", "ContextLab"),
     }
@@ -152,19 +205,42 @@ class NotebookFile(pytest.File):
             return
         nb = nbformat.read(str(self.path), as_version=4)
         substitute_template_vars(nb)
-        names = ("JPY_SESSION_NAME", "DAVOS_TEST_KERNEL_PYTHON", "GITHUB_WORKSPACE")
+        names = ("JPY_SESSION_NAME", "DAVOS_TEST_KERNEL_PYTHON", "GITHUB_WORKSPACE", "JUPYTER_RUNTIME_DIR")
         saved = {k: os.environ.get(k) for k in names}
-        os.environ["JPY_SESSION_NAME"] = str(self.path.resolve())
-        os.environ["DAVOS_TEST_KERNEL_PYTHON"] = sys.executable
+        runtime_dir = None
+        if notebook_type() == "colab":
+            # hosted Colab doesn't set it (E9)
+            os.environ.pop("JPY_SESSION_NAME", None)
+            # the kernel's notebook lookup asks the servers in its runtime
+            # dir: a fresh one, so the user's own servers are never asked
+            runtime_dir = tempfile.mkdtemp(prefix="davos-test-runtime-")
+            os.environ["JUPYTER_RUNTIME_DIR"] = runtime_dir
+        else:
+            os.environ["JPY_SESSION_NAME"] = str(self.path.resolve())
+        os.environ["DAVOS_TEST_KERNEL_PYTHON"] = kernel_python(kernel_name())
         # the old CI set this; some notebooks assume it
         os.environ.setdefault("GITHUB_WORKSPACE", str(REPO_ROOT))
         client = nbclient.NotebookClient(
-            nb, kernel_name="python3",
+            nb, kernel_name=kernel_name(),
             timeout=int(os.environ.get("DAVOS_TEST_CELL_TIMEOUT", "900")),
             resources={"metadata": {"path": str(TESTS_DIR)}},
         )
+        frontend = contextlib.ExitStack()
+        if notebook_type() == "colab":
+            # in Colab, the browser front-end knows the notebook's name;
+            # here a stand-in answers google.colab's `get_ipynb` request
+            from colab.frontend import ColabFrontend
+
+            def start_frontend(notebook: nbformat.NotebookNode) -> None:
+                assert client.km is not None
+                frontend.enter_context(
+                    ColabFrontend.for_notebook(client.km.connection_file, dict(notebook), self.path.name)
+                )
+
+            client.on_notebook_start = start_frontend
         try:
-            client.execute()
+            with frontend:
+                client.execute()
         except CellExecutionError as exc:
             self._error = "notebook execution stopped at a failing cell:\n" + _ANSI_REGEX.sub("", str(exc))
         except Exception as exc:  # DeadKernelError, CellTimeoutError, ...
@@ -175,6 +251,8 @@ class NotebookFile(pytest.File):
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
+            if runtime_dir is not None:
+                shutil.rmtree(runtime_dir, ignore_errors=True)
             # results of cells that did run are kept; the run is never repeated
             self._results = parse_results(nb)
 
@@ -215,8 +293,11 @@ def pytest_collect_file(file_path: Path, parent: pytest.Collector) -> Optional[N
 
 
 def pytest_runtest_setup(item: pytest.Item) -> None:
-    if any(m.name == "colab" for m in item.iter_markers()):
+    marks = {m.name for m in item.iter_markers()}
+    if "colab" in marks and notebook_type() != "colab":
         pytest.skip("Test requires Google Colab")
+    if "jupyter" in marks and notebook_type() != "jupyter":
+        pytest.skip("Test requires Jupyter notebooks")
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
