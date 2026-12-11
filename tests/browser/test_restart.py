@@ -33,6 +33,7 @@ from .conftest import (
     reject_restart_dialog,
     restart_requests,
     run_cell,
+    wait_output,
     save,
     select_cell,
     wait_for,
@@ -51,9 +52,8 @@ def start_conflict(page, key: str = "Shift+Enter", notebook=None) -> str:
     """Run c0 and c1 (termcolor 2.4.0), then edit c1 to 2.3.0 and start it; return c0's output (the PID line)."""
     run_cell(page, 0, key, notebook=notebook)
     run_cell(page, 1, key, notebook=notebook)
-    assert "TC 2.4.0" in cell_outputs(page, notebook)[1], cell_outputs(page, notebook)
-    pid = cell_outputs(page, notebook)[0]
-    assert pid.startswith("PID "), pid
+    wait_output(page, 1, "TC 2.4.0", notebook=notebook)
+    pid = wait_output(page, 0, "PID ", notebook=notebook)
     edit_cell(page, 1, c1_new, notebook=notebook)
     run_cell(page, 1, key, wait=False, notebook=notebook)
     return pid
@@ -70,7 +70,7 @@ def assert_restarted_and_reran(page, pid1: str, notebook=None) -> None:
 def rerun_pid(page, notebook=None) -> str:
     """Run c0 again; its PID line (the kernel now running)."""
     run_cell(page, 0, notebook=notebook)
-    return cell_outputs(page, notebook)[0]
+    return wait_output(page, 0, "PID ", notebook=notebook)
 
 
 @pytest.mark.parametrize(
@@ -95,7 +95,7 @@ def test_restart_targets_the_running_notebook_not_the_focused_one(notebook_page)
     page = notebook_page("lab", [c0, c1, c2], name="a.ipynb")
     open_notebook(page, "b.ipynb", ["import os; print('PID', os.getpid())"])
     run_cell(page, 0, notebook="b.ipynb")
-    b_pid = cell_outputs(page, "b.ipynb")[0]
+    b_pid = wait_output(page, 0, "PID ", notebook="b.ipynb")
     # a.ipynb is in a tab next to b.ipynb: show it again
     page.locator(".lm-TabBar-tab", has_text="a.ipynb").first.click()
     pid1 = start_conflict(page, notebook="a.ipynb")
@@ -154,7 +154,7 @@ def test_saved_notebook_does_not_restart_on_reopen(notebook_page, app):
     pid1 = start_conflict(page)
     assert "nb.ipynb" in accept_restart_dialog(page, timeout=30)
     assert_restarted_and_reran(page, pid1)
-    pid2 = cell_outputs(page)[0]
+    pid2 = wait_output(page, 0, "PID ")
     saved = save(page, contains="TC 2.3.0")
     assert "application/javascript" not in json.dumps(saved)
     n = len(restart_requests(page))
@@ -215,9 +215,9 @@ def test_rerun_that_recreates_conflict_does_not_loop(notebook_page, tmp_path):  
     cells = [c0, "import termcolor\nprint('IMPORTED', termcolor.__file__)", c1_new, c2]
     page = notebook_page("lab", cells, env={"PYTHONPATH": pythonpath})
     run_cell(page, 0)
-    pid1 = cell_outputs(page)[0]
+    pid1 = wait_output(page, 0, "PID ")
     run_cell(page, 1)
-    assert str(parent) in cell_outputs(page)[1], cell_outputs(page)
+    wait_output(page, 1, str(parent))
     run_cell(page, 2, wait=False)
     assert "nb.ipynb" in accept_restart_dialog(page, timeout=30)
     wait_for(lambda: "did not resolve" in cell_outputs(page)[2], 180,

@@ -300,6 +300,18 @@ def cell_outputs(page: Any, notebook: str | None = None) -> list[str]:
     )
 
 
+def wait_output(page: Any, i: int, contains: str = "", notebook: str | None = None, timeout: float = 30) -> str:
+    """Cell `i`'s output once it is rendered (non-empty, containing `contains`); fail after `timeout` s.
+
+    A cell's prompt can show its number before its output is rendered.
+    """
+    def rendered() -> str:
+        text = cell_outputs(page, notebook)[i]
+        return text if text and contains in text else ""
+
+    return str(wait_for(rendered, timeout, message=lambda: f"cell {i} output {cell_outputs(page, notebook)[i]!r}\n{page_log(page)}"))
+
+
 def run_cell(page: Any, i: int, key: str = "Shift+Enter", wait: bool = True, notebook: str | None = None, timeout: float = 180) -> None:
     """Select cell `i` (click its prompt) and press `key`; with `wait`, until it has run."""
     cell = _cell(page, i, notebook)
