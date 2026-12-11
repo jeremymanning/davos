@@ -11,6 +11,8 @@ pluggable loader (`davos.core.loaders`).
 
 from __future__ import annotations
 
+import functools
+import importlib.metadata
 import importlib.util
 import json
 import re
@@ -243,6 +245,24 @@ def find_conflicts(plan: InstallPlan) -> tuple[PlannedChange, ...]:
     return tuple(conflicts)
 
 
+@functools.cache
+def _davos_dependencies() -> frozenset[str]:
+    """The distributions davos itself requires (canonical names; imported by `import davos`)."""
+    try:
+        requires = importlib.metadata.requires("davos") or []
+    except importlib.metadata.PackageNotFoundError:
+        return frozenset()
+    found = set()
+    for text in requires:
+        try:
+            req = Requirement(text)
+        except InvalidRequirement:
+            continue
+        if req.marker is None or req.marker.evaluate({"extra": ""}):
+            found.add(canonicalize_name(req.name))
+    return frozenset(found)
+
+
 def _conflict_error(
     name: str, conflicts: tuple[PlannedChange, ...]
 ) -> ImportedPackageConflictError:
@@ -273,11 +293,16 @@ def _conflict_error(
                 imported = name
             else:
                 line += f", or smuggle a version of {name} that works with {c.name} {old}."
+                # name what was imported (e.g. six, not the ecdsa that needs it)
                 imported = c.name
-            line += (
-                f" If this code imports {imported} itself before importing davos, import davos "
-                f"first and smuggle {imported} instead."
-            )
+            if canonicalize_name(c.name) in _davos_dependencies():
+                # `import davos` imports it, so it can't come after davos
+                line += f" davos itself uses {c.name}, so {c.name} {old} is fixed for this session."
+            else:
+                line += (
+                    f" If this code imports {imported} itself before importing davos, import "
+                    f"davos first and smuggle {imported} instead."
+                )
         else:
             line += f"Restart the interpreter, or smuggle this before importing {c.name}."
         lines.append(line)

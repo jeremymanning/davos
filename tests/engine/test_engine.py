@@ -399,8 +399,26 @@ def test_conflict_message_for_a_startup_dependency():
         "packaging was imported before davos was (by davos itself, IPython, or code that ran first), "
         "so it can't be smuggled before importing packaging: change packaging in the environment that "
         "runs this code, or smuggle a version of deprecation that works with packaging 26.4. "
-        "If this code imports packaging itself before importing davos, import davos first and "
-        "smuggle packaging instead."
+        "davos itself uses packaging, so packaging 26.4 is fixed for this session."
+    )
+
+
+def test_conflict_message_names_the_package_imported_before_davos(run_script):
+    """A dependency the user's code imported before davos (six for ecdsa, E12): the advice names six."""
+    r = run_script(
+        "import six\nimport davos\n"
+        "from davos.core.engine import _conflict_error\n"
+        "from davos.core.installers.base import PlannedChange\n"
+        "print(_conflict_error('ecdsa', (PlannedChange('six', '1.16.0', '1.17.0'),)))"
+    )
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == (
+        "six 1.16.0 is already imported; smuggling ecdsa would change it to 1.17.0. "
+        "six was imported before davos was (by davos itself, IPython, or code that ran first), "
+        "so it can't be smuggled before importing six: change six in the environment that "
+        "runs this code, or smuggle a version of ecdsa that works with six 1.16.0. "
+        "If this code imports six itself before importing davos, import davos first and "
+        "smuggle six instead."
     )
 
 

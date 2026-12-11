@@ -150,6 +150,46 @@ def test_colab_name_from_frontend_get_ipynb(tmp_path, name):
     assert res["dt"] < 3.0, res
 
 
+def test_colab_conflict_shows_restart_button_and_note(tmp_path):  # Task 6 review M5
+    """A conflict a restart can resolve: Colab's restart button (its pip-warning output) and the manual note, no wait."""
+    _colab_spec_dir()
+    env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in ("VSCODE_PID", "PYCHARM_HOSTED")}
+    manager, client = start_new_kernel(kernel_name=KERNEL, env=env)
+    try:
+        _run_cells(client, ["import davos, json, time", "smuggle termcolor  # pip: termcolor==2.4.0"], 300)
+        msg_id = client.execute(
+            "t = time.monotonic()\n"
+            "try:\n"
+            "    smuggle termcolor  # pip: termcolor==2.3.0\n"
+            "except davos.core.exceptions.ImportedPackageConflictError as e:\n"
+            "    print(json.dumps({'elapsed': time.monotonic() - t, 'notes': getattr(e, '__notes__', [])}))"
+        )
+        stdout, displays = [], []
+        while True:
+            msg = client.get_iopub_msg(timeout=300)
+            if msg["parent_header"].get("msg_id") != msg_id:
+                continue
+            kind, content = msg["msg_type"], msg["content"]
+            if kind == "stream" and content["name"] == "stdout":
+                stdout.append(content["text"])
+            elif kind == "display_data":
+                displays.append(content["data"])
+            elif kind == "error":
+                raise AssertionError("\n".join(content["traceback"]))
+            elif kind == "status" and content["execution_state"] == "idle":
+                break
+    finally:
+        client.stop_channels()
+        manager.shutdown_kernel(now=True)
+    res = json.loads("".join(stdout).splitlines()[-1])
+    assert res["notes"] == ["Restart the kernel, then run the cells again."], res
+    assert res["elapsed"] < 10, res
+    buttons = [d["application/vnd.colab-display-data+json"] for d in displays
+               if "application/vnd.colab-display-data+json" in d]
+    assert buttons == [{"pip_warning": {"packages": "termcolor"}}], displays
+    assert not list((tmp_path / "projects").rglob(".davos-restart*.json"))
+
+
 def test_colab_jupyter_only_options_accept_false(tmp_path):
     """auto_rerun and noninteractive are unavailable in Colab: True raises, False (their only value there) is accepted."""
     _colab_spec_dir()

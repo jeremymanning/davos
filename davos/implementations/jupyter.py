@@ -100,10 +100,6 @@ def prompt_restart_rerun_buttons(pkgs):
     JS_FUNCTIONS.jupyter.displayButtonPrompt :
         JavaScript function that displays buttons.
     """
-    if getattr(config.ipython_shell, 'kernel', None) is None:
-        # an IPython shell without a kernel (terminal, embedded): no
-        # front-end could show the button (only its repr would print)
-        return
     # noinspection JSUnusedLocalSymbols,JSUnresolvedFunction
     button_args = dedent("""
         const buttonArgs = [
