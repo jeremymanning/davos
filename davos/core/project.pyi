@@ -5,6 +5,7 @@ from types import NotImplementedType
 from typing import Any, Final, Literal, NoReturn, overload, TypeVar
 
 from davos.core.installers.base import InstallTarget
+from davos.core.notebook_path import get_notebook_path as get_notebook_path
 
 __all__ = [
     'DAVOS_CONFIG_DIR',
@@ -20,6 +21,7 @@ __all__ = [
 _EnvKind = Literal['venv', 'conda']
 _Metadata = dict[str, object]
 
+_FALLBACK_WARNED: list[bool]
 NO_HOME_DIR: Final[PosixPath]
 def _davos_config_dir() -> PosixPath: ...
 DAVOS_CONFIG_DIR: Final[PosixPath]
@@ -119,7 +121,6 @@ def _safename_to_filepath(safename: str) -> str: ...
 def cleanup_project_dir_atexit(dirpath: PosixPath) -> None: ...
 def _notebook_path_or_fallback() -> str: ...
 def default_project_name() -> str: ...
-def get_notebook_path() -> str: ...
 @overload
 def get_project(project_name: PosixPath | str, create: Literal[True] = ...) -> AbstractProject | ConcreteProject: ...
 @overload

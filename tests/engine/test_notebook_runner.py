@@ -89,9 +89,11 @@ def _helpers_test_file(pytester, call):
     # package `tests` (verified; IPython 8 and later do not do this).
     helpers = REPO / "tests" / "engine" / "helpers.py"
     pytester.makepyfile(
-        "import importlib.util\n"
+        "import importlib.util, sys\n"
         f"spec = importlib.util.spec_from_file_location('davos_engine_helpers', {str(helpers)!r})\n"
         "helpers = importlib.util.module_from_spec(spec)\n"
+        # registered before it runs, as importlib's recipe does: its dataclasses look their module up
+        "sys.modules[spec.name] = helpers\n"
         "spec.loader.exec_module(helpers)\n"
         f"def test_x():\n    helpers.require_or_skip({call})\n"
     )

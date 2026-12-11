@@ -41,7 +41,7 @@ jobs:
           DAVOS_HOME="$(mktemp -d)" python -m mypy.stubtest
           davos.core.onion davos.core.transform davos.core.process
           davos.core.installers davos.core.project davos.core.consent
-          davos.core.engine davos.core.loaders
+          davos.core.engine davos.core.loaders davos.core.notebook_path
       - name: Lint the workflows
         run: uvx --from actionlint-py actionlint .github/workflows/ci-tests.yml
 

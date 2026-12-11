@@ -1,0 +1,397 @@
+"""
+Find the notebook file the running kernel belongs to.
+
+A notebook's default davos Project is named for the notebook's absolute
+path. The kernel doesn't know that path for certain, so
+`get_notebook_path()` asks, in order:
+    1. the `JPY_SESSION_NAME` environment variable, which Jupyter
+       Server >= 2 sets in the kernels it starts;
+    2. (Colab) the Colab runtime's Jupyter server;
+    3. the Jupyter servers listed in the user's Jupyter runtime
+       directory (the `jpserver-*.json` / `nbserver-*.json` files that
+       `jupyter server list` reads): `GET <server>/api/sessions` with
+       the server's token, looking for the session whose kernel is this
+       kernel;
+    4. VS Code's `__vsc_ipynb_file__` variable in the user namespace.
+Every request is a read-only GET with a short timeout, and the whole
+lookup is bounded by `LOOKUP_BUDGET` seconds. The result (or the
+failure) is cached for the rest of the session. Server tokens are only
+sent to the server they belong to: they never appear in a repr, a
+warning or an exception message (which name server URLs only).
+"""
+
+
+__all__ = [
+    'LOOKUP_BUDGET',
+    'LOOKUP_TIMEOUT',
+    'ServerInfo',
+    'current_kernel_id',
+    'get_notebook_path',
+    'notebook_from_sessions',
+    'running_servers'
+]
+
+
+import json
+import os
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from davos import config
+from davos.core.exceptions import ProjectNotebookNotFoundError
+
+
+# seconds for one HTTP request
+LOOKUP_TIMEOUT = 2.0
+# seconds for the whole lookup
+LOOKUP_BUDGET = 5.0
+
+# server info files, in the order they are read (jupyter_server writes
+# `jpserver-<pid>.json`, the classic NotebookApp wrote `nbserver-<pid>.json`)
+_SERVER_FILE_PATTERNS = ('jpserver-*.json', 'nbserver-*.json')
+# a sessions list bigger than this is not a Jupyter server's answer
+_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+# the result of the last lookup: {'result': (found, path or message)}
+_CACHE = {}
+
+
+@dataclass(frozen=True)
+class ServerInfo:
+    """A running Jupyter server, as described by its runtime-dir file."""
+    url: str
+    # the token must never be shown
+    token: str = field(repr=False)
+    root_dir: Path
+    pid: int | None
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    """Treat redirects as failures, so a token is never sent elsewhere."""
+
+    # the signature is the base class's
+    def redirect_request(self, req, fp, code, msg, headers, newurl):    # pylint: disable=too-many-positional-arguments
+        return None
+
+
+# no proxies (a token must only reach its own server), no redirects
+_OPENER = build_opener(ProxyHandler({}), _NoRedirect())
+
+
+def _runtime_dir():
+    """The user's Jupyter runtime directory, or `None` without jupyter_core."""
+    try:
+        # pylint: disable-next=import-outside-toplevel
+        from jupyter_core.paths import jupyter_runtime_dir
+    except ImportError:
+        return None
+    return Path(jupyter_runtime_dir())
+
+
+def _mtime(path):
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _pid_alive(pid):
+    """Whether process `pid` exists (signal 0 checks without sending)."""
+    if os.name == 'nt':
+        # os.kill(pid, 0) would terminate the process on Windows
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        # e.g. PermissionError: the process exists (another user's)
+        return True
+    return True
+
+
+def _read_server_file(path):
+    """The `ServerInfo` in server info file `path`, or `None` to skip it."""
+    try:
+        with open(path, encoding='utf-8') as f:
+            info = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(info, dict) or info.get('sock'):
+        # unparsable, or a server listening on a UNIX socket
+        return None
+    url = info.get('url')
+    if not isinstance(url, str) or urlsplit(url).scheme not in ('http', 'https'):
+        return None
+    token = info.get('token') or ''
+    root_dir = info.get('root_dir') or info.get('notebook_dir')
+    if not isinstance(token, str) or not isinstance(root_dir, str):
+        return None
+    pid = info.get('pid')
+    if pid is not None:
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return None
+        if not _pid_alive(pid):
+            return None
+    return ServerInfo(url=url, token=token, root_dir=Path(root_dir), pid=pid)
+
+
+def running_servers(runtime_dir=None):
+    """
+    List the running Jupyter servers in a Jupyter runtime directory.
+
+    Reads the same files `jupyter server list --json` reads:
+    `jpserver-*.json`, then `nbserver-*.json`, each newest first.
+    Unparsable files, servers listening on a UNIX socket and servers
+    whose process no longer exists are skipped. Nothing is deleted and
+    no subprocess is run.
+
+    Parameters
+    ----------
+    runtime_dir : pathlib.Path, optional
+        The directory to read (default: the user's Jupyter runtime
+        directory).
+
+    Returns
+    -------
+    list of ServerInfo
+    """
+    if runtime_dir is None:
+        runtime_dir = _runtime_dir()
+        if runtime_dir is None:
+            return []
+    servers = []
+    seen = set()
+    for pattern in _SERVER_FILE_PATTERNS:
+        try:
+            files = sorted(Path(runtime_dir).glob(pattern), key=_mtime, reverse=True)
+        except OSError:
+            continue
+        for path in files:
+            server = _read_server_file(path)
+            if server is not None and server.url not in seen:
+                seen.add(server.url)
+                servers.append(server)
+    return servers
+
+
+def current_kernel_id():
+    """
+    The id of the running IPython kernel, or `None` outside a kernel.
+
+    Read from the kernel's connection file name (`kernel-<id>.json`).
+    """
+    if 'ipykernel' not in sys.modules:
+        # not running in a kernel: don't import ipykernel
+        return None
+    try:
+        import ipykernel.connect    # pylint: disable=import-outside-toplevel
+        connection_file = ipykernel.connect.get_connection_file()
+    except (ImportError, RuntimeError, OSError):
+        return None
+    return Path(connection_file).stem.removeprefix('kernel-')
+
+
+def _display_url(url):
+    """`url` without credentials, query or fragment (for messages)."""
+    parts = urlsplit(url)
+    netloc = parts.netloc.rpartition('@')[2]
+    return urlunsplit((parts.scheme, netloc, parts.path, '', ''))
+
+
+def _session_for_kernel(server, kernel_id, timeout):
+    """
+    The session of `server` whose kernel is `kernel_id`, or `None`.
+
+    `GET <url>api/sessions`, with the header
+    `Authorization: token <token>` when the server has a token. Any
+    error, a status other than 200, an answer that isn't a list of
+    sessions, or no matching session gives `None`.
+    """
+    url = server.url if server.url.endswith('/') else f'{server.url}/'
+    request = Request(f'{url}api/sessions', method='GET')
+    if server.token:
+        request.add_header('Authorization', f'token {server.token}')
+    deadline = time.monotonic() + timeout
+    try:
+        with _OPENER.open(request, timeout=timeout) as response:
+            if response.status != 200:
+                return None
+            chunks = []
+            size = 0
+            while chunk := response.read(65536):
+                size += len(chunk)
+                if size > _MAX_RESPONSE_BYTES or time.monotonic() > deadline:
+                    return None
+                chunks.append(chunk)
+        sessions = json.loads(b''.join(chunks).decode('utf-8'))
+    # any failure (connection, timeout, HTTP status, bad JSON) means "not
+    # this server"
+    except Exception:    # pylint: disable=broad-exception-caught
+        return None
+    if not isinstance(sessions, list):
+        return None
+    for session in sessions:
+        if not isinstance(session, dict):
+            continue
+        kernel = session.get('kernel')
+        if isinstance(kernel, dict) and kernel.get('id') == kernel_id:
+            return session
+    return None
+
+
+def notebook_from_sessions(server, kernel_id, timeout):
+    """
+    The absolute path of `kernel_id`'s notebook according to `server`.
+
+    Parameters
+    ----------
+    server : ServerInfo
+        The server to ask.
+    kernel_id : str
+        The kernel whose session is looked for.
+    timeout : float
+        Seconds for the request.
+
+    Returns
+    -------
+    str or None
+        `<root_dir>/<session path>` (the path URL-unquoted once), or
+        `None` on any error, a status other than 200, or no session for
+        `kernel_id`.
+    """
+    session = _session_for_kernel(server, kernel_id, timeout)
+    if session is None:
+        return None
+    path = session.get('path')
+    if not isinstance(path, str) or not path:
+        notebook = session.get('notebook')
+        path = notebook.get('path') if isinstance(notebook, dict) else None
+    if not isinstance(path, str) or not path:
+        return None
+    return str(server.root_dir / unquote(path))
+
+
+def _from_session_name(session_name):
+    # jupyter_server sets this to `<kernel cwd>/<name>` when it knows
+    # the file name, else to the session's URL path, which is relative
+    # to the server root. The kernel's cwd is the notebook's directory,
+    # so a relative value is resolved against it.
+    if os.path.isabs(session_name):
+        return str(Path(session_name).resolve())
+    return str(Path.cwd() / Path(session_name).name)
+
+
+def _colab_notebook_name(servers, kernel_id, deadline):
+    """
+    (Colab) The notebook's name from the Colab runtime's server.
+
+    Colab notebooks aren't files on the VM, so the session's notebook
+    name is used. (Task 5 replaces this lookup.)
+    """
+    for server in servers:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        session = _session_for_kernel(server, kernel_id, min(LOOKUP_TIMEOUT, remaining))
+        notebook = None if session is None else session.get('notebook')
+        name = notebook.get('name') if isinstance(notebook, dict) else None
+        if isinstance(name, str) and name:
+            return unquote(name)
+    return None
+
+
+def _ask_servers(kernel_id, deadline, tried):
+    """Ask the runtime dir's servers for `kernel_id`'s notebook."""
+    runtime_dir = _runtime_dir()
+    servers = [] if runtime_dir is None else running_servers(runtime_dir)
+    where = 'no Jupyter runtime directory' if runtime_dir is None else str(runtime_dir)
+    if config.environment == 'Colaboratory':
+        name = _colab_notebook_name(servers, kernel_id, deadline)
+        if name is not None:
+            return name
+        tried.append(f"Colab notebook name from the servers in {where}")
+        return None
+    asked = []
+    for server in servers:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        asked.append(_display_url(server.url))
+        path = notebook_from_sessions(server, kernel_id, min(LOOKUP_TIMEOUT, remaining))
+        if path is not None:
+            return str(Path(path).resolve())
+    if not servers:
+        tried.append(f"Jupyter servers in {where} (none running)")
+    else:
+        unasked = len(servers) - len(asked)
+        note = f"; {unasked} not asked: time budget used up" if unasked else ""
+        tried.append(
+            f"sessions of the Jupyter servers in {where} (asked "
+            f"{', '.join(asked) or 'none'}: no session for kernel "
+            f"{kernel_id} found{note})"
+        )
+    return None
+
+
+def _lookup():
+    """One lookup: `(True, path)` or `(False, message)`."""
+    deadline = time.monotonic() + LOOKUP_BUDGET
+    session_name = os.environ.get('JPY_SESSION_NAME')
+    if session_name:
+        return True, _from_session_name(session_name)
+    tried = ['JPY_SESSION_NAME (not set)']
+
+    kernel_id = current_kernel_id()
+    if kernel_id is None:
+        tried.append('Jupyter server sessions (not running in a Jupyter kernel)')
+    else:
+        found = _ask_servers(kernel_id, deadline, tried)
+        if found is not None:
+            return True, found
+
+    shell = config.ipython_shell
+    vsc_file = None if shell is None else shell.user_ns.get('__vsc_ipynb_file__')
+    if isinstance(vsc_file, str) and vsc_file:
+        return True, vsc_file
+    tried.append("VS Code's __vsc_ipynb_file__ (not set)")
+    return False, ("Could not find the notebook for this kernel. Tried: "
+                   + '; '.join(tried))
+
+
+def get_notebook_path(*, refresh=False):
+    """
+    Get the absolute path to the current notebook.
+
+    In a Colab notebook, this is the notebook's name instead (Colab
+    notebooks aren't files on the VM). The first call looks the path up
+    (see the module docstring), within `LOOKUP_BUDGET` seconds; later
+    calls return the cached result, or raise the cached failure again.
+
+    Parameters
+    ----------
+    refresh : bool, optional
+        Look the path up again instead of using the cached result
+        (default: `False`).
+
+    Returns
+    -------
+    str
+        The absolute path (Jupyter) or name (Colab) of the current
+        notebook.
+
+    Raises
+    ------
+    davos.core.exceptions.ProjectNotebookNotFoundError
+        If the notebook can't be found; the message says what was
+        tried.
+    """
+    if refresh or 'result' not in _CACHE:
+        _CACHE['result'] = _lookup()
+    found, value = _CACHE['result']
+    if found:
+        return value
+    raise ProjectNotebookNotFoundError(value)

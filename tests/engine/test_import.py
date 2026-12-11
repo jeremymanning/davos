@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -130,18 +131,34 @@ def test_no_home_sentinel_can_never_be_created():
 
 @pytest.mark.skipif(os.name == "nt", reason="the `ps` probe is POSIX-only")
 @pytest.mark.parametrize("in_ipython", [False, True])
-def test_import_survives_a_ps_that_cannot_be_run(run_script, tmp_path, in_ipython):
-    """A `ps` on PATH without execute permission (PermissionError, not FileNotFoundError)."""
-    from .helpers import ipython_script
+def test_import_survives_a_ps_that_cannot_be_run(tmp_path, in_ipython):
+    """A `ps` on PATH without execute permission (PermissionError, not FileNotFoundError).
 
+    davos no longer runs `ps` (Task 4 removed the interface probe); the
+    property is kept: importing succeeds in plain Python and in an IPython
+    terminal shell, and the default Project is the shell's.
+    """
     bindir = tmp_path / "bin"
     bindir.mkdir()
     (bindir / "ps").write_text("#!/bin/sh\necho unreachable\n")  # mode 644: not executable
-    check = "import davos\nprint('ok', davos.config._jupyter_interface)\n"
-    code = ipython_script(check) if in_ipython else check
-    r = run_script(code, env={"PATH": str(bindir)})
+    check = "import davos\nprint('ok', davos.config.project.name)\n"
+    if in_ipython:
+        code = (
+            "from IPython.terminal.interactiveshell import TerminalInteractiveShell\n"
+            "sh = TerminalInteractiveShell.instance()\n"
+            f"for cell in ({check!r},):\n"
+            "    res = sh.run_cell(cell)\n"
+            "    if not res.success:\n"
+            "        raise (res.error_in_exec or res.error_before_exec)\n"
+        )
+    else:
+        code = check
+    # `python -c`: a script file would get the script's own Project
+    env = {**os.environ, "PATH": str(bindir), "DAVOS_HOME": str(tmp_path / "davos-home")}
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env,
+                       stdin=subprocess.DEVNULL, timeout=600, check=False)
     assert r.returncode == 0, r.stderr
-    assert "ok notebook" in r.stdout
+    assert f"ok {'ipython-shell' if in_ipython else 'python-shell'}" in r.stdout, r.stdout
 
 
 def test_config_repr_shows_every_field(run_script):

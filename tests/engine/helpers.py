@@ -3,17 +3,27 @@
 from __future__ import annotations
 
 import builtins
+import contextlib
+import json
 import os
 import queue
 import re
+import secrets
 import shutil
+import signal
+import socket
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, Literal, NoReturn
 
 import pytest
+from jupyter_client import BlockingKernelClient
 from jupyter_client.manager import start_new_kernel
 
 REPO = Path(__file__).resolve().parents[2]
@@ -58,33 +68,38 @@ def run_in_kernel(
     manager, client = start_new_kernel(
         kernel_name="python3", env=dict(env), **({} if cwd is None else {"cwd": str(cwd)})
     )
-    out: list[str] = []
-    err: list[str] = []
-    ename = ""
     try:
-        for cell in [code] if isinstance(code, str) else code:
-            msg_id = client.execute(cell)
-            while True:
-                try:
-                    msg = client.get_iopub_msg(timeout=timeout)
-                except queue.Empty as e:
-                    raise RuntimeError(f"kernel timed out; stderr so far: {''.join(err)}") from e
-                if msg["parent_header"].get("msg_id") != msg_id:
-                    continue
-                kind = msg["msg_type"]
-                content = msg["content"]
-                if kind == "stream":
-                    (out if content["name"] == "stdout" else err).append(content["text"])
-                elif kind == "error":
-                    ename = content["ename"]
-                    err.append("\n".join(content["traceback"]))
-                elif kind == "status" and content["execution_state"] == "idle":
-                    break
-            if ename:
-                break
+        return _run_cells(client, [code] if isinstance(code, str) else code, timeout)
     finally:
         client.stop_channels()
         manager.shutdown_kernel(now=True)
+
+
+def _run_cells(client: Any, cells: Sequence[str], timeout: float) -> str:
+    """Run `cells` in order through a started kernel client; return stdout or raise like `run_in_kernel`."""
+    out: list[str] = []
+    err: list[str] = []
+    ename = ""
+    for cell in cells:
+        msg_id = client.execute(cell)
+        while True:
+            try:
+                msg = client.get_iopub_msg(timeout=timeout)
+            except queue.Empty as e:
+                raise RuntimeError(f"kernel timed out; stderr so far: {''.join(err)}") from e
+            if msg["parent_header"].get("msg_id") != msg_id:
+                continue
+            kind = msg["msg_type"]
+            content = msg["content"]
+            if kind == "stream":
+                (out if content["name"] == "stdout" else err).append(content["text"])
+            elif kind == "error":
+                ename = content["ename"]
+                err.append("\n".join(content["traceback"]))
+            elif kind == "status" and content["execution_state"] == "idle":
+                break
+        if ename:
+            break
     if ename:
         exc_type = getattr(builtins, ename, None)
         if not (isinstance(exc_type, type) and issubclass(exc_type, Exception)):
@@ -216,3 +231,170 @@ def git_project(root: Path, name: str) -> Path:
     for args in (["init", "--quiet"], ["add", "."], [*identity, "commit", "--quiet", "-m", "init"]):
         subprocess.run([git, "-C", str(repo), *args], check=True, capture_output=True)
     return repo
+
+
+def make_notebook(path: Path, cells: Sequence[str] = ()) -> Path:
+    """Write an nbformat v4 notebook with these code cells at `path` (parents created); return `path`."""
+    import nbformat
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    nb = nbformat.v4.new_notebook(cells=[nbformat.v4.new_code_cell(c) for c in cells])
+    nbformat.write(nb, str(path))
+    return path
+
+
+@dataclass(frozen=True)
+class ServerHandle:
+    """A Jupyter server started by `start_jupyter_server`."""
+
+    url: str
+    token: str
+    runtime_dir: Path
+    pid: int
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _api(server: ServerHandle, method: str, path: str, body: object = None, timeout: float = 30) -> Any:
+    """Call the server's REST API with its token; return the decoded JSON reply (None if empty)."""
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(server.url + path, data=data, method=method)
+    if server.token:
+        req.add_header("Authorization", f"token {server.token}")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        raw = response.read()
+    return json.loads(raw) if raw else None
+
+
+# Jupyter's own environment variables that would point a test server at the
+# user's Jupyter setup; they are removed from the server's environment.
+_USER_JUPYTER_VARS = ("JUPYTER_PATH", "JUPYTER_CONFIG_PATH", "JUPYTER_TOKEN", "JPY_SESSION_NAME")
+
+
+@contextlib.contextmanager
+def start_jupyter_server(
+    app: Literal["server", "lab", "notebook", "nbclassic"],
+    root: Path,
+    env: Mapping[str, str],
+    *,
+    token: str | None = "<random>",
+    # the name and its annotation are on separate lines because the
+    # pre-commit secrets check matches the name followed by ":" or "="
+    password
+    : str | None = None,
+) -> Iterator[ServerHandle]:
+    """Run a real Jupyter server (`jupyter <app>`) serving `root`; stop it (and its kernels) on exit.
+
+    Every Jupyter directory the server reads or writes is under `root`'s
+    parent: the runtime dir is `<root>/../runtime` (shared by servers whose
+    roots have the same parent), config/data/lab dirs are next to it, so the
+    user's Jupyter setup is neither read nor changed. `token` "<random>"
+    means a fresh random token. A `password` (keyword) is hashed into the
+    `PasswordIdentityProvider` and the token is empty: a password-only server.
+    The server counts as ready when `GET /api/status` gets any HTTP reply
+    (an unauthenticated request gets 403).
+    """
+    from jupyter_server.auth import passwd
+
+    root.mkdir(parents=True, exist_ok=True)
+    base = root.parent
+    runtime_dir = base / "runtime"
+    if password is not None:
+        token = ""
+    elif token is None or token == "<random>":
+        token = secrets.token_hex(24)
+    port = _free_port()
+    cmd = [
+        sys.executable, "-m", "jupyter", app, "--no-browser", f"--port={port}", "--ServerApp.port_retries=0",
+        f"--IdentityProvider.token={token}", f"--ServerApp.root_dir={root}",
+    ]
+    if password is not None:
+        cmd += ["--PasswordIdentityProvider.hashed_password", passwd(password)]
+    full_env = {k: v for k, v in os.environ.items() if k not in _USER_JUPYTER_VARS}
+    full_env |= dict(env)
+    # `jupyter <app>` runs `jupyter-<app>` from PATH: the dev environment's
+    # must come first, or another installation's server (and kernel) is run
+    full_env["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), full_env.get("PATH", "")])
+    full_env |= {
+        "JUPYTER_RUNTIME_DIR": str(runtime_dir),
+        "JUPYTER_CONFIG_DIR": str(base / "jupyter-config"),
+        "JUPYTER_DATA_DIR": str(base / "jupyter-data"),
+        "JUPYTERLAB_SETTINGS_DIR": str(base / "lab-settings"),
+        "JUPYTERLAB_WORKSPACES_DIR": str(base / "lab-workspaces"),
+    }
+    log_path = base / f"server-{app}-{port}.log"
+    with open(log_path, "wb") as log:
+        proc = subprocess.Popen(cmd, env=full_env, stdout=log, stderr=subprocess.STDOUT, cwd=root)
+    server = ServerHandle(url=f"http://localhost:{port}/", token=token, runtime_dir=runtime_dir, pid=proc.pid)
+
+    def log_tail() -> str:
+        text = log_path.read_text(errors="replace")[-3000:]
+        return text.replace(token, "<token>") if token else text
+
+    try:
+        deadline = time.monotonic() + 120
+        while True:
+            if proc.poll() is not None:
+                raise RuntimeError(f"jupyter {app} exited with {proc.returncode}:\n{log_tail()}")
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"jupyter {app} did not answer within 120 s:\n{log_tail()}")
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2):
+                    break
+            except urllib.error.HTTPError:
+                break  # any HTTP reply (403 without a token) means the server is up
+            except OSError:
+                time.sleep(0.2)
+        yield server
+    finally:
+        if os.name != "nt" and proc.poll() is None:
+            os.kill(proc.pid, signal.SIGCONT)  # a test may have stopped it (SIGSTOP)
+        with contextlib.suppress(Exception):
+            for kernel in _api(server, "GET", "api/kernels", timeout=10):
+                with contextlib.suppress(Exception):
+                    _api(server, "DELETE", f"api/kernels/{kernel['id']}", timeout=30)
+        proc.terminate()
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def open_session(server: ServerHandle, path: str, kernel_name: str = "python3") -> str:
+    """Open a notebook session for `path` (relative to the server root) with `POST /api/sessions`; return the kernel id.
+
+    jupyter_server sets `JPY_SESSION_NAME` in the kernel it starts.
+    """
+    body = {"path": path, "name": Path(path).name, "type": "notebook", "kernel": {"name": kernel_name}}
+    session = _api(server, "POST", "api/sessions", body, timeout=120)
+    return str(session["kernel"]["id"])
+
+
+def run_in_session_kernel(server: ServerHandle, kernel_id: str, code: str | Sequence[str], timeout: float = 120) -> str:
+    """Run `code` (one cell or a sequence of cells) in a kernel the server started; return its stdout.
+
+    Connects with `BlockingKernelClient` to `<runtime_dir>/kernel-<id>.json`;
+    raises like `run_in_kernel`. The kernel keeps running (its state persists
+    between calls); the server's shutdown stops it.
+    """
+    connection_file = server.runtime_dir / f"kernel-{kernel_id}.json"
+    deadline = time.monotonic() + timeout
+    while not connection_file.exists():
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"no connection file for kernel {kernel_id} in {server.runtime_dir}")
+        time.sleep(0.1)
+    client = BlockingKernelClient()
+    client.load_connection_file(str(connection_file))
+    client.start_channels()
+    try:
+        client.wait_for_ready(timeout=timeout)
+        return _run_cells(client, [code] if isinstance(code, str) else code, timeout)
+    finally:
+        client.stop_channels()

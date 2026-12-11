@@ -61,8 +61,8 @@ location (a known limitation).
 
 
 # pylint: disable=too-many-lines
-# (the Project class, the name helpers and the notebook-path lookup
-# together exceed pylint's 1000-line default)
+# (the Project class and the name helpers together exceed pylint's
+# 1000-line default)
 import atexit
 import contextlib
 import importlib
@@ -79,8 +79,6 @@ import warnings
 from importlib.metadata import PackageNotFoundError, distributions, version
 from os.path import expandvars
 from pathlib import Path
-from urllib.request import urlopen
-from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
 
 from packaging.utils import canonicalize_name
 
@@ -98,6 +96,7 @@ from davos.core.installers.base import (
     installer_env,
     same_path
 )
+from davos.core.notebook_path import get_notebook_path
 from davos.core.process import run_command
 
 
@@ -112,6 +111,9 @@ __all__ = [
     'use_default_project'
 ]
 
+
+# non-empty once the notebook-lookup fallback warning has been shown
+_FALLBACK_WARNED = []
 
 # absolute path that can never be created (its parent, `os.devnull`, is
 # not a directory); used as DAVOS_CONFIG_DIR when there is no home
@@ -1391,105 +1393,16 @@ def cleanup_project_dir_atexit(dirpath):
     _remove_dir_if_empty(dirpath)
 
 
-def get_notebook_path():
-    """
-    Get the absolute path to the current notebook.
-
-    Read the `JPY_SESSION_NAME` environment variable (set by Jupyter
-    Server >= 2 in the kernel's environment) if it is present. Otherwise,
-    use the Jupyter Server REST API and a smidge of the notebook CLI to
-    get the path to the current notebook. If running in a Jupyter
-    notebook, this returns the absolute path to the notebook file. If
-    running in Google Colab notebook, however, this returns just the
-    name of the notebook since Colab notebooks don't actually exist on
-    the Colab VM filesystem.
-
-    Returns
-    -------
-    str
-        The absolute path (Jupyter) or name (Colab) of the current
-    """
-    session_name = os.environ.get('JPY_SESSION_NAME')
-    if session_name:
-        # jupyter_server sets this to `<kernel cwd>/<name>` when it knows
-        # the file name, else to the session's URL path, which is
-        # relative to the server root. The kernel's cwd is the
-        # notebook's directory, so a relative value is resolved against it.
-        if os.path.isabs(session_name):
-            return str(Path(session_name).resolve())
-        return str(Path.cwd() / Path(session_name).name)
-
-    # imported here because ipykernel is only available (and only
-    # relevant) inside a notebook kernel
-    import ipykernel.connect    # pylint: disable=import-outside-toplevel
-
-    kernel_filepath = ipykernel.connect.get_connection_file()
-    kernel_id = kernel_filepath.split('/kernel-')[-1].split('.json')[0]
-
-    nbserver_list_cmd = ['jupyter', config._jupyter_interface, 'list']    # pylint: disable=protected-access
-    try:
-        running_nbservers_stdout = run_command(nbserver_list_cmd, live=False).stdout
-    except (subprocess.CalledProcessError, OSError) as e:
-        # raise RuntimeError so it's caught by `use_default_project` and
-        # the fallback project is used
-        raise RuntimeError(
-            "Shell command to get running Jupyter servers "
-            f"({' '.join(nbserver_list_cmd)}) failed"
-        ) from e
-
-    for line in running_nbservers_stdout.splitlines():
-        # should only need to exclude first line ("Currently running
-        # servers:"), but handle safely in case output format changes in
-        # the future
-        if not line.strip().startswith('http'):
-            continue
-
-        nbserver_url, nbserver_root_dir = line.split('::')
-        nbserver_url = nbserver_url.strip()
-        nbserver_root_dir = nbserver_root_dir.strip().rstrip('/')
-
-        notebook_api_url = urljoin(nbserver_url, '/api/sessions')
-        parsed_url = urlparse(nbserver_url)
-        if parsed_url.query:
-            # get just the NotebookApp token in case there are multiple parts
-            token_param = {'token': parse_qs(parsed_url.query)['token'][0]}
-            notebook_api_url = f'{notebook_api_url}?{urlencode(token_param)}'
-
-        with urlopen(notebook_api_url, timeout=10) as response:
-            response_data = response.read().decode('utf-8')
-
-        response_json = json.loads(response_data)
-        for session in response_json:
-            if session['kernel']['id'] == kernel_id:
-                if config.environment == 'Colaboratory':
-                    # Colab notebooks don't actually live on Colab VM
-                    # filesystem, so just use notebook name
-                    return unquote(session['notebook']['name'])
-
-                notebook_relpath = unquote(session['notebook']['path'])
-                return f'{nbserver_root_dir}/{notebook_relpath}'
-
-    # VS Code doesn't actually start a Jupyter server when connecting to
-    # kernels, so the Jupyter API won't work. Fortunately, it's easy to
-    # check if the notebook is being run through VS Code, and to get its
-    # absolute path, if so.
-    # environment variable defined only if running in VS Code
-    if os.getenv('VSCODE_PID') is not None:
-        # global variable that holds absolute path to notebook file
-        return config.ipython_shell.user_ns['__vsc_ipynb_file__']
-
-    # shouldn't ever get here, but just in case
-    raise RuntimeError("Could not find notebook path for current kernel")
-
-
 def _notebook_path_or_fallback():
     """
     Get the notebook path, or `"davos-fallback"` if it can't be found.
 
     Any failure of the notebook lookup (no Jupyter server, a kernel run
     through an IDE, a network error, unexpected server output, ...)
-    degrades to the generic fallback project with a `UserWarning`;
-    `import davos` must never raise because of it.
+    degrades to the generic fallback project with a `UserWarning`, shown
+    at most once per session (the lookup's failure is cached, so every
+    later call would repeat it); `import davos` must never raise because
+    of it.
 
     Returns
     -------
@@ -1499,12 +1412,14 @@ def _notebook_path_or_fallback():
     try:
         return get_notebook_path()
     except Exception as e:    # pylint: disable=broad-exception-caught
-        warnings.warn(
-            "Failed to identify notebook path "
-            f"({type(e).__name__}: {e}). Falling back to generic default "
-            "project",
-            category=UserWarning
-        )
+        if not _FALLBACK_WARNED:
+            _FALLBACK_WARNED.append(True)
+            warnings.warn(
+                "Failed to identify notebook path "
+                f"({type(e).__name__}: {e}). Falling back to generic default "
+                "project",
+                category=UserWarning
+            )
         return "davos-fallback"
 
 
