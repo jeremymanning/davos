@@ -75,8 +75,8 @@ def run_in_kernel(
         manager.shutdown_kernel(now=True)
 
 
-def _run_cells(client: Any, cells: Sequence[str], timeout: float) -> str:
-    """Run `cells` in order through a started kernel client; return stdout or raise like `run_in_kernel`."""
+def _run_cells(client: Any, cells: Sequence[str], timeout: float, include_stderr: bool = False) -> str:
+    """Run `cells` in order through a started kernel client; return stdout (then stderr, if asked) or raise like `run_in_kernel`."""
     out: list[str] = []
     err: list[str] = []
     ename = ""
@@ -105,7 +105,7 @@ def _run_cells(client: Any, cells: Sequence[str], timeout: float) -> str:
         if not (isinstance(exc_type, type) and issubclass(exc_type, Exception)):
             exc_type = RuntimeError
         raise exc_type(f"kernel reported {ename}:\n{''.join(err)}\n(stdout: {''.join(out)!r})")
-    return "".join(out)
+    return "".join(out) + ("".join(err) if include_stderr else "")
 
 
 def ipython_script(cell: str, epilogue: str = "") -> str:
@@ -383,8 +383,12 @@ def open_session(server: ServerHandle, path: str, kernel_name: str = "python3") 
     return str(session["kernel"]["id"])
 
 
-def run_in_session_kernel(server: ServerHandle, kernel_id: str, code: str | Sequence[str], timeout: float = 120) -> str:
+def run_in_session_kernel(
+    server: ServerHandle, kernel_id: str, code: str | Sequence[str], timeout: float = 120, *, include_stderr: bool = False
+) -> str:
     """Run `code` (one cell or a sequence of cells) in a kernel the server started; return its stdout.
+
+    With `include_stderr`, the kernel's stderr (warnings included) follows stdout.
 
     Connects with `BlockingKernelClient` to `<runtime_dir>/kernel-<id>.json`;
     raises like `run_in_kernel`. The kernel keeps running (its state persists
@@ -401,6 +405,6 @@ def run_in_session_kernel(server: ServerHandle, kernel_id: str, code: str | Sequ
     client.start_channels()
     try:
         client.wait_for_ready(timeout=timeout)
-        return _run_cells(client, [code] if isinstance(code, str) else code, timeout)
+        return _run_cells(client, [code] if isinstance(code, str) else code, timeout, include_stderr)
     finally:
         client.stop_channels()

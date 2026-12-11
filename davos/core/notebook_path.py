@@ -36,6 +36,7 @@ import contextlib
 import json
 import os
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -193,16 +194,40 @@ def _display_url(url):
     return urlunsplit((parts.scheme, netloc, parts.path, '', ''))
 
 
+def _connect(host, port, deadline):
+    """A TCP socket connected to `host`:`port`, trying no later than `deadline`."""
+    error = OSError(f'cannot connect to {host}:{port}')
+    for family, kind, proto, _, address in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        sock = socket.socket(family, kind, proto)
+        try:
+            sock.settimeout(remaining)
+            sock.connect(address)
+        except OSError as e:
+            sock.close()
+            error = e
+            continue
+        return sock
+    raise error
+
+
 def _get_json(url, token, timeout):
     """
     `GET url` and decode its JSON body, in at most `timeout` seconds.
 
-    The request runs in a daemon thread that is abandoned (its socket
-    shut down) when `timeout` runs out, so neither a server that never
-    answers nor one that trickles its answer a byte at a time can make
-    this take longer (a socket timeout applies to each read only).
-    `http.client` is used directly: it never uses a proxy and never
-    follows a redirect, so the token only reaches this server.
+    The request runs in a daemon thread. Its connect attempts end by
+    the deadline; when the deadline passes later, the socket is shut
+    down, which ends any blocked read at once, and the thread closes
+    the connection and ends. So neither a server that never answers nor
+    one that trickles its answer a byte at a time can make this take
+    longer (a socket timeout alone bounds each read, not the request),
+    and no thread outlives the request. `http.client` is used directly:
+    it never uses a proxy and never follows a redirect, so the token
+    only reaches this server; its debug output is turned off for this
+    connection, so `http.client.HTTPConnection.debuglevel` set by user
+    code can't print the token.
 
     Returns
     -------
@@ -210,18 +235,39 @@ def _get_json(url, token, timeout):
         The decoded JSON, or `None` on any error, a status other than
         200, a body over `_MAX_RESPONSE_BYTES`, or after `timeout`.
     """
+    deadline = time.monotonic() + timeout
     parts = urlsplit(url)
-    connection_class = HTTPSConnection if parts.scheme == 'https' else HTTPConnection
     target = urlunsplit(('', '', parts.path or '/', parts.query, ''))
     headers = {'Authorization': f'token {token}'} if token else {}
     result = []
+    lock = threading.Lock()
+    abandoned = []
     try:
-        connection = connection_class(parts.hostname, parts.port, timeout=timeout)
+        host = parts.hostname
+        port = parts.port or (443 if parts.scheme == 'https' else 80)
+        if parts.scheme == 'https':
+            connection = HTTPSConnection(host, port, timeout=timeout)
+        else:
+            connection = HTTPConnection(host, port, timeout=timeout)
     except Exception:    # pylint: disable=broad-exception-caught
         return None
+    # never print the request (and its token), whatever the class default
+    connection.set_debuglevel(0)
 
     def request():
         try:
+            sock = _connect(host, port, deadline)
+            if parts.scheme == 'https':
+                sock = ssl.create_default_context().wrap_socket(
+                    sock, server_hostname=host, do_handshake_on_connect=False
+                )
+            with lock:
+                connection.sock = sock
+                if abandoned:
+                    return
+            if parts.scheme == 'https':
+                # after `connection.sock` is set, so the deadline can end it
+                sock.do_handshake()
             connection.request('GET', target, headers=headers)
             response = connection.getresponse()
             if response.status != 200:
@@ -232,18 +278,21 @@ def _get_json(url, token, timeout):
         # any failure (connection, timeout, bad JSON) means "no answer"
         except Exception:    # pylint: disable=broad-exception-caught
             pass
+        finally:
+            connection.close()
 
     worker = threading.Thread(target=request, name='davos-notebook-lookup', daemon=True)
     worker.start()
     worker.join(timeout)
     if worker.is_alive():
-        # wake the blocked read so the thread ends; its result is ignored
-        sock = connection.sock
-        if sock is not None:
-            with contextlib.suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
+        with lock:
+            abandoned.append(True)
+            sock = connection.sock
+            if sock is not None:
+                # ends the thread's blocked read; the thread closes it
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
         return None
-    connection.close()
     return result[0] if result else None
 
 

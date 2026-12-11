@@ -339,19 +339,29 @@ def test_lookup_budget_is_strict_with_trickling_servers(tmp_path):
         env = {k: v for k, v in os.environ.items() if k != "JPY_SESSION_NAME"}
         env |= {"DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_RUNTIME_DIR": str(runtime)}
         cell = """\
-import json, time, warnings
+import gc, json, threading, time, warnings
+def lookup_threads():
+    return [t for t in threading.enumerate() if t.name == 'davos-notebook-lookup']
 with warnings.catch_warnings(record=True) as rec:
     warnings.simplefilter('always')
     t0 = time.monotonic()
     import davos
     t1 = time.monotonic()
-    from davos.core.notebook_path import get_notebook_path
+    from davos.core.notebook_path import LOOKUP_TIMEOUT, get_notebook_path
     try:
         get_notebook_path(refresh=True)
     except Exception as e:
         err = f'{type(e).__name__}: {e}'
     t2 = time.monotonic()
-print(json.dumps({'import_s': t1 - t0, 'refresh_s': t2 - t1, 'error': err, 'project': davos.config.project.name}))
+    # every abandoned request's thread ends (and closes its socket) within one LOOKUP_TIMEOUT
+    while lookup_threads() and time.monotonic() < t2 + LOOKUP_TIMEOUT:
+        time.sleep(0.02)
+    threads_end_s = time.monotonic() - t2
+    alive = len(lookup_threads())
+    gc.collect()
+resource = [str(w.message) for w in rec if issubclass(w.category, ResourceWarning)]
+print(json.dumps({'import_s': t1 - t0, 'refresh_s': t2 - t1, 'error': err, 'project': davos.config.project.name,
+                  'alive': alive, 'threads_end_s': threads_end_s, 'resource_warnings': resource}))
 """
         res = json.loads(run_in_kernel(cell, env, timeout=60))
     finally:
@@ -364,6 +374,10 @@ print(json.dumps({'import_s': t1 - t0, 'refresh_s': t2 - t1, 'error': err, 'proj
     assert "1 not asked: time budget used up" in res["error"], res["error"]
     for elapsed in (res["import_s"], res["refresh_s"]):
         assert LOOKUP_BUDGET - 0.5 < elapsed < LOOKUP_BUDGET + 0.5, res
+    # review round 2: no request thread outlives the lookup, no socket is left unclosed
+    print(f"lookup threads ended {res['threads_end_s']:.3f} s after the lookup")
+    assert res["alive"] == 0, res
+    assert res["resource_warnings"] == [], res
 
 
 def test_vscode_path_is_resolved(tmp_path):
@@ -380,3 +394,28 @@ def test_vscode_path_is_resolved(tmp_path):
         "from davos.core.notebook_path import get_notebook_path\nprint(get_notebook_path(refresh=True))",
     ]
     assert run_in_kernel(cells, env).strip() == str(nb.resolve())
+
+
+def test_http_debuglevel_does_not_print_the_token(tmp_path):
+    """Review round 2: user code that turns on http.client debugging must not make the lookup print the token."""
+    _require_servers()
+    nb = make_notebook(tmp_path / "root" / "nb.ipynb")
+    with start_jupyter_server("lab", tmp_path / "root", env=_env(tmp_path)) as s:
+        kid = open_session(s, "nb.ipynb")
+        port = s.url.rsplit(":", 1)[1].strip("/")
+        setup = (
+            "import http.client, threading\n"
+            "http.client.HTTPConnection.debuglevel = 1\n"
+            # control: debug output of a request made in a thread reaches the captured output
+            "def _control():\n"
+            f"    c = http.client.HTTPConnection('localhost', {port}, timeout=10)\n"
+            "    c.request('GET', '/api/status', headers={'X-Control': 'visible'})\n"
+            "    c.getresponse().read()\n"
+            "    c.close()\n"
+            "_t = threading.Thread(target=_control)\n_t.start()\n_t.join()\n"
+        )
+        out = run_in_session_kernel(s, kid, [setup, LOOKUP_CELL], include_stderr=True)
+    assert "X-Control: visible" in out, out  # the capture sees http.client's debug output
+    res = json.loads(next(line for line in out.splitlines() if line.startswith('{"path"')))
+    assert res["path"] == res["project"] == str(nb.resolve())
+    assert s.token not in out
