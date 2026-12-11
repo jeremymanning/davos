@@ -19,6 +19,7 @@ __all__ = ['DavosConfig']
 
 
 import contextlib
+import math
 import os
 import pprint
 import shutil
@@ -117,6 +118,12 @@ class DavosConfig(metaclass=SingletonConfig):
                 construct specific to `davos`. For additional info, see
                 https://github.com/ContextLab/davos#readme and
                 the `davos.core.project` module.
+            restart_timeout : int or float
+                How many seconds `davos` waits for the notebook to
+                restart the kernel after asking it to (with `auto_rerun`
+                set) before it raises the conflict error with a note on
+                restarting by hand (default: `30`). Must be greater than
+                0.
             suppress_stdout: bool
                 If `True` (default: `False`), suppress all unnecessary
                 output issued by the program. This is often useful when
@@ -206,6 +213,7 @@ class DavosConfig(metaclass=SingletonConfig):
         self._confirm_install = False
         self._noninteractive = False
         self._project = None
+        self._restart_timeout = 30.0
         self._suppress_stdout = False
         self._pip_executable = self._default_pip_executable
         self._pip_executable_explicit = False
@@ -225,6 +233,7 @@ class DavosConfig(metaclass=SingletonConfig):
             'noninteractive',
             'pip_executable',
             'project',
+            'restart_timeout',
             'suppress_stdout',
             'smuggled'
         ]
@@ -440,6 +449,25 @@ class DavosConfig(metaclass=SingletonConfig):
             request_outside_project_consent()
         else:
             self._outside_project_consent = None
+
+    @property
+    def restart_timeout(self) -> float:
+        return self._restart_timeout
+
+    @restart_timeout.setter
+    def restart_timeout(self, value):
+        if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0
+        ):
+            raise DavosConfigError(
+                'restart_timeout',
+                "field may be a number of seconds greater than 0 (an int or "
+                "a float)"
+            )
+        self._restart_timeout = float(value)
 
     @property
     def smuggled(self):

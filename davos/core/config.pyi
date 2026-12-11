@@ -37,6 +37,7 @@ class DavosConfig(metaclass=SingletonConfig):
     _pip_executable_explicit: bool
     _project: AbstractProject | ConcreteProject | None
     _repr_formatter: PrettyPrinter
+    _restart_timeout: float
     _smuggled: dict[str, str]
     _stdlib_modules: frozenset[str]
     _suppress_stdout: bool
@@ -88,6 +89,10 @@ class DavosConfig(metaclass=SingletonConfig):
     def project(self) -> ConcreteProject | None: ...
     @project.setter
     def project(self, proj: AbstractProject | ConcreteProject | PosixPath | str | None) -> None: ...
+    @property
+    def restart_timeout(self) -> float: ...
+    @restart_timeout.setter
+    def restart_timeout(self, value: float) -> None: ...
     @property
     def smuggled(self) -> dict[str, str]: ...
     @smuggled.setter

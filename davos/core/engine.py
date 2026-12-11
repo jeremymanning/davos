@@ -26,7 +26,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
-from davos.core import consent
+from davos.core import consent, restart
 from davos.core.exceptions import (
     ImportedPackageConflictError,
     InstallerError,
@@ -54,6 +54,7 @@ __all__ = [
     "current_target",
     "dist_modules",
     "find_conflicts",
+    "imported_at_startup",
     "installed_view",
     "is_satisfied",
     "loaded_version",
@@ -195,6 +196,21 @@ def _loaded_version(canonical: str, by_dist: dict[str, set[str]]) -> tuple[bool,
     return imported, None
 
 
+def _imported_at_startup(canonical: str, by_dist: dict[str, set[str]]) -> bool:
+    """Whether a module of `canonical` was imported when `import davos` finished."""
+    return any(module in _startup_modules for module in _dist_modules(canonical, by_dist))
+
+
+def imported_at_startup(dist: str) -> bool:
+    """
+    Whether a module of distribution `dist` was imported by the time
+    `import davos` finished (by davos itself, IPython, the kernel, or
+    code that ran before): restarting the interpreter imports it again,
+    so a restart can't resolve a conflict with it.
+    """
+    return _imported_at_startup(canonicalize_name(dist), _modules_by_dist())
+
+
 def loaded_version(dist: str) -> str | None:
     """
     The version of `dist` that is imported: the version installed in the
@@ -245,17 +261,23 @@ def _conflict_error(
             f"{c.name} {old} is already imported; smuggling {name} would change it to "
             f"{c.new_version or 'a version known only after the install'}. "
         )
-        modules = _dist_modules(c.name, by_dist)
-        if any(module in _startup_modules for module in modules):
+        if _imported_at_startup(c.name, by_dist):
             line += (
                 f"{c.name} was imported before davos was (by davos itself, IPython, or code "
                 f"that ran first), so it can't be smuggled before importing {c.name}: change "
                 f"{c.name} in the environment that runs this code"
             )
-            if name.partition(".")[0] in modules:
+            if name.partition(".")[0] in _dist_modules(c.name, by_dist):
+                # the conflicting package is the one being smuggled
                 line += "."
+                imported = name
             else:
                 line += f", or smuggle a version of {name} that works with {c.name} {old}."
+                imported = c.name
+            line += (
+                f" If this code imports {imported} itself before importing davos, import davos "
+                f"first and smuggle {imported} instead."
+            )
         else:
             line += f"Restart the interpreter, or smuggle this before importing {c.name}."
         lines.append(line)
@@ -635,7 +657,10 @@ def smuggle(name: str, onion: str | None = None, *, top_level: bool = False) -> 
     ------
     davos.core.exceptions.ImportedPackageConflictError
         If installing would change an already-imported package (nothing
-        is installed).
+        is installed). In a notebook where restarting the kernel can
+        resolve it, a note says how; with `auto_rerun` set, the notebook
+        is first asked to restart the kernel and rerun the cells (see
+        `davos.core.restart.handle_conflict`).
     davos.core.exceptions.InstallerUnavailableError
         If no usable installer can install the package.
     davos.core.exceptions.OutsideProjectError
@@ -656,18 +681,23 @@ def smuggle(name: str, onion: str | None = None, *, top_level: bool = False) -> 
     smuggled = config.smuggled
     plan = None
     if not (smuggled.get(top) == parsed.cache_key and top in sys.modules):
-        if _is_bare(parsed):
-            satisfied, dist, view = is_satisfied(parsed), None, {}
-        else:
-            view = installed_view()
-            dist = _satisfied_dist(parsed, view)
-            satisfied = dist is not None
-        if not satisfied:
-            plan = _install(request)
-        elif dist is not None:
-            loaded = loaded_version(dist)
-            if loaded is not None and not _same_version(loaded, view[dist]):
-                raise _conflict_error(name, (PlannedChange(dist, loaded, view[dist]),))
+        try:
+            if _is_bare(parsed):
+                satisfied, dist, view = is_satisfied(parsed), None, {}
+            else:
+                view = installed_view()
+                dist = _satisfied_dist(parsed, view)
+                satisfied = dist is not None
+            if not satisfied:
+                plan = _install(request)
+            elif dist is not None:
+                loaded = loaded_version(dist)
+                if loaded is not None and not _same_version(loaded, view[dist]):
+                    raise _conflict_error(name, (PlannedChange(dist, loaded, view[dist]),))
+        except ImportedPackageConflictError as e:
+            # a restart may resolve it: say how (or ask the notebook to)
+            restart.handle_conflict(e)
+            raise
     obj = get_loader().load(request, plan)
     if not (_is_bare(parsed) and top in smuggled):
         smuggled[top] = parsed.cache_key

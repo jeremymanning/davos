@@ -512,6 +512,7 @@ def _colab_name_from_frontend(timeout, tried=None):
     # google.colab exists only in Colab (and Colab-like) environments
     # pylint: disable-next=import-outside-toplevel,import-error
     from google.colab import _message
+    start = time.monotonic()
     try:
         reply = _message.blocking_request('get_ipynb', timeout_sec=timeout)
     except Exception as e:    # pylint: disable=broad-exception-caught
@@ -519,8 +520,13 @@ def _colab_name_from_frontend(timeout, tried=None):
             tried.append(f"the Colab front-end (get_ipynb failed: {type(e).__name__})")
         return None
     if reply is None:
+        # blocking_request returns None both after `timeout` without a
+        # reply and at once for a reply without a `data` field
         if tried is not None:
-            tried.append(f"the Colab front-end (get_ipynb: no reply within {timeout:.3g} s)")
+            if time.monotonic() - start < timeout:
+                tried.append("the Colab front-end (get_ipynb: a reply without notebook data)")
+            else:
+                tried.append(f"the Colab front-end (get_ipynb: no reply within {timeout:.3g} s)")
         return None
     name = reply
     for key in ('ipynb', 'metadata', 'colab', 'name'):

@@ -48,28 +48,21 @@ def _deactivate_helper(smuggle_func, parser_func):    # pylint: disable=unused-a
 
 
 # noinspection PyUnusedLocal
-def auto_restart_rerun(pkgs):
+def auto_restart_rerun(pkgs, timeout):    # pylint: disable=unused-argument
     """
     Pure Python implementation of `auto_restart_rerun`.
 
-    Raises `NotImplementedError` whenever called, as `davos` does not
-    yet support non-interactive Python environments.
+    A no-op: there is no notebook to restart outside IPython (and
+    `davos.core.restart.handle_conflict` doesn't ask for a restart
+    there).
 
     Parameters
     ----------
-    pkgs : list of str
-        Packages that could not be reloaded without restarting the
-        runtime.
-
-    Raises
-    -------
-    NotImplementedError
-        In all cases.
+    pkgs : sequence of str
+        The imported distributions a restart would replace.
+    timeout : float
+        Seconds to wait for the restart.
     """
-    raise NotImplementedError(
-        "automatic rerunning not available in non-interactive Python (this "
-        "function should not be reachable through normal use)."
-    )
 
 
 def generate_parser_func(line_parser):
@@ -94,25 +87,14 @@ def generate_parser_func(line_parser):
 
 
 # noinspection PyUnusedLocal
-def prompt_restart_rerun_buttons(pkgs):
+def prompt_restart_rerun_buttons(pkgs):    # pylint: disable=unused-argument
     """
     Pure Python implementation of `prompt_restart_rerun_buttons`.
 
-    Raises `NotImplementedError` whenever called, as button-based input
-    prompts are not available outside notebook environments.
+    A no-op: there are no buttons to display outside a notebook.
 
     Parameters
     ----------
-    pkgs : list of str
-        Packages that could not be reloaded without restarting the
-        runtime.
-
-    Raises
-    -------
-    NotImplementedError
-        In all cases.
+    pkgs : sequence of str
+        The imported distributions a restart would replace.
     """
-    raise NotImplementedError(
-        "button-based user input prompts are not available in non-interactive "
-        "Python (this function should not be reachable through normal use)."
-    )

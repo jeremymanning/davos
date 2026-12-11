@@ -124,6 +124,7 @@ exclude-protected = [
     "_ipython_shell",
     "_outside_project_consent",
     "_pip_executable",
+    "_restart_timeout",
     "_smuggled",
     "_stdlib_modules",
     # IPython.core.interactiveshell.InteractiveShell methods

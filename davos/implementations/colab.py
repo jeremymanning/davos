@@ -7,7 +7,7 @@ __all__ = ['auto_restart_rerun', 'prompt_restart_rerun_buttons']
 from IPython.core.display import _display_mimetype
 
 
-def auto_restart_rerun(pkgs):
+def auto_restart_rerun(pkgs, timeout):    # pylint: disable=unused-argument
     """
     Colab-specific implementation of `auto_restart_rerun`.
 
@@ -20,9 +20,10 @@ def auto_restart_rerun(pkgs):
 
     Parameters
     ----------
-    pkgs : list of str
-        Packages that could not be reloaded without restarting the
-        runtime.
+    pkgs : sequence of str
+        The imported distributions a restart would replace.
+    timeout : float
+        Seconds to wait for the restart.
 
     Raises
     -------
@@ -47,9 +48,8 @@ def prompt_restart_rerun_buttons(pkgs):
 
     Parameters
     ----------
-    pkgs : list of str
-        Packages that could not be reloaded without restarting the
-        runtime.
+    pkgs : sequence of str
+        The imported distributions a restart would replace.
     """
     _display_mimetype(
         "application/vnd.colab-display-data+json",

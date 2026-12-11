@@ -26,9 +26,9 @@ implemented:
 
 - `JS_FUNCTIONS.jupyter.displayButtonPrompt`
     Displays any number of buttons in the output area of the current
-    cell for user selection and (in tandem with
-    `davos.implementations.jupyter.prompt_restart_rerun_buttons`) blocks
-    further code execution until one is clicked. Each button can
+    cell for user selection (used by
+    `davos.implementations.jupyter.prompt_restart_rerun_buttons`, which
+    does not wait for a click). Each button can
     optionally trigger a JavaScript-based callback when clicked, and/or
     send a "result" value from the notebook frontend to the Python
     kernel, which is automatically converted from a JavaScript type to a

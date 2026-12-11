@@ -135,6 +135,7 @@ def configure(
         noninteractive=...,
         pip_executable=...,
         project=...,
+        restart_timeout=...,
         suppress_stdout=...
 ):
     """
@@ -162,6 +163,9 @@ def configure(
         real file.
     project : str, pathlib.Path, None, or davos.Project, optional
         Value to assign to "`project`" field.
+    restart_timeout : int or float, optional
+        Value to assign to "`restart_timeout`" field (seconds, greater
+        than 0).
     suppress_stdout : bool, optional
         Value to assign to "`suppress_stdout`" field.
 
@@ -443,6 +447,10 @@ except OSError as _e:
     )
 
 use_default_project()
+
+# a restart davos asked for in the previous kernel session (the loop
+# guard: see `davos.core.restart`)
+davos.core.restart.consume_restart_marker()
 
 # what is imported by now can't be smuggled "before importing it" (see
 # `davos.core.engine._conflict_error`)

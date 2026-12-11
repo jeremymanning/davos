@@ -398,7 +398,9 @@ def test_conflict_message_for_a_startup_dependency():
         "packaging 26.4 is already imported; smuggling deprecation would change it to 24.0. "
         "packaging was imported before davos was (by davos itself, IPython, or code that ran first), "
         "so it can't be smuggled before importing packaging: change packaging in the environment that "
-        "runs this code, or smuggle a version of deprecation that works with packaging 26.4."
+        "runs this code, or smuggle a version of deprecation that works with packaging 26.4. "
+        "If this code imports packaging itself before importing davos, import davos first and "
+        "smuggle packaging instead."
     )
 
 

@@ -102,7 +102,7 @@ def test_colab_name_with_space_from_server_session(tmp_path):
     assert json.loads(out) == ["my notebook 100%25.ipynb", "my notebook 100%25.ipynb"], out
 
 
-def _run_answering_colab_requests(code: str, env: dict[str, str], ipynb: dict[str, Any], timeout: float = 120) -> tuple[str, list[str]]:
+def _run_answering_colab_requests(code: str, env: dict[str, str], ipynb: dict[str, Any] | None, timeout: float = 120) -> tuple[str, list[str]]:
     """Run `code` in a `colab` kernel while `ColabFrontend` answers its `get_ipynb` requests with `ipynb`.
 
     Returns stdout and the request types the front-end saw.
@@ -180,6 +180,19 @@ def test_colab_frontend_reply_without_name_falls_back(tmp_path):
     assert res["project"] == "davos-fallback", res
     failed = [m for m in res["warnings"] if "notebook path" in m]
     assert len(failed) == 1 and "get_ipynb: the reply has no notebook name" in failed[0], res
+    assert res["dt"] < 3.0, res
+
+
+def test_colab_frontend_reply_without_data_is_named_as_such(tmp_path):
+    """A `get_ipynb` reply without a `data` field (blocking_request returns None at once) isn't called "no reply"."""
+    _colab_spec_dir()
+    out, requests = _run_answering_colab_requests(LOOKUP_CELL, _kernel_env(tmp_path), None)
+    res = json.loads(out)
+    assert requests == ["get_ipynb"], requests
+    assert res["project"] == "davos-fallback", res
+    failed = [m for m in res["warnings"] if "notebook path" in m]
+    assert len(failed) == 1 and "the Colab front-end (get_ipynb: a reply without notebook data)" in failed[0], res
+    assert "no reply" not in failed[0], res
     assert res["dt"] < 3.0, res
 
 

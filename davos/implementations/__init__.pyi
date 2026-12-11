@@ -1,5 +1,5 @@
-from collections.abc import Callable
-from typing import Final, Literal, NoReturn, Protocol
+from collections.abc import Callable, Sequence
+from typing import Final, Literal, Protocol
 from davos.core.config import DavosConfig
 
 __all__ = list[Literal['auto_restart_rerun', 'full_parser', 'generate_parser_func', 'prompt_restart_rerun_buttons']]
@@ -17,11 +17,11 @@ FullParserFunc = LineParserFunc | IPyPost7FullParserFunc
 _activate_helper: Callable[[SmuggleFunc, FullParserFunc], None]
 _deactivate_helper: Callable[[SmuggleFunc, FullParserFunc], None]
 _set_custom_showsyntaxerror: Callable[[], None]
-auto_restart_rerun: Callable[[list[str]], NoReturn]
+auto_restart_rerun: Callable[[Sequence[str], float], None]
 full_parser: FullParserFunc
 generate_parser_func: Callable[[LineParserFunc], FullParserFunc]
 import_environment: Final[Literal['Colaboratory', 'IPython>=7.0', 'Python']]
-prompt_restart_rerun_buttons: Callable[[list[str]], object | None]
+prompt_restart_rerun_buttons: Callable[[Sequence[str]], None]
 
 def _active_fget(conf: DavosConfig) -> bool: ...
 def _active_fset(conf: DavosConfig, value: bool) -> None: ...

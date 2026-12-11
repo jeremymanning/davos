@@ -11,8 +11,9 @@ iopub message `colab_request` (metadata `colab_request_type`,
 and stdin socket, so it works next to any other client, e.g. nbclient's)
 that answers `get_ipynb` with the notebook, whose `metadata.colab.name`
 is the notebook's name, the way the hosted front-end is assumed to (U1:
-the reply's shape is unconfirmed; Maintainer action 2 checks it). Other
-request types are recorded and not answered (they time out).
+the reply's shape is unconfirmed; Maintainer action 2 checks it); with
+`ipynb=None` the reply has no `data` field. Other request types are
+recorded and not answered (they time out).
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from jupyter_client import BlockingKernelClient
 class ColabFrontend:
     """Answer `get_ipynb` requests of the kernel behind `connection_file` while in use (a context manager)."""
 
-    def __init__(self, connection_file: str, ipynb: dict[str, Any]) -> None:
+    def __init__(self, connection_file: str, ipynb: dict[str, Any] | None) -> None:
         self.connection_file = connection_file
         self.ipynb = ipynb
         # request types seen, in order
@@ -75,7 +76,9 @@ class ColabFrontend:
                 kind = msg["metadata"].get("colab_request_type")
                 self.requests.append(str(kind))
                 if kind == "get_ipynb":
-                    value = {"type": "colab_reply", "colab_msg_id": msg["metadata"]["colab_msg_id"], "data": {"ipynb": self.ipynb}}
+                    value = {"type": "colab_reply", "colab_msg_id": msg["metadata"]["colab_msg_id"]}
+                    if self.ipynb is not None:
+                        value["data"] = {"ipynb": self.ipynb}
                     client.session.send(client.stdin_channel.socket, "input_reply", content={"value": value})
         finally:
             with contextlib.suppress(Exception):
