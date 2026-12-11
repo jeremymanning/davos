@@ -22,15 +22,18 @@ whose values are function definitions:
     cannot be replaced in it.
 
 - `JS_FUNCTIONS.jupyter.requestRestart`
-    Defines `davosRequestRestart(element, kernelId, createdAt, maxAge)`
+    Defines `davosRequestRestart(element, kernelId, createdAt, maxAge,
+    nonce)`
     (used by `davos.implementations.jupyter.auto_restart_rerun`): in
     JupyterLab and Notebook 7, runs JupyterLab's "restart kernel and run
     up to selected cell" command on the running cell's notebook (found
     through the React props of toolbar buttons), or restarts the kernel
     through the Jupyter server's REST API where that command can't be
-    found; in the classic Notebook, calls `restartRunCellsAbove`. It
-    acts only on a live request, never when a saved notebook replays
-    the output. It reads one test-only switch,
+    found or this notebook can't be made the current one; in the
+    classic Notebook, calls `restartRunCellsAbove`. It acts only on a
+    live request, never when a saved notebook replays the output, and
+    at most once per request in a browser (however many views of the
+    notebook run the output). It reads one test-only switch,
     `window.__davos_test_options__ = {skipRegistry: true}`, which only
     davos's browser tests set (to run the REST fallback); davos never
     sets it.
@@ -133,18 +136,29 @@ JS_FUNCTIONS = DotDict({
              *
              * - Classic Notebook (`Jupyter.notebook`): `restartRunCellsAbove()`.
              * - JupyterLab / Notebook 7: select the running cell, find JupyterLab's
-             *   command registry through the React props of toolbar buttons, and run
-             *   `notebook:restart-and-run-to-selected` on this cell's notebook panel
-             *   (JupyterLab asks "Restart Kernel?"). Cancel restarts nothing.
-             * - No registry found, or the command failed: restart the kernel through
+             *   command registry through the React props of toolbar buttons, make
+             *   this cell's notebook the current one (`tabsmenu:activate-by-id`:
+             *   JupyterLab < 4.1 runs the command below on the current notebook,
+             *   whatever its `widgetId`), and run `notebook:restart-and-run-to-selected`
+             *   on it (JupyterLab asks "Restart Kernel?"). Cancel restarts nothing.
+             * - No registry found, no way to make this notebook the current one
+             *   (no `tabsmenu:activate-by-id` and more than one notebook in the
+             *   page), or a command failed: restart the kernel `kernelId` through
              *   the server's REST API; the cells are not rerun (the note the kernel
              *   wrote before this output says to run them).
              *
+             * Each request acts at most once in a browser. The first view of the
+             * output to get here records `nonce` in localStorage (in a page
+             * global where localStorage can't be used); any other view of it (a
+             * second tab, JupyterLab's "New View for Notebook") and any later run
+             * of it (reloading a saved notebook) does nothing.
+             *
              * Replay guard: a saved notebook keeps this output, and a trusted one
-             * runs it again when it is opened. Before doing anything, the kernel's
-             * state is read from the server: the request is acted on only if the
-             * kernel exists, is busy (waiting for this restart) and the request is
-             * younger than `maxAge` seconds by the server's clock.
+             * runs it again when it is opened (also in another browser). Before
+             * doing anything, the kernel's state is read from the server: the
+             * request is acted on only if the kernel exists, is busy (waiting for
+             * this restart) and the request is younger than `maxAge` seconds by the
+             * server's clock. If the state can't be read, nothing is done.
              *
              * Test-only: `window.__davos_test_options__ = {skipRegistry: true}`, set
              * by davos's browser tests before the page loads, skips the registry
@@ -154,8 +168,9 @@ JS_FUNCTIONS = DotDict({
              * @param {String} kernelId - the kernel to restart.
              * @param {Number} createdAt - when the kernel made the request (epoch s).
              * @param {Number} maxAge - seconds after which the request is stale.
+             * @param {String} nonce - this request's id, made by the kernel.
              */
-            const davosRequestRestart = async function(element, kernelId, createdAt, maxAge) {
+            const davosRequestRestart = async function(element, kernelId, createdAt, maxAge, nonce) {
                 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
                 const testOptions = window.__davos_test_options__ || {};
                 const classic = typeof Jupyter !== 'undefined' && !!Jupyter.notebook;
@@ -169,19 +184,80 @@ JS_FUNCTIONS = DotDict({
                 baseUrl = baseUrl || document.body.dataset.baseUrl || '/';
                 const kernelUrl = baseUrl + 'api/kernels/' + encodeURIComponent(kernelId);
 
-                const isLive = async function() {
+                // why this request must not be acted on, or null if it is live
+                const notLiveReason = async function() {
+                    let kernel = null;
+                    let serverDate = NaN;
                     try {
                         const response = await fetch(kernelUrl, {credentials: 'same-origin', cache: 'no-store'});
                         if (!response.ok) {
+                            return 'could not read the kernel\\'s state from the server: HTTP ' + response.status;
+                        }
+                        kernel = await response.json();
+                        serverDate = Date.parse(response.headers.get('Date') || '');
+                    } catch (e) {
+                        return 'could not read the kernel\\'s state from the server: ' + e;
+                    }
+                    const now = Number.isNaN(serverDate) ? Date.now() : serverDate;
+                    const age = now / 1000 - createdAt;
+                    if (!kernel || kernel.execution_state !== 'busy') {
+                        return 'this request is not live: the kernel is ' + (kernel && kernel.execution_state) +
+                            ', not waiting for it (a saved output)';
+                    }
+                    if (age > maxAge) {
+                        return 'this request is not live: it is ' + Math.round(age) + ' s old (a saved output)';
+                    }
+                    return null;
+                };
+
+                // true for the first view of this request in this browser, false for any other
+                const claim = async function() {
+                    const key = 'davos-restart-' + nonce;
+                    const mine = Math.random().toString(36).slice(2) + '-' + Date.now();
+                    let storage = null;
+                    try {
+                        storage = window.localStorage;
+                        storage.setItem('davos-restart-probe', '1');
+                        storage.removeItem('davos-restart-probe');
+                    } catch (e) {
+                        storage = null;
+                    }
+                    if (storage === null) {
+                        const seen = window.__davos_restart_requests__ = window.__davos_restart_requests__ || {};
+                        if (seen[nonce]) {
                             return false;
                         }
-                        const kernel = await response.json();
-                        const serverDate = Date.parse(response.headers.get('Date') || '');
-                        const now = Number.isNaN(serverDate) ? Date.now() : serverDate;
-                        return kernel.execution_state === 'busy' && now / 1000 - createdAt <= maxAge;
-                    } catch (e) {
+                        seen[nonce] = true;
+                        return true;
+                    }
+                    if (storage.getItem(key) !== null) {
                         return false;
                     }
+                    storage.setItem(key, JSON.stringify({at: Date.now(), by: mine}));
+                    // two tabs can both get here: the last one to write wins
+                    await sleep(150);
+                    let owner = null;
+                    try {
+                        owner = JSON.parse(storage.getItem(key)).by;
+                    } catch (e) {
+                        owner = null;
+                    }
+                    // forget requests older than a day
+                    for (let i = storage.length - 1; i >= 0; i--) {
+                        const other = storage.key(i);
+                        if (other && other.startsWith('davos-restart-') && other !== key) {
+                            let at = 0;
+                            try {
+                                at = JSON.parse(storage.getItem(other)).at;
+                            } catch (e) {
+                                at = 0;
+                            }
+                            if (!(Date.now() - at < 86400000)) {
+                                storage.removeItem(other);
+                            }
+                        }
+                    }
+                    return owner === mine;
                 };
 
                 const findCommands = function(root) {
@@ -199,8 +275,13 @@ JS_FUNCTIONS = DotDict({
                 };
 
                 await sleep(200);
-                if (!(await isLive())) {
-                    console.log('davos: not restarting the kernel (this request is not live: a saved output)');
+                const reason = await notLiveReason();
+                if (reason !== null) {
+                    console.log('davos: not restarting the kernel (' + reason + ')');
+                    return;
+                }
+                if (!(await claim())) {
+                    console.log('davos: not restarting the kernel (this request was already handled in this browser)');
                     return;
                 }
                 if (classic) {
@@ -210,32 +291,35 @@ JS_FUNCTIONS = DotDict({
                 const cell = element.closest ? element.closest('.jp-Cell') : null;
                 const panel = element.closest ? element.closest('.jp-NotebookPanel') : null;
                 if (cell && panel && !testOptions.skipRegistry) {
-                    const prompt = cell.querySelector('.jp-InputArea-prompt');
-                    if (prompt) {
-                        const rect = prompt.getBoundingClientRect();
-                        const init = {
-                            bubbles: true, cancelable: true, view: window, button: 0,
-                            clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
-                        };
-                        for (const type of ['mousedown', 'mouseup', 'click']) {
-                            prompt.dispatchEvent(new MouseEvent(type, init));
-                        }
-                    }
-                    await sleep(1000);
-                    const commands = findCommands(panel) || findCommands(document);
-                    if (commands) {
-                        try {
-                            if (commands.hasCommand('tabsmenu:activate-by-id')) {
-                                // JupyterLab < 4.1 runs the command below on the current
-                                // notebook, whatever its widgetId: make it this one
-                                await commands.execute('tabsmenu:activate-by-id', {id: panel.id}).catch(() => {});
+                    try {
+                        const prompt = cell.querySelector('.jp-InputArea-prompt');
+                        if (prompt) {
+                            const rect = prompt.getBoundingClientRect();
+                            const init = {
+                                bubbles: true, cancelable: true, view: window, button: 0,
+                                clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+                            };
+                            for (const type of ['mousedown', 'mouseup', 'click']) {
+                                prompt.dispatchEvent(new MouseEvent(type, init));
                             }
-                            // resolves when done; a cancelled dialog restarts nothing
-                            await commands.execute('notebook:restart-and-run-to-selected', {widgetId: panel.id});
-                            return;
-                        } catch (e) {
-                            console.warn('davos: the restart command failed (' + e + '); restarting the kernel through the server');
                         }
+                        await sleep(1000);
+                        const commands = findCommands(panel) || findCommands(document);
+                        if (!commands) {
+                            throw new Error('JupyterLab\\'s command registry was not found');
+                        }
+                        if (commands.hasCommand('tabsmenu:activate-by-id')) {
+                            await commands.execute('tabsmenu:activate-by-id', {id: panel.id});
+                        } else if (document.querySelectorAll('.jp-NotebookPanel').length !== 1) {
+                            // JupyterLab < 4.1 would restart the current notebook's kernel
+                            throw new Error('this notebook can\\'t be made the current one');
+                        }
+                        // resolves when done; a cancelled dialog restarts nothing
+                        await commands.execute('notebook:restart-and-run-to-selected', {widgetId: panel.id});
+                        return;
+                    } catch (e) {
+                        console.warn('davos: the restart command could not be used (' + e +
+                            '); restarting the kernel through the server');
                     }
                 }
                 const xsrf = document.cookie.match(/(?:^|;\\s*)_xsrf=([^;]*)/);

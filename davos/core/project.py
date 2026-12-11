@@ -97,7 +97,7 @@ from davos.core.installers.base import (
     installer_env,
     same_path
 )
-from davos.core.notebook_path import get_notebook_path
+from davos.core.notebook_path import get_notebook_path, non_notebook_session
 from davos.core.process import run_command
 
 
@@ -1435,7 +1435,9 @@ def default_project_name():
     -------
     str
         In a notebook, the notebook's path (or `"davos-fallback"` if it
-        can't be determined); in an IPython terminal shell,
+        can't be determined); in a Jupyter kernel with no notebook
+        (e.g., a JupyterLab console), `"davos-fallback"`; in an IPython
+        terminal shell,
         `"ipython-shell"`; in a Python script, the script's absolute
         path; in any other plain Python session (REPL, `python -c`),
         `"python-shell"`.
@@ -1451,6 +1453,9 @@ def default_project_name():
     )
     if isinstance(config._ipython_shell, TerminalInteractiveShell):
         return "ipython-shell"
+    if non_notebook_session() is not None:
+        # a kernel with no notebook (e.g., a JupyterLab console)
+        return "davos-fallback"
     return _notebook_path_or_fallback()
 
 
@@ -1636,17 +1641,22 @@ def use_default_project():
     `default_project_name()`) and set `davos.project` to it. In IPython
     notebooks, this is a notebook-specific project named for the
     notebook's filepath, or `"davos-fallback"` if the path can't be
-    found. In an IPython shell, it is "ipython-shell", shared by all
+    found. A Jupyter kernel with no notebook (e.g., a JupyterLab
+    console) uses `"davos-fallback"`, and says so in one line. In an
+    IPython shell, it is "ipython-shell", shared by all
     IPython shell instances. In a Python script, it is a project named
     for the script's path; in other plain Python sessions, it is
     "python-shell".
     """
     proj_name = default_project_name()
+    if non_notebook_session() is not None and not config.suppress_stdout:
+        print("davos: this kernel has no notebook (e.g., it runs a console), "
+              "so it uses the shared project 'davos-fallback'. To use another "
+              "one, set davos.project.")
     try:
         project = Project(proj_name)
     except DavosProjectError as e:
-        # e.g. a JupyterLab console: jupyter_server names its kernel's
-        # session "<cwd>/Console 1", which is no notebook or script path;
+        # a session name that is no valid project name;
         # `import davos` must not raise
         warn_safely(
             f"The default project name {proj_name!r} is not a valid project "

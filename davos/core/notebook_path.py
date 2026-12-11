@@ -6,7 +6,10 @@ path. The kernel doesn't know that path for certain, so
 `get_notebook_path()` asks, in order:
     1. the `JPY_SESSION_NAME` environment variable, which Jupyter
        Server >= 2 sets in the kernels it starts (unless it names a
-       directory: nbclassic's sessions have no file name);
+       directory: nbclassic's sessions have no file name). If it names
+       no notebook file (a JupyterLab console: `<cwd>/Console 1`), the
+       kernel has no notebook, and the lookup fails without asking
+       further (see `non_notebook_session()`);
     2. (Colab, instead of 3 and 4) the notebook's *name*, from
        `colab_notebook_name()`: the Colab runtime's Jupyter server
        session for this kernel, else Colab's front-end;
@@ -32,6 +35,7 @@ __all__ = [
     'colab_notebook_name',
     'current_kernel_id',
     'get_notebook_path',
+    'non_notebook_session',
     'notebook_from_sessions',
     'running_servers'
 ]
@@ -609,10 +613,43 @@ def _ask_servers(kernel_id, deadline, tried):
     return None
 
 
+def non_notebook_session():
+    """
+    The kernel's Jupyter session name if it is no notebook's, or `None`.
+
+    jupyter_server sets `JPY_SESSION_NAME` for every kernel it starts,
+    notebook or not: a JupyterLab console's kernel gets `<cwd>/Console
+    1`. A session name that is neither a `.ipynb` path nor an existing
+    file names no notebook. (Outside Colab only: Colab's names are
+    notebook names, not files on the VM.)
+
+    Returns
+    -------
+    str or None
+        `JPY_SESSION_NAME` if it is set and names no notebook, else
+        `None` (also when it names a directory: nbclassic's sessions,
+        whose notebook the server lookup finds).
+    """
+    session_name = os.environ.get('JPY_SESSION_NAME')
+    if (
+            not session_name or
+            session_name.endswith(('/', os.sep)) or
+            config.environment == 'Colaboratory'
+    ):
+        return None
+    path = _from_session_name(session_name)
+    if path.endswith('.ipynb') or os.path.exists(path):
+        return None
+    return session_name
+
+
 def _lookup():
     """One lookup: `(True, path)` or `(False, message)`."""
     deadline = time.monotonic() + LOOKUP_BUDGET
     session_name = os.environ.get('JPY_SESSION_NAME')
+    if non_notebook_session() is not None:
+        return False, (f"This kernel's Jupyter session ({session_name!r}) is "
+                       "not a notebook (e.g., a JupyterLab console)")
     if session_name and not session_name.endswith(('/', os.sep)):
         return True, _from_session_name(session_name)
     if session_name:

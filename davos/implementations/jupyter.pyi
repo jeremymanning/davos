@@ -1,7 +1,7 @@
 from collections.abc import Sequence
-from typing import Final, Literal
+from typing import Final
 
-__all__ = list[Literal['JS_SETTLE', 'auto_restart_rerun', 'prompt_restart_rerun_buttons']]
+__all__ = ['JS_SETTLE', 'auto_restart_rerun', 'prompt_restart_rerun_buttons']
 
 JS_SETTLE: Final[float]
 

@@ -25,8 +25,11 @@ from .conftest import (
     accept_restart_dialog,
     assert_no_dialog,
     cell_outputs,
+    console_lines,
     edit_cell,
+    info,
     kernel_id,
+    kernel_state,
     open_notebook,
     page_log,
     prompts,
@@ -46,6 +49,13 @@ c2 = "print('C2 RAN')"
 c1_new = c1.replace("2.4.0", "2.3.0")
 # what auto_restart_rerun writes before its JavaScript (davos/implementations/jupyter.py)
 RERUN_YOURSELF = "If the kernel restarts but the cells don't run again, run them yourself."
+# what davos's restart JavaScript logs when it does nothing (davos/implementations/js_functions.py)
+NOT_LIVE = "log: davos: not restarting the kernel (this request is not live: the kernel is idle"
+ALREADY_HANDLED = "log: davos: not restarting the kernel (this request was already handled in this browser)"
+
+
+def logged(page, text: str) -> list[str]:
+    return [line for line in console_lines(page) if line.startswith(text)]
 
 
 def start_conflict(page, key: str = "Shift+Enter", notebook=None) -> str:
@@ -67,9 +77,9 @@ def assert_restarted_and_reran(page, pid1: str, notebook=None) -> None:
     assert "C2 RAN" not in outs[2], outs
 
 
-def rerun_pid(page, notebook=None) -> str:
+def rerun_pid(page, notebook=None, key: str = "Shift+Enter") -> str:
     """Run c0 again; its PID line (the kernel now running)."""
-    run_cell(page, 0, notebook=notebook)
+    run_cell(page, 0, key, notebook=notebook)
     return wait_output(page, 0, "PID ", notebook=notebook)
 
 
@@ -133,12 +143,91 @@ def test_registry_missing_falls_back_to_rest_restart(notebook_page, app):  # Rev
     saved = save(page, contains=RERUN_YOURSELF)
     assert RERUN_YOURSELF in json.dumps(saved["cells"][1]["outputs"])
     # reload: the saved output must not restart the kernel again
+    assert logged(page, NOT_LIVE) == []
     page.reload()
     page.wait_for_selector(".jp-Notebook .jp-Cell", timeout=120_000)
     wait_idle(page)
+    # the saved output ran again, and the replay guard stopped it
+    wait_for(lambda: logged(page, NOT_LIVE), 30, message=lambda: page_log(page))
     assert_no_dialog(page, 10)
     assert restart_requests(page) == [f"POST /jh/user/api/kernels/{kid}/restart 200"], page_log(page)
     assert rerun_pid(page) == pid2
+
+
+def test_reload_while_kernel_busy_does_not_restart_again(notebook_page):  # review M1
+    """A saved restart request is acted on once: reloaded while the same kernel is busy and the request is
+    still young (the replay guard alone would let it through), it does nothing."""
+    busy = "import time\nprint('BUSY')\ntime.sleep(40)"
+    c0_long = c0.replace("davos.auto_rerun = True", "davos.auto_rerun = True; davos.restart_timeout = 120")
+    page = notebook_page("lab", [c0_long, c1, busy], test_options={"skipRegistry": True})
+    start_conflict(page)
+    kid = kernel_id(page)
+    wait_for(lambda: restart_requests(page), 30, message=lambda: page_log(page))
+    wait_for(lambda: RERUN_YOURSELF in cell_outputs(page)[1], 30, message=lambda: str(cell_outputs(page)))
+    wait_idle(page)
+    pid2 = rerun_pid(page)
+    saved = save(page, contains=RERUN_YOURSELF)
+    # the kernel was restarted before it could replace the JavaScript: the saved notebook keeps it
+    assert "application/javascript" in json.dumps(saved["cells"][1]["outputs"])
+    run_cell(page, 2, wait=False)
+    wait_for(lambda: _kernel_busy(page), 30, message=lambda: page_log(page))
+    page.reload()  # within the request's maxAge (restart_timeout + 5 s), the kernel busy
+    page.wait_for_selector(".jp-Notebook .jp-Cell", timeout=120_000)
+    wait_for(lambda: logged(page, ALREADY_HANDLED), 30, message=lambda: page_log(page))
+    assert_no_dialog(page, 5)
+    wait_idle(page)
+    assert restart_requests(page) == [f"POST /api/kernels/{kid}/restart 200"], page_log(page)
+    assert rerun_pid(page) == pid2
+
+
+def _kernel_busy(page) -> bool:
+    return kernel_state(info(page).server, "nb.ipynb") == "busy"
+
+
+def test_two_views_of_the_notebook_restart_once(notebook_page):  # review M1
+    """JupyterLab's "New View for Notebook": both views run the output's JavaScript; one dialog, one restart."""
+    page = notebook_page("lab", [c0, c1, c2])
+    page.locator(".lm-TabBar-tab", has_text="nb.ipynb").first.click(button="right")
+    page.locator(".lm-Menu-itemLabel", has_text="New View for Notebook").first.click()
+    wait_for(lambda: page.locator(".jp-NotebookPanel").count() == 2, 30, message=lambda: page_log(page))
+    # back to the first view
+    page.locator(".lm-TabBar-tab", has_text="nb.ipynb").first.click()
+    pid1 = start_conflict(page)
+    assert "nb.ipynb" in accept_restart_dialog(page, timeout=30)
+    wait_for(lambda: logged(page, ALREADY_HANDLED), 30, message=lambda: page_log(page))
+    assert_restarted_and_reran(page, pid1)
+    assert_no_dialog(page, 5)
+    kid = kernel_id(page)
+    assert restart_requests(page) == [f"POST /api/kernels/{kid}/restart 200"], page_log(page)
+
+
+def test_restart_without_tab_activation_uses_rest_for_this_kernel(notebook_page):  # review M3
+    """Without `tabsmenu:activate-by-id` (main menu plugin disabled), with two notebooks open, the running
+    notebook can't be made the current one (JupyterLab < 4.1 would restart the current one): the JS restarts
+    the running notebook's kernel through the REST API, and the other notebook's kernel is untouched.
+    (Shift+Enter is bound through the main menu's Run menu: the cells are run with Ctrl+Enter.)"""
+    page = notebook_page("lab", [c0, c1, c2], name="a.ipynb",
+                         disabled_plugins=["@jupyterlab/mainmenu-extension:plugin"])
+    open_notebook(page, "b.ipynb", ["import os; print('PID', os.getpid())"])
+    run_cell(page, 0, "Control+Enter", notebook="b.ipynb")
+    b_pid = wait_output(page, 0, "PID ", notebook="b.ipynb")
+    page.locator(".lm-TabBar-tab", has_text="a.ipynb").first.click()
+    pid1 = start_conflict(page, "Control+Enter", notebook="a.ipynb")
+    # immediately go to b.ipynb and click into its cell: b is the current notebook
+    page.locator(".lm-TabBar-tab", has_text="b.ipynb").first.click()
+    select_cell(page, 0, notebook="b.ipynb")
+    kid = kernel_id(page, "a.ipynb")
+    wait_for(lambda: restart_requests(page), 30, message=lambda: page_log(page))
+    assert restart_requests(page) == [f"POST /api/kernels/{kid}/restart 200"], page_log(page)
+    assert_no_dialog(page, 5)
+    assert [line for line in console_lines(page) if "this notebook can't be made the current one" in line], \
+        page_log(page)
+    wait_for(lambda: RERUN_YOURSELF in cell_outputs(page, "a.ipynb")[1], 30,
+             message=lambda: str(cell_outputs(page, "a.ipynb")))
+    wait_idle(page, "a.ipynb")
+    assert rerun_pid(page, "b.ipynb", "Control+Enter") == b_pid  # b's kernel was not restarted
+    page.locator(".lm-TabBar-tab", has_text="a.ipynb").first.click()
+    assert rerun_pid(page, "a.ipynb", "Control+Enter") != pid1  # a's kernel was
 
 
 def test_untrusted_notebook_restart_works(notebook_page):  # E19
@@ -190,12 +279,16 @@ def test_classic_button_restarts_and_reruns(notebook_page):
     """Without auto_rerun the classic Notebook shows a restart button; the cell doesn't wait for it; a click restarts and reruns."""
     page = notebook_page("nbclassic", [c0.replace("davos.auto_rerun = True", "davos.auto_rerun = False"), c1, c2])
     pid1 = start_conflict(page)
-    t = time.monotonic()
-    wait_for(lambda: "Restart the kernel, then run the cells again." in cell_outputs(page)[1], 60,
-             message=lambda: str(cell_outputs(page)))
-    wait_for(lambda: re.search(r"\[\d+\]", prompts(page)[1]), 30, message=lambda: str(prompts(page)))
-    assert time.monotonic() - t < 20  # nothing waited for the button
     button = page.locator("#notebook-container > .cell").nth(1).locator("button.davos.prompt-button")
+    # shown once termcolor 2.3.0 is installed (a cold download on CI) and the conflict is found
+    button.wait_for(state="visible", timeout=180_000)
+    t = time.monotonic()
+    wait_for(lambda: re.search(r"\[\d+\]", prompts(page)[1]), 30, message=lambda: str(prompts(page)))
+    # the cell ended right after showing the button: nothing waited for a click (a wait would
+    # last restart_timeout, 30 s)
+    assert time.monotonic() - t < 10
+    wait_for(lambda: "Restart the kernel, then run the cells again." in cell_outputs(page)[1], 30,
+             message=lambda: str(cell_outputs(page)))
     assert button.inner_text() == "Restart Kernel and Rerun Cells"
     button.click()
     assert_no_dialog(page, 3)

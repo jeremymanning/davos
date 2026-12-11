@@ -5,6 +5,7 @@ __all__ = ['JS_SETTLE', 'auto_restart_rerun', 'prompt_restart_rerun_buttons']
 
 
 import json
+import secrets
 import sys
 import time
 from textwrap import dedent
@@ -81,9 +82,11 @@ def auto_restart_rerun(pkgs, timeout):
     sys.stderr.flush()
     # pylint: disable-next=import-outside-toplevel
     from davos.core.notebook_path import current_kernel_id
+    # the nonce makes the request one-shot in a browser (see the JS)
     call = (
         f"davosRequestRestart(element, {json.dumps(current_kernel_id())}, "
-        f"{time.time():.3f}, {float(timeout) + _REQUEST_MARGIN:g});"
+        f"{time.time():.3f}, {float(timeout) + _REQUEST_MARGIN:g}, "
+        f"{json.dumps(secrets.token_hex(16))});"
     )
     js_full = '\n'.join((
         f"{JS_FUNCTIONS.jupyter.restartRunCellsAbove};",

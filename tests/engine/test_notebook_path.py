@@ -540,9 +540,10 @@ def test_session_without_file_name_falls_back_to_server_lookup(tmp_path):  # Tas
     assert project == str(nb.resolve())
 
 
-def test_console_session_import_falls_back_without_raising(tmp_path):  # Task 7
-    """A JupyterLab console's kernel: jupyter_server sets JPY_SESSION_NAME to "<cwd>/Console 1", which is
-    no notebook or script path. `import davos` doesn't raise; it warns and uses the generic fallback Project."""
+def test_console_session_uses_fallback_project_with_one_info_line(tmp_path):  # Task 7, review M6
+    """A JupyterLab console's kernel: jupyter_server sets JPY_SESSION_NAME to "<cwd>/Console 1", which names no
+    notebook. `import davos` uses the shared fallback Project, with no warning and one plain info line; the
+    notebook lookup says the session is not a notebook."""
     _require_servers()
     (tmp_path / "root").mkdir(parents=True)
     with start_jupyter_server("server", tmp_path / "root", env=_env(tmp_path)) as s:
@@ -555,9 +556,26 @@ def test_console_session_import_falls_back_without_raising(tmp_path):  # Task 7
             "with warnings.catch_warnings(record=True) as rec:\n"
             "    warnings.simplefilter('always')\n"
             "    import davos\n"
-            "print(json.dumps([os.environ['JPY_SESSION_NAME'], davos.config.project.name, [str(w.message) for w in rec]]))",
+            "from davos.core.notebook_path import get_notebook_path\n"
+            "try:\n"
+            "    found = get_notebook_path()\n"
+            "except Exception as e:\n"
+            "    found = type(e).__name__ + ': ' + str(e)\n"
+            "print(json.dumps([os.environ['JPY_SESSION_NAME'], davos.config.project.name, "
+            "[str(w.message) for w in rec], found]))",
+            include_stderr=True,
         )
-    jpy, project, warned = json.loads(out.strip().splitlines()[-1])
+    lines = out.strip().splitlines()
+    (result,) = [line for line in lines if line.startswith('["')]
+    jpy, project, warned, found = json.loads(result)
+    assert not [line for line in lines if "Warning" in line], lines
     assert jpy.endswith(os.sep + "Console 1"), jpy
     assert project == "davos-fallback"
-    assert any("is not a valid project name" in w for w in warned), warned
+    assert warned == []
+    info = [line for line in lines if line.startswith("davos: ")]
+    assert info == [
+        "davos: this kernel has no notebook (e.g., it runs a console), so it uses the shared project "
+        "'davos-fallback'. To use another one, set davos.project."
+    ], lines
+    assert found.startswith("ProjectNotebookNotFoundError: This kernel's Jupyter session ("), found
+    assert "is not a notebook" in found, found

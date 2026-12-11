@@ -70,6 +70,12 @@ def restart_requests(page: Any) -> list[str]:
     return list(info(page).restarts)
 
 
+def console_lines(page: Any) -> list[str]:
+    """The page's console messages so far, as "<type>: <text>" (kept across reloads)."""
+    page.wait_for_timeout(1)
+    return list(info(page).console)
+
+
 def page_log(page: Any) -> str:
     """The page's console messages and restart requests (for assertion messages)."""
     i = info(page)
@@ -130,6 +136,17 @@ def _quiet_lab_settings(root: Path) -> None:
     path.write_text(json.dumps({"fetchNews": "false", "checkForUpdates": False}))
 
 
+def _disable_lab_plugins(root: Path, plugins: Sequence[str]) -> None:
+    """Disable JupyterLab plugins in the server's isolated config dir (`labconfig/page_config.json`).
+
+    The same setting `jupyter labextension disable --level=user <plugin>` writes,
+    but in the test server's own JUPYTER_CONFIG_DIR (never the user's).
+    """
+    path = root.parent / "jupyter-config" / "labconfig" / "page_config.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"disabledExtensions": {plugin: True for plugin in plugins}}))
+
+
 def wait_for(predicate: Callable[[], object], timeout: float, interval: float = 0.25, message: Callable[[], str] | str = "") -> Any:
     """Poll `predicate` until it returns something truthy (returned); fail after `timeout` seconds."""
     deadline = time.monotonic() + timeout
@@ -143,7 +160,8 @@ def wait_for(predicate: Callable[[], object], timeout: float, interval: float = 
         time.sleep(interval)
 
 
-def _kernel_state(server: ServerHandle, name: str) -> str | None:
+def kernel_state(server: ServerHandle, name: str) -> str | None:
+    """The server's `execution_state` of `name`'s kernel, or `None` without a session."""
     for session in _api(server, "GET", "api/sessions"):
         if session.get("path") == name or session.get("notebook", {}).get("path") == name:
             return str(session["kernel"]["execution_state"])
@@ -161,9 +179,28 @@ def _wait_ready(page: Any, name: str) -> None:
     i = info(page)
     cells = ".jp-Notebook .jp-Cell" if i.app != "nbclassic" else "#notebook .cell"
     page.wait_for_selector(cells, state="attached", timeout=120_000)
-    wait_for(lambda: _kernel_state(i.server, name) == "idle", 120, message=lambda: page_log(page))
-    # the page connects to the kernel after the server reports it idle
-    time.sleep(1.5)
+    wait_for(lambda: kernel_state(i.server, name) == "idle", 120, message=lambda: page_log(page))
+    # the page connects to the kernel after the server reports it idle: wait for the page's own
+    # kernel status (JupyterLab / Notebook 7: the notebook's toolbar indicator; classic: the kernel
+    # connection and its indicator)
+    wait_for(lambda: _page_kernel_idle(page, name), 120, message=lambda: page_log(page))
+
+
+def _page_kernel_idle(page: Any, name: str) -> bool:
+    """Whether the page shows `name`'s kernel as connected and idle."""
+    if info(page).app == "nbclassic":
+        return bool(page.evaluate(
+            """() => typeof Jupyter !== 'undefined' && !!Jupyter.notebook && !!Jupyter.notebook.kernel
+                && Jupyter.notebook.kernel.is_connected()
+                && !!document.querySelector('#kernel_indicator_icon.kernel_idle_icon')"""
+        ))
+    return bool(page.evaluate(
+        """(id) => {
+            const panel = id ? document.getElementById(id) : document.querySelector('.jp-NotebookPanel');
+            return !!panel && !!panel.querySelector('.jp-Notebook-ExecutionIndicator[data-status="idle"]');
+        }""",
+        _panel_id(page, name),
+    ))
 
 
 def open_notebook(page: Any, name: str, cells: Sequence[str]) -> None:
@@ -180,12 +217,14 @@ def open_notebook(page: Any, name: str, cells: Sequence[str]) -> None:
 
 @pytest.fixture
 def notebook_page(browser: Any, tmp_path: Path) -> Iterator[Callable[..., Any]]:
-    """`notebook_page(app, cells, *, name="nb.ipynb", trusted=True, base_url="/", env=None, test_options=None) -> Page`.
+    """`notebook_page(app, cells, *, name="nb.ipynb", trusted=True, base_url="/", env=None, test_options=None,
+    disabled_plugins=()) -> Page`.
 
     `test_options` (a dict) is set as `window.__davos_test_options__` before
     the page's scripts run: davos's test-only switches (`{"skipRegistry":
     True}`: the restart JS skips JupyterLab's command registry and uses its
-    REST fallback). davos never sets it.
+    REST fallback). davos never sets it. `disabled_plugins`: JupyterLab
+    plugin ids disabled in the server's isolated config (a real user setting).
     """
     assert importlib.util.find_spec("termcolor") is None, (
         "termcolor must not be installed in the test environment: the tests smuggle it into Projects"
@@ -201,6 +240,7 @@ def notebook_page(browser: Any, tmp_path: Path) -> Iterator[Callable[..., Any]]:
         base_url: str = "/",
         env: Mapping[str, str] | None = None,
         test_options: Mapping[str, object] | None = None,
+        disabled_plugins: Sequence[str] = (),
     ) -> Any:
         assert app in APPS, app
         root = tmp_path / "root"
@@ -209,6 +249,8 @@ def notebook_page(browser: Any, tmp_path: Path) -> Iterator[Callable[..., Any]]:
         if trusted:
             _sign(root / name, root)
         _quiet_lab_settings(root)
+        if disabled_plugins:
+            _disable_lab_plugins(root, disabled_plugins)
         server_env = {"DAVOS_HOME": str(tmp_path / "davos-home"), **(env or {})}
         server = stack.enter_context(start_jupyter_server(app, root, server_env, base_url=base_url))
         context = browser.new_context(viewport={"width": 1400, "height": 1000})
@@ -402,4 +444,4 @@ def assert_no_dialog(page: Any, seconds: float) -> None:
 
 def wait_idle(page: Any, notebook: str = "nb.ipynb", timeout: float = 120) -> None:
     """Wait until the notebook's kernel is idle (server's view)."""
-    wait_for(lambda: _kernel_state(info(page).server, notebook) == "idle", timeout, message=lambda: page_log(page))
+    wait_for(lambda: kernel_state(info(page).server, notebook) == "idle", timeout, message=lambda: page_log(page))

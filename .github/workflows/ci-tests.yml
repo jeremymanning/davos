@@ -7,7 +7,8 @@ on:
   pull_request:
     paths-ignore:
       - "paper/**"
-  # weekly: the colab-like job against Colab's newest published runtime
+  # weekly: the colab-like job against Colab's newest published runtime,
+  # and the browser job's legs (newest and pre-release front-ends)
   # (scheduled runs start once this file is on the default branch)
   schedule:
     - cron: "23 7 * * 1"
@@ -103,8 +104,10 @@ jobs:
     # finds JupyterLab's command registry through React internals, so the
     # legs cover the oldest supported releases, the newest releases, and
     # (canary) the newest pre-releases: a JupyterLab change that breaks the
-    # lookup fails here before users meet it. nbclassic in every leg.
-    if: github.event_name != 'schedule'
+    # lookup fails here before users meet it. nbclassic in every leg. Runs
+    # on the weekly schedule too (all legs: a quiet repo still learns of a
+    # front-end release that breaks the lookup; the oldest leg's unpinned
+    # dependencies, e.g. Chromium and ipykernel, change too).
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
