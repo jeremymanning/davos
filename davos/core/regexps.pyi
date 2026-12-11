@@ -1,7 +1,7 @@
 from re import Pattern
 from typing import Final, final, Literal, TypedDict
 
-__all__ = list[Literal['smuggle_statement_regex']]
+__all__ = list[Literal['onion_regex', 'smuggle_statement_regex']]
 
 _name_re: Final[Literal[r'[a-zA-Z_]\w*']]
 
@@ -11,7 +11,8 @@ class _smuggle_subexprs(TypedDict):
     as_re: Literal[r' +as +[a-zA-Z_]\w*']
     comment_re: Literal[r'(?m:\#+.*$)']
     name_re: Literal[r'[a-zA-Z_]\w*']
-    onion_re: Literal[r'\# *(?:pip|uv|conda|mamba) *: *[^#\n ].+?(?= +\#| *\n| *$)']
+    onion_re: Literal[r'\# *(?:pip|uv|conda|mamba) *: *[^#\n ].*?(?= +\#| *\n| *$)']
     qualname_re: Literal[r'[a-zA-Z_]\w*(?: *\. *[a-zA-Z_]\w*)*']
 
+onion_regex: Final[Pattern[str]]
 smuggle_statement_regex: Final[Pattern[str]]

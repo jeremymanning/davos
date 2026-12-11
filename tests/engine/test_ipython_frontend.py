@@ -124,3 +124,32 @@ def test_assignment_form_installs_in_kernel(tmp_path):
         "print(importlib.metadata.version('termcolor'), 'termcolor' in davos.config.smuggled)",
     ]
     assert run_in_kernel(cells, env).strip().endswith("2.4.0 True")
+
+
+SHELL_REGRESSIONS = [
+    ("!echo hi", "", "hi"),
+    ("%time x = 1\nprint(x)", "", "1"),
+    ("smuggle \\\n    textwrap\nprint(textwrap.__name__)", "", "textwrap"),
+    ("smuggle textwrap", "print(sh.user_ns['textwrap'].__name__)", "textwrap"),
+    ("if False:\n    pass\nelse:\n    smuggle textwrap\nprint(textwrap.__name__)", "", "textwrap"),
+]
+
+
+@pytest.mark.parametrize("cell,epilogue,expected", SHELL_REGRESSIONS)
+def test_shell_regressions_ipython9(cell, epilogue, expected, ipython_venv, run_script):
+    r = run_script(ipython_script(cell, epilogue=epilogue), python=ipython_venv("IPython>=9,<10"))
+    assert r.returncode == 0, r.stderr
+    assert expected in r.stdout
+
+
+def test_trailing_comma_is_a_syntax_error_ipython9(ipython_venv, run_script):
+    script = (
+        "from IPython.core.interactiveshell import InteractiveShell\n"
+        "sh = InteractiveShell.instance()\n"
+        "sh.run_cell('import davos')\n"
+        "res = sh.run_cell('smuggle os,')\n"
+        "print('ERR', type(res.error_before_exec).__name__)\n"
+    )
+    r = run_script(script, python=ipython_venv("IPython>=9,<10"))
+    assert r.returncode == 0, r.stderr
+    assert "ERR SyntaxError" in r.stdout

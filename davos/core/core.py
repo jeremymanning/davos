@@ -16,7 +16,8 @@ import re
 import tokenize
 
 from davos.core.onion import Onion
-from davos.core.regexps import smuggle_statement_regex
+from davos.core.exceptions import OnionParserError
+from davos.core.regexps import onion_regex, smuggle_statement_regex
 
 
 # `from <package>[.<module>[...]] smuggle <rest>`
@@ -120,6 +121,41 @@ def _split_statements(line):
     return statements
 
 
+def _ends_statement(after_chars):
+    """
+    Whether the text after a matched `smuggle` statement may follow it.
+
+    Only whitespace, a comment, or a `;` (starting further statements)
+    may. Anything else (a trailing comma, `if ...`) means the line isn't
+    a `smuggle` statement, and is left for Python to reject.
+    """
+    rest = after_chars.lstrip()
+    return not rest or rest[0] in '#;'
+
+
+def _from_onion(smuggle_chars, after_chars):
+    """
+    The onion comment of a `from <package> smuggle ...` statement.
+
+    The onion may be any comment inside the (parenthesized) names or the
+    comment after the statement's last character. Returns `None` if
+    there is none; raises `OnionParserError` if there are several.
+    """
+    comments = [line[line.index('#'):]
+                for line in smuggle_chars.splitlines() if '#' in line]
+    first_after = after_chars.lstrip()
+    if first_after.startswith('#'):
+        comments.append(first_after.splitlines()[0])
+    onions = [m.group() for m in map(onion_regex.match, comments) if m is not None]
+    if len(onions) > 1:
+        raise OnionParserError(
+            f'Found {len(onions)} onion comments in one smuggle statement '
+            f'({", ".join(map(repr, onions))}); only one onion comment is '
+            'allowed per statement'
+        )
+    return onions[0] if onions else None
+
+
 def _onion_arg(onion_chars):
     """
     The onion argument for a `smuggle()` call, e.g. `", 'pip: foo==1'"`.
@@ -203,9 +239,8 @@ def _parse_assignment(text, assign):
     after_chars = text[assign.end() + match.end('FULL_CMD'):]
     if groups['SEMICOLON_SEP'] is not None:
         after_chars = f'; {parse_line(after_chars.lstrip("; "))}'
-    elif after_chars.strip() and not after_chars.lstrip().startswith('#'):
-        # anything but a comment after the name (`x = smuggle a if b else c`)
-        # isn't the assignment form; `_split_statements()` already cut at `;`
+    elif not _ends_statement(after_chars):
+        # `x = smuggle a if b else c` isn't the assignment form
         return None
     return assign.group('INDENT'), call, after_chars
 
@@ -242,7 +277,7 @@ def _parse_statement(statement):
     if from_match is not None:
         # `from package[.module[...]] smuggle ...`
         package = ''.join(from_match.group('PKG').split())
-        onion_chars = groups['FROM_ONION'] or groups['FROM_ONION_1']
+        onion_chars = _from_onion(smuggle_chars, after_chars)
         has_semicolon_sep = groups['FROM_SEMICOLON_SEP'] is not None
         to_smuggle = smuggle_chars[from_match.end():]
         # remove comments (including the onion), then parentheses
@@ -256,6 +291,9 @@ def _parse_statement(statement):
         if onion_chars is not None:
             to_smuggle = to_smuggle.replace(onion_chars, '')
 
+    if not has_semicolon_sep and not _ends_statement(after_chars):
+        # e.g. `smuggle os,` (a tuple): not a smuggle statement
+        return None
     onion_arg = '' if onion_chars is None else _onion_arg(onion_chars)
     calls = _smuggle_calls(to_smuggle, package, onion_arg)
     if has_semicolon_sep:

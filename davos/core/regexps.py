@@ -9,7 +9,7 @@ them into their component syntactic elements.
 """
 
 
-__all__ = ['smuggle_statement_regex']
+__all__ = ['onion_regex', 'smuggle_statement_regex']
 
 
 import re
@@ -21,9 +21,11 @@ _smuggle_subexprs = {
     'name_re': _name_re,
     'qualname_re': fr'{_name_re}(?: *\. *{_name_re})*',
     'as_re': fr' +as +{_name_re}',
-    'onion_re': r'\# *(?:pip|uv|conda|mamba) *: *[^#\n ].+?(?= +\#| *\n| *$)',
+    'onion_re': r'\# *(?:pip|uv|conda|mamba) *: *[^#\n ].*?(?= +\#| *\n| *$)',
     'comment_re': r'(?m:\#+.*$)'
 }
+
+onion_regex = re.compile(_smuggle_subexprs['onion_re'])
 
 # pylint: disable=line-too-long, trailing-whitespace
 smuggle_statement_regex = re.compile((    # noqa: E131
@@ -121,17 +123,17 @@ smuggle_statement_regex = re.compile((    # noqa: E131
 # ^\s*(?P<FULL_CMD>(?:smuggle +[a-zA-Z_]\w*(?: *\. *[a-zA-Z_]\w*)*(?: +a
 # s +[a-zA-Z_]\w*)?(?: *, *[a-zA-Z_]\w*(?: *\. *[a-zA-Z_]\w*)*(?: +as +[
 # a-zA-Z_]\w*)?)*(?P<SEMICOLON_SEP>(?= *; *(?:smuggle|from)))?(?(SEMICOL
-# ON_SEP)|(?: *(?=\# *(?:pip|uv|conda|mamba) *: *[^#\n ].+?(?= +\#| *\n|
-#  *$))(?P<ONION>\# *(?:pip|uv|conda|mamba) *: *[^#\n ].+?(?= +\#| *\n|
+# ON_SEP)|(?: *(?=\# *(?:pip|uv|conda|mamba) *: *[^#\n ].*?(?= +\#| *\n|
+#  *$))(?P<ONION>\# *(?:pip|uv|conda|mamba) *: *[^#\n ].*?(?= +\#| *\n|
 # *$))?)?))|(?:from *[a-zA-Z_]\w*(?: *\. *[a-zA-Z_]\w*)* +smuggle +(?P<O
 # PEN_PARENS>\()?(?(OPEN_PARENS)(?: *(?:[a-zA-Z_]\w*(?: +as +[a-zA-Z_]\w
 # *)? *(?:, *[a-zA-Z_]\w*(?: +as +[a-zA-Z_]\w*)? *)*,? *)?(?:(?P<FROM_ON
-# ION_1>\# *(?:pip|uv|conda|mamba) *: *[^#\n ].+?(?= +\#| *\n| *$)) *(?m
+# ION_1>\# *(?:pip|uv|conda|mamba) *: *[^#\n ].*?(?= +\#| *\n| *$)) *(?m
 # :\#+.*$)?|(?m:\#+.*$)|(?m:$)|(?P<CLOSE_PARENS_FIRSTLINE>\)))(?(CLOSE_P
 # ARENS_FIRSTLINE)|(?:\s*(?:[a-zA-Z_]\w*(?: +as +[a-zA-Z_]\w*)? *(?:, *[
 # a-zA-Z_]\w*(?: +as +[a-zA-Z_]\w*)? *)*[^)\n]*| *(?m:\#+.*$)|\n *))*\))
 # )|[a-zA-Z_]\w*(?: +as +[a-zA-Z_]\w*)?(?: *, *[a-zA-Z_]\w*(?: +as +[a-z
 # A-Z_]\w*)?)*)(?P<FROM_SEMICOLON_SEP>(?= *; *(?:smuggle|from)))?(?(FROM
 # _SEMICOLON_SEP)|(?(FROM_ONION_1)|(?: *(?=\# *(?:pip|uv|conda|mamba) *:
-#  *[^#\n ].+?(?= +\#| *\n| *$))(?P<FROM_ONION>\# *(?:pip|uv|conda|mamba
-# ) *: *[^#\n ].+?(?= +\#| *\n| *$)))?))))
+#  *[^#\n ].*?(?= +\#| *\n| *$))(?P<FROM_ONION>\# *(?:pip|uv|conda|mamba
+# ) *: *[^#\n ].*?(?= +\#| *\n| *$)))?))))
