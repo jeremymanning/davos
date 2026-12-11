@@ -106,11 +106,13 @@ def _run_cells(
         deadline = time.monotonic() + timeout
         while True:
             if on_idle is not None:
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f"kernel timed out after {timeout} s; stderr so far: {''.join(err)}")
                 on_idle()
             try:
                 msg = client.get_iopub_msg(timeout=timeout if on_idle is None else 0.05)
             except queue.Empty as e:
-                if on_idle is not None and time.monotonic() < deadline:
+                if on_idle is not None:
                     continue
                 raise RuntimeError(f"kernel timed out; stderr so far: {''.join(err)}") from e
             if msg["parent_header"].get("msg_id") != msg_id:

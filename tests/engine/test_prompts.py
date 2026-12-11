@@ -10,6 +10,7 @@ are never replaced. These replace the notebook tests that stubbed `input`
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -112,8 +113,9 @@ def test_prompt_input_interrupt_raise(env, kernel):
 
 def test_prompt_input_interrupt_invalid(env, kernel):
     """An invalid `interrupt` raises ValueError."""
-    out, _ = _ask("'prompt question?', interrupt='Z'", env, kernel, ["y"])
+    out, prompts = _ask("'prompt question?', interrupt='Z'", env, kernel, [])
     assert out.strip() == "ValueError", f"Expected: ValueError\nFound: {out}"
+    assert prompts == []  # `interrupt` is validated before the prompt is shown
 
 
 _INSTALLED = (
@@ -174,3 +176,12 @@ def test_remove_user_cancels(env, kernel):
     out, prompts = run_in_kernel_with_input(cells, env, ["n"], kernel_name=kernel)
     assert out.strip().splitlines()[-1] == "tmp-project"  # F18: the original name is kept
     assert len(prompts) == 1 and "tmp-project" in prompts[0], prompts
+
+
+def test_run_in_kernel_with_input_times_out_despite_steady_output(nb_env):
+    """The helper's timeout is a deadline for the cell: output arriving all the time does not postpone it."""
+    cell = "import time\nwhile True:\n    print('x')\n    time.sleep(0.01)"
+    start = time.monotonic()
+    with pytest.raises(RuntimeError, match="timed out"):
+        run_in_kernel_with_input(["import davos", cell], nb_env, [], timeout=5)
+    assert time.monotonic() - start < 5 + 25  # deadline + kernel start and shutdown
