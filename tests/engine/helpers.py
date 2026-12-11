@@ -17,7 +17,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, NoReturn
@@ -85,17 +85,33 @@ def run_in_kernel(
         manager.shutdown_kernel(now=True)
 
 
-def _run_cells(client: Any, cells: Sequence[str], timeout: float, include_stderr: bool = False) -> str:
-    """Run `cells` in order through a started kernel client; return stdout (then stderr, if asked) or raise like `run_in_kernel`."""
+def _run_cells(
+    client: Any,
+    cells: Sequence[str],
+    timeout: float,
+    include_stderr: bool = False,
+    on_idle: Callable[[], None] | None = None,
+) -> str:
+    """Run `cells` in order through a started kernel client; return stdout (then stderr, if asked) or raise like `run_in_kernel`.
+
+    With `on_idle`, the iopub channel is polled in 0.05 s steps and `on_idle()`
+    is called before each poll (it serves the stdin channel); `timeout` is then
+    the time a cell may take in all, not the wait for one message.
+    """
     out: list[str] = []
     err: list[str] = []
     ename = ""
     for cell in cells:
         msg_id = client.execute(cell)
+        deadline = time.monotonic() + timeout
         while True:
+            if on_idle is not None:
+                on_idle()
             try:
-                msg = client.get_iopub_msg(timeout=timeout)
+                msg = client.get_iopub_msg(timeout=timeout if on_idle is None else 0.05)
             except queue.Empty as e:
+                if on_idle is not None and time.monotonic() < deadline:
+                    continue
                 raise RuntimeError(f"kernel timed out; stderr so far: {''.join(err)}") from e
             if msg["parent_header"].get("msg_id") != msg_id:
                 continue
@@ -116,6 +132,53 @@ def _run_cells(client: Any, cells: Sequence[str], timeout: float, include_stderr
             exc_type = RuntimeError
         raise exc_type(f"kernel reported {ename}:\n{''.join(err)}\n(stdout: {''.join(out)!r})")
     return "".join(out) + ("".join(err) if include_stderr else "")
+
+
+def run_in_kernel_with_input(
+    code: str | Sequence[str],
+    env: Mapping[str, str],
+    answers: Sequence[str | type[KeyboardInterrupt]],
+    timeout: float = 120,
+    *,
+    kernel_name: str = "python3",
+) -> tuple[str, list[str]]:
+    """Run `code` (one cell or a sequence of cells) in a real kernel that may ask for input; return (stdout, prompts).
+
+    Every `input_request` the kernel sends on its stdin channel is answered
+    with the next item of `answers` through `input_reply`: a string is the
+    reply, the class `KeyboardInterrupt` means "interrupt the kernel instead"
+    (the kernel's own `input()` then raises `KeyboardInterrupt`). Nothing in
+    the kernel is replaced: `input` is the kernel's real one. `prompts` holds
+    the text of each request, in order. A request with no answer left raises
+    `RuntimeError` here; errors in the code are raised as in `run_in_kernel`.
+    """
+    manager, client = start_new_kernel(kernel_name=kernel_name, env=dict(env))
+    prompts: list[str] = []
+    pending = list(answers)
+
+    def serve_stdin() -> None:
+        try:
+            msg = client.get_stdin_msg(timeout=0.05)
+        except queue.Empty:
+            return
+        if msg["msg_type"] != "input_request":
+            return
+        prompts.append(msg["content"]["prompt"])
+        if not pending:
+            manager.interrupt_kernel()
+            raise RuntimeError(f"the kernel asked for input with no answer left: {prompts!r}")
+        answer = pending.pop(0)
+        if answer is KeyboardInterrupt:
+            manager.interrupt_kernel()
+        else:
+            client.input(answer)
+
+    try:
+        out = _run_cells(client, [code] if isinstance(code, str) else code, timeout, on_idle=serve_stdin)
+    finally:
+        client.stop_channels()
+        manager.shutdown_kernel(now=True)
+    return out, prompts
 
 
 def ipython_script(cell: str, epilogue: str = "") -> str:
