@@ -1649,7 +1649,14 @@ def use_default_project():
     "python-shell".
     """
     proj_name = default_project_name()
-    if non_notebook_session() is not None and not config.suppress_stdout:
+    if (
+            proj_name == "davos-fallback" and
+            non_notebook_session() is not None and
+            not config.suppress_stdout
+    ):
+        # only where that is the Project chosen: e.g. a script run from a
+        # console (`!python script.py`) inherits JPY_SESSION_NAME, but its
+        # Project is the script's
         print("davos: this kernel has no notebook (e.g., it runs a console), "
               "so it uses the shared project 'davos-fallback'. To use another "
               "one, set davos.project.")

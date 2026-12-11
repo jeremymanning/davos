@@ -540,10 +540,11 @@ def test_session_without_file_name_falls_back_to_server_lookup(tmp_path):  # Tas
     assert project == str(nb.resolve())
 
 
-def test_console_session_uses_fallback_project_with_one_info_line(tmp_path):  # Task 7, review M6
+def test_console_session_uses_fallback_project_with_one_info_line(tmp_path):  # Task 7, review M6 + rereview
     """A JupyterLab console's kernel: jupyter_server sets JPY_SESSION_NAME to "<cwd>/Console 1", which names no
     notebook. `import davos` uses the shared fallback Project, with no warning and one plain info line; the
-    notebook lookup says the session is not a notebook."""
+    notebook lookup says the session is not a notebook. A script run from that console inherits the variable:
+    its Project is the script's, with no info line."""
     _require_servers()
     (tmp_path / "root").mkdir(parents=True)
     with start_jupyter_server("server", tmp_path / "root", env=_env(tmp_path)) as s:
@@ -565,6 +566,26 @@ def test_console_session_uses_fallback_project_with_one_info_line(tmp_path):  # 
             "[str(w.message) for w in rec], found]))",
             include_stderr=True,
         )
+        # a script run from the console (`!python script.py`) inherits JPY_SESSION_NAME; its Project
+        # is the script's, and it doesn't print the console's line
+        script = tmp_path / "root" / "script.py"
+        script.write_text("import os, davos\nprint('SCRIPT', os.environ['JPY_SESSION_NAME'], '|', davos.config.project.name)\n")
+        sub = run_in_session_kernel(
+            s,
+            kid,
+            "import subprocess, sys\n"
+            f"r = subprocess.run([sys.executable, {str(script)!r}], capture_output=True, text=True)\n"
+            "print(r.stdout, end='')\n"
+            "print('STDERR', r.stderr.replace(chr(10), ' | '))",
+        )
+    sub_lines = sub.strip().splitlines()
+    script_line = [line for line in sub_lines if line.startswith("SCRIPT ")]
+    assert len(script_line) == 1, sub_lines
+    jpy_sub, script_project = script_line[0][len("SCRIPT "):].split(" | ")
+    assert jpy_sub.endswith(os.sep + "Console 1"), sub_lines  # inherited
+    assert script_project == str(script.resolve()), sub_lines
+    assert not [line for line in sub_lines if line.startswith("davos: ")], sub_lines
+    assert not [line for line in sub_lines if "Warning" in line], sub_lines
     lines = out.strip().splitlines()
     (result,) = [line for line in lines if line.startswith('["')]
     jpy, project, warned, found = json.loads(result)
