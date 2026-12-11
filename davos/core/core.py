@@ -140,6 +140,10 @@ def _from_onion(smuggle_chars, after_chars):
     The onion may be any comment inside the (parenthesized) names or the
     comment after the statement's last character. Returns `None` if
     there is none; raises `OnionParserError` if there are several.
+
+    Taking everything from the first `#` on a line as its comment is
+    safe: the regex only lets the statement's body contain names,
+    aliases, commas, parentheses and comments, never string literals.
     """
     comments = [line[line.index('#'):]
                 for line in smuggle_chars.splitlines() if '#' in line]

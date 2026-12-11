@@ -56,3 +56,14 @@ def test_trailing_comma_is_left_for_python(line):
 def test_two_onions_in_one_statement_raise():
     with pytest.raises(OnionParserError, match="only one onion comment"):
         transform_lines(["from a smuggle (b,  # pip: a==1\n", "    c)  # pip: a==2\n"], parse_line)
+
+
+def test_onion_after_close_paren_with_plain_comment_in_body():
+    src = "from a smuggle (b,  # plain\n    c)  # pip: a==1\n"
+    assert transform_lines([src.splitlines(keepends=True)[0], src.splitlines(keepends=True)[1]], parse_line) == [
+        "b = smuggle(\"a.b\", 'pip: a==1'); c = smuggle(\"a.c\")\n"
+    ]
+
+
+def test_from_form_trailing_comma_is_left_for_python():
+    assert parse_line("from a smuggle b,") == "from a smuggle b,"
