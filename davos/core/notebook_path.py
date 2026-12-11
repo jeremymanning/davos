@@ -32,14 +32,17 @@ __all__ = [
 ]
 
 
+import contextlib
 import json
 import os
+import socket
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
+from http.client import HTTPConnection, HTTPSConnection
 from pathlib import Path
 from urllib.parse import unquote, urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from davos import config
 from davos.core.exceptions import ProjectNotebookNotFoundError
@@ -67,18 +70,6 @@ class ServerInfo:
     token: str = field(repr=False)
     root_dir: Path
     pid: int | None
-
-
-class _NoRedirect(HTTPRedirectHandler):
-    """Treat redirects as failures, so a token is never sent elsewhere."""
-
-    # the signature is the base class's
-    def redirect_request(self, req, fp, code, msg, headers, newurl):    # pylint: disable=too-many-positional-arguments
-        return None
-
-
-# no proxies (a token must only reach its own server), no redirects
-_OPENER = build_opener(ProxyHandler({}), _NoRedirect())
 
 
 def _runtime_dir():
@@ -202,36 +193,71 @@ def _display_url(url):
     return urlunsplit((parts.scheme, netloc, parts.path, '', ''))
 
 
+def _get_json(url, token, timeout):
+    """
+    `GET url` and decode its JSON body, in at most `timeout` seconds.
+
+    The request runs in a daemon thread that is abandoned (its socket
+    shut down) when `timeout` runs out, so neither a server that never
+    answers nor one that trickles its answer a byte at a time can make
+    this take longer (a socket timeout applies to each read only).
+    `http.client` is used directly: it never uses a proxy and never
+    follows a redirect, so the token only reaches this server.
+
+    Returns
+    -------
+    object or None
+        The decoded JSON, or `None` on any error, a status other than
+        200, a body over `_MAX_RESPONSE_BYTES`, or after `timeout`.
+    """
+    parts = urlsplit(url)
+    connection_class = HTTPSConnection if parts.scheme == 'https' else HTTPConnection
+    target = urlunsplit(('', '', parts.path or '/', parts.query, ''))
+    headers = {'Authorization': f'token {token}'} if token else {}
+    result = []
+    try:
+        connection = connection_class(parts.hostname, parts.port, timeout=timeout)
+    except Exception:    # pylint: disable=broad-exception-caught
+        return None
+
+    def request():
+        try:
+            connection.request('GET', target, headers=headers)
+            response = connection.getresponse()
+            if response.status != 200:
+                return
+            body = response.read(_MAX_RESPONSE_BYTES + 1)
+            if len(body) <= _MAX_RESPONSE_BYTES:
+                result.append(json.loads(body.decode('utf-8')))
+        # any failure (connection, timeout, bad JSON) means "no answer"
+        except Exception:    # pylint: disable=broad-exception-caught
+            pass
+
+    worker = threading.Thread(target=request, name='davos-notebook-lookup', daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        # wake the blocked read so the thread ends; its result is ignored
+        sock = connection.sock
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+        return None
+    connection.close()
+    return result[0] if result else None
+
+
 def _session_for_kernel(server, kernel_id, timeout):
     """
     The session of `server` whose kernel is `kernel_id`, or `None`.
 
-    `GET <url>api/sessions`, with the header
-    `Authorization: token <token>` when the server has a token. Any
-    error, a status other than 200, an answer that isn't a list of
-    sessions, or no matching session gives `None`.
+    `GET <url>api/sessions` (at most `timeout` seconds in all), with
+    the header `Authorization: token <token>` when the server has a
+    token. Any error, a status other than 200, an answer that isn't a
+    list of sessions, or no matching session gives `None`.
     """
     url = server.url if server.url.endswith('/') else f'{server.url}/'
-    request = Request(f'{url}api/sessions', method='GET')
-    if server.token:
-        request.add_header('Authorization', f'token {server.token}')
-    deadline = time.monotonic() + timeout
-    try:
-        with _OPENER.open(request, timeout=timeout) as response:
-            if response.status != 200:
-                return None
-            chunks = []
-            size = 0
-            while chunk := response.read(65536):
-                size += len(chunk)
-                if size > _MAX_RESPONSE_BYTES or time.monotonic() > deadline:
-                    return None
-                chunks.append(chunk)
-        sessions = json.loads(b''.join(chunks).decode('utf-8'))
-    # any failure (connection, timeout, HTTP status, bad JSON) means "not
-    # this server"
-    except Exception:    # pylint: disable=broad-exception-caught
-        return None
+    sessions = _get_json(f'{url}api/sessions', server.token, timeout)
     if not isinstance(sessions, list):
         return None
     for session in sessions:
@@ -259,9 +285,11 @@ def notebook_from_sessions(server, kernel_id, timeout):
     Returns
     -------
     str or None
-        `<root_dir>/<session path>` (the path URL-unquoted once), or
-        `None` on any error, a status other than 200, or no session for
-        `kernel_id`.
+        `<root_dir>/<session path>`, or `None` on any error, a status
+        other than 200, or no session for `kernel_id`. The session path
+        is used as the server returns it: it is the real relative path,
+        not URL-quoted (a notebook named `100%25.ipynb` has the path
+        `100%25.ipynb`).
     """
     session = _session_for_kernel(server, kernel_id, timeout)
     if session is None:
@@ -272,7 +300,7 @@ def notebook_from_sessions(server, kernel_id, timeout):
         path = notebook.get('path') if isinstance(notebook, dict) else None
     if not isinstance(path, str) or not path:
         return None
-    return str(server.root_dir / unquote(path))
+    return str(server.root_dir / path)
 
 
 def _from_session_name(session_name):
@@ -290,7 +318,8 @@ def _colab_notebook_name(servers, kernel_id, deadline):
     (Colab) The notebook's name from the Colab runtime's server.
 
     Colab notebooks aren't files on the VM, so the session's notebook
-    name is used. (Task 5 replaces this lookup.)
+    name is used (unquoted, as M1 did, until Task 5 replaces this
+    lookup).
     """
     for server in servers:
         remaining = deadline - time.monotonic()
@@ -353,11 +382,12 @@ def _lookup():
         if found is not None:
             return True, found
 
-    shell = config.ipython_shell
-    vsc_file = None if shell is None else shell.user_ns.get('__vsc_ipynb_file__')
-    if isinstance(vsc_file, str) and vsc_file:
-        return True, vsc_file
-    tried.append("VS Code's __vsc_ipynb_file__ (not set)")
+    if config.environment != 'Colaboratory':
+        shell = config.ipython_shell
+        vsc_file = None if shell is None else shell.user_ns.get('__vsc_ipynb_file__')
+        if isinstance(vsc_file, str) and vsc_file:
+            return True, str(Path(vsc_file).resolve())
+        tried.append("VS Code's __vsc_ipynb_file__ (not set)")
     return False, ("Could not find the notebook for this kernel. Tried: "
                    + '; '.join(tried))
 

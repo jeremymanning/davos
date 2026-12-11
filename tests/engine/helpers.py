@@ -265,6 +265,11 @@ def _api(server: ServerHandle, method: str, path: str, body: object = None, time
     req = urllib.request.Request(server.url + path, data=data, method=method)
     if server.token:
         req.add_header("Authorization", f"token {server.token}")
+    elif method != "GET":
+        # without token authentication the server checks XSRF (cookie == header) on changes
+        xsrf = secrets.token_hex(16)
+        req.add_header("Cookie", f"_xsrf={xsrf}")
+        req.add_header("X-XSRFToken", xsrf)
     if data is not None:
         req.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(req, timeout=timeout) as response:
@@ -289,13 +294,16 @@ def start_jupyter_server(
     password
     : str | None = None,
 ) -> Iterator[ServerHandle]:
-    """Run a real Jupyter server (`jupyter <app>`) serving `root`; stop it (and its kernels) on exit.
+    """Run a real Jupyter server (`<app>` with this interpreter) serving `root`; stop it (and its kernels) on exit.
 
     Every Jupyter directory the server reads or writes is under `root`'s
     parent: the runtime dir is `<root>/../runtime` (shared by servers whose
     roots have the same parent), config/data/lab dirs are next to it, so the
-    user's Jupyter setup is neither read nor changed. `token` "<random>"
-    means a fresh random token. A `password` (keyword) is hashed into the
+    user's Jupyter setup is neither read nor changed. The app runs as
+    `sys.executable -m <its module>`, so the dev environment's server and
+    kernel run whatever PATH says. `token` "<random>" (default) means a
+    fresh random token; `None` or "" means no token (authentication off
+    unless a password is given). A `password` (keyword) is hashed into the
     `PasswordIdentityProvider` and the token is empty: a password-only server.
     The server counts as ready when `GET /api/status` gets any HTTP reply
     (an unauthenticated request gets 403).
@@ -305,22 +313,20 @@ def start_jupyter_server(
     root.mkdir(parents=True, exist_ok=True)
     base = root.parent
     runtime_dir = base / "runtime"
-    if password is not None:
+    if password is not None or token is None:
         token = ""
-    elif token is None or token == "<random>":
+    elif token == "<random>":
         token = secrets.token_hex(24)
     port = _free_port()
+    module = {"server": "jupyter_server", "lab": "jupyterlab", "notebook": "notebook", "nbclassic": "nbclassic"}[app]
     cmd = [
-        sys.executable, "-m", "jupyter", app, "--no-browser", f"--port={port}", "--ServerApp.port_retries=0",
+        sys.executable, "-m", module, "--no-browser", f"--port={port}", "--ServerApp.port_retries=0",
         f"--IdentityProvider.token={token}", f"--ServerApp.root_dir={root}",
     ]
     if password is not None:
         cmd += ["--PasswordIdentityProvider.hashed_password", passwd(password)]
     full_env = {k: v for k, v in os.environ.items() if k not in _USER_JUPYTER_VARS}
     full_env |= dict(env)
-    # `jupyter <app>` runs `jupyter-<app>` from PATH: the dev environment's
-    # must come first, or another installation's server (and kernel) is run
-    full_env["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), full_env.get("PATH", "")])
     full_env |= {
         "JUPYTER_RUNTIME_DIR": str(runtime_dir),
         "JUPYTER_CONFIG_DIR": str(base / "jupyter-config"),

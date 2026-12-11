@@ -7,7 +7,12 @@ import json
 import os
 import secrets
 import signal
+import socket
+import subprocess
+import sys
+import threading
 import time
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -22,7 +27,7 @@ FAILED = "Failed to identify notebook path"
 # then import davos, recording every warning and timing the lookups.
 LOOKUP_CELL = """\
 import json, os, time, warnings
-os.environ.pop('JPY_SESSION_NAME', None)
+_jpy = os.environ.pop('JPY_SESSION_NAME', None)
 with warnings.catch_warnings(record=True) as _rec:
     warnings.simplefilter('always')
     _t0 = time.monotonic()
@@ -33,6 +38,7 @@ with warnings.catch_warnings(record=True) as _rec:
     _t2 = time.monotonic()
 print(json.dumps({
     'path': _path,
+    'jpy': _jpy,
     'project': davos.config.project.name,
     'import_s': _t1 - _t0,
     'refresh_s': _t2 - _t1,
@@ -198,3 +204,179 @@ print(json.dumps({'cached': cached, 'cached_s': t1 - t0, 'again': again, 'refres
     if os.name != "nt":
         # the stopped server was asked and timed out
         assert res["refresh_s"] >= LOOKUP_TIMEOUT * 0.9, res
+
+
+def test_lookup_literal_percent_in_name(tmp_path):
+    """Task 4 review I1: the sessions API path is the real path; `100%25.ipynb` is not `100%.ipynb`."""
+    _require_servers()
+    nb = make_notebook(tmp_path / "root" / "100%25.ipynb")
+    make_notebook(tmp_path / "root" / "100%.ipynb")  # the file an unquoted path would name
+    with start_jupyter_server("lab", tmp_path / "root", env=_env(tmp_path)) as s:
+        kid = open_session(s, "100%25.ipynb")
+        res = json.loads(run_in_session_kernel(s, kid, LOOKUP_CELL))
+        # the same kernel, through the JPY_SESSION_NAME route
+        via_jpy = run_in_session_kernel(
+            s, kid, "os.environ['JPY_SESSION_NAME'] = _jpy\nprint(get_notebook_path(refresh=True))"
+        ).strip()
+    assert res["jpy"] is not None and Path(res["jpy"]).resolve() == nb.resolve()
+    assert res["path"] == res["project"] == str(nb.resolve())
+    assert via_jpy == res["path"]
+
+
+def test_lookup_via_tokenless_server(tmp_path):
+    """A server without a token (Colab runs one): no Authorization header is sent, the lookup works."""
+    _require_servers()
+    nb = make_notebook(tmp_path / "root" / "nb.ipynb")
+    with start_jupyter_server("server", tmp_path / "root", env=_env(tmp_path), token=None) as s:
+        assert s.token == ""
+        with urllib.request.urlopen(s.url + "api/sessions", timeout=10) as r:  # no credentials needed
+            assert r.status == 200
+        kid = open_session(s, "nb.ipynb")
+        res = json.loads(run_in_session_kernel(s, kid, LOOKUP_CELL))
+    assert res["path"] == str(nb.resolve())
+
+
+def _write_server_file(path: Path, **info: object) -> Path:
+    path.write_text(json.dumps(info))
+    return path
+
+
+def test_running_servers_reads_runtime_dir_files(tmp_path):
+    """Review M3: real server files: nbserver/notebook_dir fallback, sock skip, unparsable, dead pid, order."""
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    alive = os.getpid()
+    dead = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True,
+                          text=True, check=True).stdout.strip()
+    tokens = [secrets.token_hex(16) for _ in range(3)]
+    now = time.time()
+    files = [
+        # (file, info, mtime offset)
+        (_write_server_file(runtime / "nbserver-1.json", url="http://localhost:1001/", token=tokens[0],
+                            notebook_dir=str(tmp_path / "classic"), pid=alive), 0),
+        (_write_server_file(runtime / "jpserver-2.json", url="http://localhost:1002/", token=tokens[1],
+                            root_dir=str(tmp_path / "old"), pid=alive, sock=""), -30),
+        (_write_server_file(runtime / "jpserver-3.json", url="http://localhost:1003/", token=tokens[2],
+                            root_dir=str(tmp_path / "new"), pid=alive), -10),
+        (_write_server_file(runtime / "jpserver-4.json", url="", token="", root_dir="/", pid=alive,
+                            sock=str(tmp_path / "jupyter.sock")), -5),
+        (_write_server_file(runtime / "jpserver-5.json", url="http://localhost:1005/", token="",
+                            root_dir="/", pid=int(dead)), -5),
+    ]
+    (runtime / "jpserver-6.json").write_text('{"url": "http://localhost:1006/", "tok')  # being written
+    (runtime / "nbserver-7.json").write_text("[1, 2]")
+    for path, offset in files:
+        os.utime(path, (now + offset, now + offset))
+
+    servers = running_servers(runtime)
+    # jpserver files first (newest first), then nbserver files; sock, dead and unparsable skipped
+    assert [(s.url, s.root_dir) for s in servers] == [
+        ("http://localhost:1003/", tmp_path / "new"),
+        ("http://localhost:1002/", tmp_path / "old"),
+        ("http://localhost:1001/", tmp_path / "classic"),
+    ]
+    assert [s.token for s in servers] == [tokens[2], tokens[1], tokens[0]]
+    assert all(s.pid == alive for s in servers)
+    assert not any(t in repr(servers) for t in tokens)
+    assert running_servers(tmp_path / "no-such-dir") == []
+    # read-only: nothing was deleted
+    assert len(list(runtime.iterdir())) == 7
+
+
+class _TricklingServer:
+    """Real TCP servers that accept and send an HTTP response one byte per second, never finishing it."""
+
+    def __init__(self, count: int) -> None:
+        self.stop = threading.Event()
+        self.listeners = []
+        for _ in range(count):
+            sock = socket.socket()
+            sock.bind(("127.0.0.1", 0))
+            sock.listen()
+            sock.settimeout(0.2)
+            self.listeners.append(sock)
+            threading.Thread(target=self._accept, args=(sock,), daemon=True).start()
+
+    @property
+    def ports(self) -> list[int]:
+        return [int(s.getsockname()[1]) for s in self.listeners]
+
+    def _accept(self, listener: socket.socket) -> None:
+        while not self.stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                continue
+            threading.Thread(target=self._trickle, args=(conn,), daemon=True).start()
+
+    def _trickle(self, conn: socket.socket) -> None:
+        with conn:
+            for byte in b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Padding: " + b"a" * 200:
+                if self.stop.wait(1.0):
+                    return
+                try:
+                    conn.sendall(bytes([byte]))
+                except OSError:
+                    return
+
+    def close(self) -> None:
+        self.stop.set()
+        for sock in self.listeners:
+            sock.close()
+
+
+def test_lookup_budget_is_strict_with_trickling_servers(tmp_path):
+    """Review M1: servers that trickle their headers can't stretch the lookup past LOOKUP_BUDGET."""
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    trickling = _TricklingServer(4)
+    count = len(trickling.ports)
+    try:
+        for i, port in enumerate(trickling.ports):
+            path = _write_server_file(runtime / f"jpserver-{i}.json", url=f"http://127.0.0.1:{port}/",
+                                      token=secrets.token_hex(16), root_dir=str(tmp_path), pid=os.getpid())
+            os.utime(path, (time.time() - i, time.time() - i))
+        env = {k: v for k, v in os.environ.items() if k != "JPY_SESSION_NAME"}
+        env |= {"DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_RUNTIME_DIR": str(runtime)}
+        cell = """\
+import json, time, warnings
+with warnings.catch_warnings(record=True) as rec:
+    warnings.simplefilter('always')
+    t0 = time.monotonic()
+    import davos
+    t1 = time.monotonic()
+    from davos.core.notebook_path import get_notebook_path
+    try:
+        get_notebook_path(refresh=True)
+    except Exception as e:
+        err = f'{type(e).__name__}: {e}'
+    t2 = time.monotonic()
+print(json.dumps({'import_s': t1 - t0, 'refresh_s': t2 - t1, 'error': err, 'project': davos.config.project.name}))
+"""
+        res = json.loads(run_in_kernel(cell, env, timeout=60))
+    finally:
+        trickling.close()
+    print(f"lookup times against {count} trickling servers: {res['import_s']:.3f} s (import), "
+          f"{res['refresh_s']:.3f} s (refresh)")
+    assert res["project"] == "davos-fallback"
+    assert res["error"].startswith("ProjectNotebookNotFoundError: ")
+    # 2 s + 2 s + the last second of the budget: the 4th server is never asked
+    assert "1 not asked: time budget used up" in res["error"], res["error"]
+    for elapsed in (res["import_s"], res["refresh_s"]):
+        assert LOOKUP_BUDGET - 0.5 < elapsed < LOOKUP_BUDGET + 0.5, res
+
+
+def test_vscode_path_is_resolved(tmp_path):
+    """Review M2: the VS Code route resolves symlinks like the other routes."""
+    real = tmp_path / "real"
+    nb = make_notebook(real / "nb.ipynb")
+    (tmp_path / "link").symlink_to(real, target_is_directory=True)
+    runtime = tmp_path / "empty-runtime"
+    runtime.mkdir()
+    env = {k: v for k, v in os.environ.items() if k != "JPY_SESSION_NAME"}
+    env |= {"DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_RUNTIME_DIR": str(runtime)}
+    cells = [
+        f"__vsc_ipynb_file__ = {str(tmp_path / 'link' / 'nb.ipynb')!r}",
+        "from davos.core.notebook_path import get_notebook_path\nprint(get_notebook_path(refresh=True))",
+    ]
+    assert run_in_kernel(cells, env).strip() == str(nb.resolve())
