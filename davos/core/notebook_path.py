@@ -37,6 +37,7 @@ __all__ = [
 
 
 import contextlib
+import ipaddress
 import json
 import os
 import socket
@@ -71,12 +72,23 @@ _CACHE = {}
 
 @dataclass(frozen=True)
 class ServerInfo:
-    """A running Jupyter server, as described by its runtime-dir file."""
+    """
+    A running Jupyter server, as described by its runtime-dir file.
+
+    `connect_host` is the loopback address to connect to instead of
+    `url`'s host, for a server listening on every interface (its file's
+    `hostname` is an unspecified address such as `0.0.0.0` or `::`):
+    jupyter_server then writes the machine's host name into `url`,
+    and resolving that name could take longer than any timeout (see
+    `_addresses`). `url` stays as written: its host is still sent as
+    the `Host` header and checked against the server's TLS certificate.
+    """
     url: str
     # the token must never be shown
     token: str = field(repr=False)
     root_dir: Path
     pid: int | None
+    connect_host: str | None = None
 
 
 def _runtime_dir():
@@ -134,7 +146,26 @@ def _read_server_file(path):
             return None
         if not _pid_alive(pid):
             return None
-    return ServerInfo(url=url, token=token, root_dir=Path(root_dir), pid=pid)
+    return ServerInfo(url=url, token=token, root_dir=Path(root_dir), pid=pid,
+                      connect_host=_loopback_for(info.get('hostname')))
+
+
+def _loopback_for(bind_host):
+    """
+    The loopback address that reaches a server bound to `bind_host`.
+
+    `None` unless `bind_host` is an unspecified address ("every
+    interface"), e.g. `0.0.0.0` or `::`.
+    """
+    if not isinstance(bind_host, str):
+        return None
+    try:
+        address = ipaddress.ip_address(bind_host)
+    except ValueError:
+        return None
+    if not address.is_unspecified:
+        return None
+    return '127.0.0.1' if address.version == 4 else '::1'
 
 
 def running_servers(runtime_dir=None):
@@ -200,10 +231,47 @@ def _display_url(url):
     return urlunsplit((parts.scheme, netloc, parts.path, '', ''))
 
 
+def _addresses(host, port):
+    """
+    The addresses to try for `host`:`port`, as `socket.getaddrinfo` lists them.
+
+    An IP address and `localhost` (always loopback, RFC 6761) are
+    turned into addresses without a name lookup. Any other host name is
+    resolved by the system resolver, which can't be given a timeout or
+    interrupted from Python: if it hangs, the request's deadline still
+    ends the lookup (`_get_json` stops waiting), but the daemon request
+    thread stays blocked in the resolver until the resolver gives up
+    (its own timeouts and retries). That thread has no socket and has
+    sent nothing; when the resolver returns, the deadline has passed,
+    so `_connect` raises without connecting and the thread ends. Hosts
+    in runtime-dir files are this machine's: `localhost` (the default),
+    an IP address, or the host name jupyter_server writes for a server
+    on every interface, which `connect_host` replaces with loopback. So
+    only a server started with a host name for `--ip` gets a lookup.
+    """
+    literal = host.split('%', 1)[0]
+    if literal.lower() == 'localhost':
+        hosts = ['127.0.0.1', '::1']
+    else:
+        try:
+            ipaddress.ip_address(literal)
+        except ValueError:
+            return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        hosts = [host]
+    addresses = []
+    for numeric in hosts:
+        # AI_NUMERICHOST: parse the address, never ask a resolver
+        with contextlib.suppress(OSError):
+            addresses += socket.getaddrinfo(
+                numeric, port, type=socket.SOCK_STREAM, flags=socket.AI_NUMERICHOST
+            )
+    return addresses
+
+
 def _connect(host, port, deadline):
     """A TCP socket connected to `host`:`port`, trying no later than `deadline`."""
     error = OSError(f'cannot connect to {host}:{port}')
-    for family, kind, proto, _, address in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+    for family, kind, proto, _, address in _addresses(host, port):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
@@ -219,7 +287,7 @@ def _connect(host, port, deadline):
     raise error
 
 
-def _get_json(url, token, timeout):
+def _get_json(url, token, timeout, connect_host=None):
     """
     `GET url` and decode its JSON body, in at most `timeout` seconds.
 
@@ -233,7 +301,9 @@ def _get_json(url, token, timeout):
     it never uses a proxy and never follows a redirect, so the token
     only reaches this server; its debug output is turned off for this
     connection, so `http.client.HTTPConnection.debuglevel` set by user
-    code can't print the token.
+    code can't print the token. With `connect_host`, the connection is
+    made to that address instead of `url`'s host (see `ServerInfo`);
+    name resolution is described in `_addresses`.
 
     Returns
     -------
@@ -262,7 +332,7 @@ def _get_json(url, token, timeout):
 
     def request():
         try:
-            raw_sock = _connect(host, port, deadline)
+            raw_sock = _connect(connect_host or host, port, deadline)
             if parts.scheme == 'https':
                 try:
                     sock = ssl.create_default_context().wrap_socket(
@@ -320,7 +390,7 @@ def _session_for_kernel(server, kernel_id, timeout):
     list of sessions, or no matching session gives `None`.
     """
     url = server.url if server.url.endswith('/') else f'{server.url}/'
-    sessions = _get_json(f'{url}api/sessions', server.token, timeout)
+    sessions = _get_json(f'{url}api/sessions', server.token, timeout, server.connect_host)
     if not isinstance(sessions, list):
         return None
     for session in sessions:

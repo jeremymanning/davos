@@ -652,7 +652,7 @@ fields is available [below](#config-reference):
 #### <a name="config-reference"></a>Reference
 | Field | Description | Type | Default | Writable? |
 | :---: | --- | :---: | :---: | :---: |
-| `active` | Whether or not the `davos` parser should be run on subsequent input (cells, in Jupyter/Colab notebooks). Setting to `True` activates the `davos` parser, enables the `smuggle` keyword, and injects the `smuggle()` function into the user namespace. Setting to `False` deactivates the `davos` parser, disables the `smuggle` keyword, and removes "`smuggle`" from the user namespace (if it holds a reference to the `smuggle()` function). See [How it Works](#how-it-works) for more info. | `bool` | `True` | ✅ |
+| `active` | Whether or not the `davos` parser should be run on subsequent input (cells, in Jupyter/Colab notebooks). Setting to `True` activates the `davos` parser, enables the `smuggle` keyword, and injects the `smuggle()` function into the user namespace. Setting to `False` deactivates the `davos` parser, disables the `smuggle` keyword, and removes "`smuggle`" from the user namespace (if it holds a reference to the `smuggle()` function). See [How it Works](#how-it-works-the-davos-parser) for more info. | `bool` | `True` | ✅ |
 | `allow_outside_project` | If `True`, `davos` may install packages outside of a Project (i.e., into the runtime environment when `davos.project` is `None`) without asking for confirmation. Default is `True` if the environment variable `DAVOS_ALLOW_OUTSIDE_PROJECT` is `1`, `true`, or `yes` (case-insensitive) | `bool` | `False` | ✅ |
 | `auto_rerun` | If `True`, when smuggling a previously-imported package that cannot be reloaded (see [Smuggling packages with C-extensions](#notes-c-extensions)), `davos` will automatically restart the interpreter and rerun all code up to (and including) the current `smuggle` statement. Otherwise, issues a warning and prompts the user with buttons to either restart/rerun or continue running. | `bool` | `False` | ✅ (**Jupyter notebooks only**) |
 | `conda_avail` | Whether `conda` or `mamba` is available | `bool` | N/A | ❌ |
@@ -672,12 +672,12 @@ function `davos.core.core.check_conda()` (conda support is described under [Inst
 `davos` also provides a few convenience for reading/setting config values:
 - **`davos.activate()`**
   Activate the `davos` parser, enable the `smuggle` keyword, and inject the `smuggle()` function into the namespace.
-  Equivalent to setting `davos.config.active = True`. See [How it Works](#how-it-works) for more info.
+  Equivalent to setting `davos.config.active = True`. See [How it Works](#how-it-works-the-davos-parser) for more info.
 
 - **`davos.deactivate()`**
   Deactivate the `davos` parser, disable the `smuggle` keyword, and remove the name `smuggle` from the namespace if (and
   only if) it refers to the `smuggle()` function. If `smuggle` has been overwritten with a different value, the variable
-  will not be deleted. Equivalent to setting `davos.config.active = False`. See [How it Works](#how-it-works) for more
+  will not be deleted. Equivalent to setting `davos.config.active = False`. See [How it Works](#how-it-works-the-davos-parser) for more
 - info.
 
 - **`davos.is_active()`**

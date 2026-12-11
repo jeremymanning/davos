@@ -13,11 +13,12 @@ import sys
 import threading
 import time
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
-from davos.core.notebook_path import LOOKUP_BUDGET, LOOKUP_TIMEOUT, running_servers
+from davos.core.notebook_path import LOOKUP_BUDGET, LOOKUP_TIMEOUT, notebook_from_sessions, running_servers
 
 from .helpers import make_notebook, open_session, require_or_skip, run_in_kernel, run_in_session_kernel, start_jupyter_server
 
@@ -420,3 +421,100 @@ def test_http_debuglevel_does_not_print_the_token(tmp_path):
     res = json.loads(next(line for line in out.splitlines() if line.startswith('{"path"')))
     assert res["path"] == res["project"] == str(nb.resolve())
     assert s.token not in out
+
+
+class _SessionsServer:
+    """A real HTTP server on a loopback address answering `GET /api/sessions` with one session; records each request's headers."""
+
+    def __init__(self, family: socket.AddressFamily, address: str, kernel_id: str, path: str) -> None:
+        body = json.dumps([{"kernel": {"id": kernel_id}, "path": path}]).encode()
+        self.requests: list[dict[str, str]] = []
+        requests = self.requests
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 (http.server's name)
+                requests.append({"path": self.path, **{k.lower(): v for k, v in self.headers.items()}})
+                status = 200 if self.path == "/api/sessions" else 404
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body) if status == 200 else 0))
+                self.end_headers()
+                if status == 200:
+                    self.wfile.write(body)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        class Server(ThreadingHTTPServer):
+            address_family = family
+
+        self.httpd = Server((address, 0), Handler)
+        self.port = int(self.httpd.server_address[1])
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+@pytest.mark.parametrize(
+    ("wildcard", "loopback", "family"),
+    [("0.0.0.0", "127.0.0.1", socket.AF_INET), ("::", "::1", socket.AF_INET6)],
+)
+def test_server_on_every_interface_is_asked_on_loopback_without_a_name_lookup(tmp_path, wildcard, loopback, family):
+    """Task 4 deferred item: a server listening on every interface is reached without resolving its host name.
+
+    jupyter_server writes the machine's host name into `url` when it listens on
+    every interface (`hostname` 0.0.0.0 or ::), and the system resolver can't
+    be timed out. Here the URL's host is a name that never resolves (RFC 6761
+    `.invalid`); the lookup must still reach the server, on loopback, and still
+    send the URL's host and the token to it.
+    """
+    kid = "4b1c8e0e-6c39-4a8e-9d43-0d7a8e0c5f11"
+    token = secrets.token_hex(16)
+    server = _SessionsServer(family, loopback, kid, "sub/nb.ipynb")
+    try:
+        runtime = tmp_path / "runtime"
+        runtime.mkdir()
+        host = "davos-unresolvable.invalid"
+        _write_server_file(runtime / "jpserver-1.json", url=f"http://{host}:{server.port}/", hostname=wildcard,
+                           token=token, root_dir=str(tmp_path / "root"), pid=os.getpid())
+        (info,) = running_servers(runtime)
+        assert info.url == f"http://{host}:{server.port}/"
+        assert info.connect_host == loopback
+        t0 = time.monotonic()
+        path = notebook_from_sessions(info, kid, LOOKUP_TIMEOUT)
+        elapsed = time.monotonic() - t0
+    finally:
+        server.close()
+    assert path == str(tmp_path / "root" / "sub" / "nb.ipynb")
+    assert elapsed < LOOKUP_TIMEOUT
+    (request,) = server.requests
+    assert request["path"] == "/api/sessions"
+    assert request["host"] == f"{host}:{server.port}"
+    assert request["authorization"] == f"token {token}"
+
+
+def test_running_servers_connect_host_only_for_wildcard_listeners(tmp_path):
+    """`connect_host` is set only for a server listening on every interface; other hosts are used as written."""
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    pid = os.getpid()
+    cases = {
+        "1": ("localhost", "http://localhost:1001/", None),
+        "2": ("127.0.0.1", "http://127.0.0.1:1002/", None),
+        "3": ("0.0.0.0", "http://machine.example:1003/", "127.0.0.1"),
+        "4": ("::", "http://machine.example:1004/", "::1"),
+        "5": ("0:0:0:0:0:0:0:0", "http://machine.example:1005/", "::1"),
+        "6": (None, "http://localhost:1006/", None),
+    }
+    now = time.time()
+    for n, (hostname, url, _) in cases.items():
+        info = {"url": url, "token": "", "root_dir": "/", "pid": pid}
+        if hostname is not None:
+            info["hostname"] = hostname
+        path = _write_server_file(runtime / f"jpserver-{n}.json", **info)
+        os.utime(path, (now - int(n), now - int(n)))
+    servers = running_servers(runtime)
+    assert [(s.url, s.connect_host) for s in servers] == [(url, expected) for _, url, expected in cases.values()]
