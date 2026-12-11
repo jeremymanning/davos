@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import os
+import sys
+
 import pytest
 
 from davos.core.core import parse_line
 from davos.core.transform import transform_lines
 
-from .helpers import ipython_script
+from .helpers import ipython_script, run_in_kernel
 
 CELL = (
     "smuggle os.path as osp\nsmuggle textwrap\n"
@@ -83,3 +86,41 @@ def test_ipython_semicolon_smuggle_runs(ipython_venv, run_script):
     r = run_script(ipython_script(cell), python=ipython_venv("IPython>=9,<10"))
     assert r.returncode == 0, r.stderr
     assert "SEMI 1 2 / textwrap" in r.stdout
+
+
+ASSIGN_CELL = (
+    "tw = smuggle textwrap\np = smuggle os.path\ndef f():\n    j = smuggle json\n    return j.__name__\n"
+    "print(tw.__name__, p.__name__, f(), 'j' in dir())"
+)
+
+
+@pytest.mark.parametrize("spec", ["IPython==7.34.0", "IPython>=8,<9", "IPython>=9,<10"])
+def test_assignment_form_runs_in_ipython(spec, ipython_venv, run_script):
+    r = run_script(ipython_script(ASSIGN_CELL), python=ipython_venv(spec))
+    assert r.returncode == 0, r.stderr
+    expected = "ntpath" if sys.platform == "win32" else "posixpath"
+    assert r.stdout.strip().endswith(f"textwrap {expected} json False")
+
+
+@pytest.mark.parametrize("spec", ["IPython==7.34.0", "IPython>=8,<9", "IPython>=9,<10"])
+def test_assignment_form_other_shapes_are_syntax_errors(spec, ipython_venv, run_script):
+    script = (
+        "from IPython.core.interactiveshell import InteractiveShell\n"
+        "sh = InteractiveShell.instance()\n"
+        "sh.run_cell('import davos')\n"
+        "res = sh.run_cell('x = smuggle a, b')\n"
+        "print('ERR', type(res.error_before_exec).__name__)\n"
+    )
+    r = run_script(script, python=ipython_venv(spec))
+    assert r.returncode == 0, r.stderr
+    assert "ERR SyntaxError" in r.stdout
+
+
+def test_assignment_form_installs_in_kernel(tmp_path):
+    env = dict(os.environ) | {"DAVOS_HOME": str(tmp_path / "h")}
+    cells = [
+        "import davos, importlib.metadata",
+        "tc = smuggle termcolor  # pip: termcolor==2.4.0\n"
+        "print(importlib.metadata.version('termcolor'), 'termcolor' in davos.config.smuggled)",
+    ]
+    assert run_in_kernel(cells, env).strip().endswith("2.4.0 True")

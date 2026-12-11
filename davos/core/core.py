@@ -23,6 +23,8 @@ from davos.core.regexps import smuggle_statement_regex
 _FROM_PREFIX_RE = re.compile(
     r'from *(?P<PKG>[a-zA-Z_]\w*(?: *\. *[a-zA-Z_]\w*)*) +smuggle +'
 )
+# `<indent><target> = ` before `smuggle <name>` (but not `==`)
+_ASSIGN_RE = re.compile(r'^(?P<INDENT>\s*)(?P<TARGET>[A-Za-z_]\w*) *= *(?=smuggle +)')
 _AS_RE = re.compile(r'\s+as\s+')
 _OPEN_BRACKETS = frozenset('([{')
 _CLOSE_BRACKETS = frozenset(')]}')
@@ -173,6 +175,37 @@ def _smuggle_calls(to_smuggle, package, onion_arg):
     return '; '.join(calls)
 
 
+def _parse_assignment(text, assign):
+    """
+    Transform `<target> = smuggle <name>` (one name, no alias).
+
+    Returns the same tuple as `_parse_statement()`, with the target
+    assignment as the "calls" element, or `None` for any other shape
+    (the line is then left for Python to reject).
+    """
+    match = smuggle_statement_regex.match(text[assign.end():])
+    if match is None:
+        return None
+    groups = match.groupdict()
+    smuggle_chars = groups['FULL_CMD']
+    if _FROM_PREFIX_RE.match(smuggle_chars) is not None:
+        return None
+    onion_chars = groups['ONION']
+    to_smuggle = smuggle_chars.split('smuggle', maxsplit=1)[1]
+    if onion_chars is not None:
+        to_smuggle = to_smuggle.replace(onion_chars, '')
+    to_smuggle = to_smuggle.strip()
+    if ',' in to_smuggle or '(' in to_smuggle or _AS_RE.search(f' {to_smuggle} '):
+        return None
+    name = ''.join(to_smuggle.split())
+    onion_arg = '' if onion_chars is None else _onion_arg(onion_chars)
+    call = f'{assign.group("TARGET")} = smuggle("{name}"{onion_arg})'
+    after_chars = text[assign.end() + match.end('FULL_CMD'):]
+    if groups['SEMICOLON_SEP'] is not None:
+        after_chars = f'; {parse_line(after_chars.lstrip("; "))}'
+    return assign.group('INDENT'), call, after_chars
+
+
 def _parse_statement(statement):
     """
     Transform a single simple statement if it is a `smuggle` statement.
@@ -190,6 +223,9 @@ def _parse_statement(statement):
     """
     # backslash line continuations aren't part of the statement's syntax
     text = statement.replace('\\\n', ' ')
+    assign = _ASSIGN_RE.match(text)
+    if assign is not None:
+        return _parse_assignment(text, assign)
     match = smuggle_statement_regex.match(text)
     if match is None:
         return None

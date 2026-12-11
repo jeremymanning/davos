@@ -43,9 +43,12 @@ def require_or_skip(tool: str, reason: str) -> NoReturn:
 
 
 def run_in_kernel(
-    code: str, env: Mapping[str, str], timeout: float = 120, cwd: Path | None = None
+    code: str | Sequence[str], env: Mapping[str, str], timeout: float = 120, cwd: Path | None = None
 ) -> str:
-    """Run `code` in a real ipykernel started with `env`; return its stdout.
+    """Run `code` (one cell, or a sequence of cells run in order) in a real ipykernel; return its stdout.
+
+    `smuggle` syntax is a `SyntaxError` in the cell that runs `import davos`,
+    so tests that use it put `import davos` in cell 1.
 
     If the code raises, the kernel's error output and stderr are raised
     here: as the same builtin exception type when it has one (so tests can
@@ -59,22 +62,25 @@ def run_in_kernel(
     err: list[str] = []
     ename = ""
     try:
-        msg_id = client.execute(code)
-        while True:
-            try:
-                msg = client.get_iopub_msg(timeout=timeout)
-            except queue.Empty as e:
-                raise RuntimeError(f"kernel timed out; stderr so far: {''.join(err)}") from e
-            if msg["parent_header"].get("msg_id") != msg_id:
-                continue
-            kind = msg["msg_type"]
-            content = msg["content"]
-            if kind == "stream":
-                (out if content["name"] == "stdout" else err).append(content["text"])
-            elif kind == "error":
-                ename = content["ename"]
-                err.append("\n".join(content["traceback"]))
-            elif kind == "status" and content["execution_state"] == "idle":
+        for cell in [code] if isinstance(code, str) else code:
+            msg_id = client.execute(cell)
+            while True:
+                try:
+                    msg = client.get_iopub_msg(timeout=timeout)
+                except queue.Empty as e:
+                    raise RuntimeError(f"kernel timed out; stderr so far: {''.join(err)}") from e
+                if msg["parent_header"].get("msg_id") != msg_id:
+                    continue
+                kind = msg["msg_type"]
+                content = msg["content"]
+                if kind == "stream":
+                    (out if content["name"] == "stdout" else err).append(content["text"])
+                elif kind == "error":
+                    ename = content["ename"]
+                    err.append("\n".join(content["traceback"]))
+                elif kind == "status" and content["execution_state"] == "idle":
+                    break
+            if ename:
                 break
     finally:
         client.stop_channels()
