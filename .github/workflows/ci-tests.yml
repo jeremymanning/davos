@@ -94,9 +94,6 @@ jobs:
         # install into it directly (--system) rather than into a virtualenv.
         run: uv pip install --system -e ".[tests,notebook-tests]" -r tests/kernel-requirements.txt "$IPYTHON_SPEC"
       - name: Run tests
-        env:
-          # tests/colab/make_pins.py reads GitHub's API (60 requests/hour without a token)
-          GITHUB_TOKEN: ${{ github.token }}
         run: pytest tests/ -v
 
   colab-like:
@@ -109,7 +106,7 @@ jobs:
     env:
       DAVOS_TEST_KERNEL_NAME: colab
       DAVOS_TEST_NOTEBOOK_TYPE: colab
-      DAVOS_REQUIRE_TOOLS: colab-kernel
+      DAVOS_REQUIRE_TOOLS: colab-kernel,uv
     steps:
       - uses: actions/checkout@v7
       - name: Refresh the Colab pins from the newest backend-info commit
@@ -166,7 +163,12 @@ jobs:
       - name: Show the kernel stack
         run: python -c 'import IPython, ipykernel, jupyter_client, google.colab._kernel; print("IPython", IPython.__version__, "ipykernel", ipykernel.__version__, "jupyter_client", jupyter_client.__version__)'
       - name: Run tests
-        env:
-          # tests/colab/make_pins.py reads GitHub's API (60 requests/hour without a token)
-          GITHUB_TOKEN: ${{ github.token }}
         run: pytest tests/ -v
+      - name: Check that the committed Colab pins are reproducible
+        # The only test that reads GitHub's API, and the only step that gets
+        # the token; here it must run (github-api required), everywhere else
+        # it skips. This job, because the pins are this job's environment.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DAVOS_REQUIRE_TOOLS: github-api
+        run: pytest tests/colab/test_colab_kernel.py::test_make_pins_reproduces_committed_files -v

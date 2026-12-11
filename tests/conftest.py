@@ -33,11 +33,24 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import warnings
 from pathlib import Path
 from typing import Iterator, Optional
 
-import nbclient
 import nbformat
+
+with warnings.catch_warnings():
+    # jupyter_client 7.4.9 (Colab's pin, tests/colab/colab-pins.txt) calls
+    # `datetime.strptime("1", "%d")` when imported (jsonutil.py:32), which
+    # Python >= 3.13 deprecates. The warning skips every frame under the
+    # standard library's directory, which holds site-packages in the CI's
+    # Python, so it is attributed to this import line, not to a
+    # jupyter_client module: a module-scoped filter can't match it, so only
+    # this import is covered.
+    warnings.filterwarnings(
+        "ignore", message="Parsing dates involving a day of month without a year", category=DeprecationWarning
+    )
+    import nbclient
 import pytest
 from nbclient.exceptions import CellExecutionError
 

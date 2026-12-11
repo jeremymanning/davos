@@ -30,7 +30,8 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 # The tool names `require_or_skip` and `DAVOS_REQUIRE_TOOLS` know.
-KNOWN_TOOLS = ("uv", "conda", "mamba", "jupyter-servers", "chromium", "colab-kernel")
+# "github-api": a GitHub token in GITHUB_TOKEN (tests that read GitHub's API)
+KNOWN_TOOLS = ("uv", "conda", "mamba", "jupyter-servers", "chromium", "colab-kernel", "github-api")
 
 
 def require_or_skip(tool: str, reason: str) -> NoReturn:

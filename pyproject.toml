@@ -153,6 +153,12 @@ markers = [
     "jupyter: marks tests that should run only in Jupyter notebooks",
     "timeout: marks tests that should fail after a certain amount of time"
 ]
+filterwarnings = [
+    # jupyter_client 7.4.9 (Colab's pin, tests/colab/colab-pins.txt; the
+    # colab-like CI job) on Python >= 3.12; jupyter_client 8 no longer warns
+    "ignore:datetime.datetime.utcnow\\(\\) is deprecated:DeprecationWarning:jupyter_client.session",
+    "ignore:There is no current event loop:DeprecationWarning:jupyter_client.utils",
+]
 
 [tool.codespell]
 skip = '.git,*.pdf,*.svg,*.bst,*.cls'

@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,9 @@ import pytest
 from jupyter_client.kernelspec import find_kernel_specs
 from jupyter_client.manager import start_new_kernel
 
+from davos.core.notebook_path import LOOKUP_BUDGET
 from engine.helpers import _run_cells, open_session, require_or_skip, run_in_kernel, run_in_session_kernel, start_jupyter_server
+from engine.test_notebook_path import _TricklingServer
 
 from .frontend import ColabFrontend
 
@@ -176,8 +179,50 @@ def test_colab_frontend_reply_without_name_falls_back(tmp_path):
     assert requests == ["get_ipynb"], requests
     assert res["project"] == "davos-fallback", res
     failed = [m for m in res["warnings"] if "notebook path" in m]
-    assert len(failed) == 1 and "get_ipynb" in failed[0], res
+    assert len(failed) == 1 and "get_ipynb: the reply has no notebook name" in failed[0], res
     assert res["dt"] < 3.0, res
+
+
+def test_colab_e9_server_without_this_kernels_session(tmp_path):
+    """Hosted Colab's E9 state: a real, tokenless Jupyter server in the runtime dir whose only
+    session is another kernel's, and no front-end: one warning naming both steps that ran, the
+    fallback Project, under 3 s (Review Focus 5)."""
+    spec_dir = _colab_spec_dir()
+    env = {"DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_PATH": str(spec_dir.parents[1])}
+    with start_jupyter_server("server", tmp_path / "root", env, token=None) as s:
+        other = open_session(s, "Other.ipynb", kernel_name=KERNEL)
+        with urllib.request.urlopen(s.url + "api/sessions", timeout=10) as r:
+            assert [x["kernel"]["id"] for x in json.loads(r.read())] == [other]
+        kernel_env = _kernel_env(tmp_path) | {"JUPYTER_RUNTIME_DIR": str(s.runtime_dir)}
+        res = json.loads(run_in_kernel(LOOKUP_CELL, env=kernel_env, kernel_name=KERNEL))
+    port = s.url.rstrip("/").rpartition(":")[2]
+    assert res["project"] == "davos-fallback", res
+    failed = [m for m in res["warnings"] if "notebook path" in m]
+    assert len(failed) == 1, res
+    assert f"localhost:{port}" in failed[0] and "no session for kernel" in failed[0], failed
+    assert "the Colab front-end (get_ipynb: no reply within 1 s)" in failed[0], failed
+    assert res["dt"] < 3.0, res
+
+
+def test_colab_failure_names_only_the_steps_that_ran(tmp_path):
+    """Review Minor 6: servers that use up the lookup budget leave no time for `get_ipynb`; it isn't
+    asked, and the warning doesn't say it was."""
+    _colab_spec_dir()
+    env = _kernel_env(tmp_path)
+    trickling = _TricklingServer(7)
+    try:
+        for i, port in enumerate(trickling.ports):
+            (Path(env["JUPYTER_RUNTIME_DIR"]) / f"jpserver-{i}.json").write_text(json.dumps(
+                {"url": f"http://127.0.0.1:{port}/", "token": "", "root_dir": str(tmp_path), "pid": os.getpid()}
+            ))
+        res = json.loads(run_in_kernel(LOOKUP_CELL, env=env, kernel_name=KERNEL))
+    finally:
+        trickling.close()
+    assert res["project"] == "davos-fallback", res
+    failed = [m for m in res["warnings"] if "notebook path" in m]
+    assert len(failed) == 1, res
+    assert "not asked: time budget used up" in failed[0] and "get_ipynb" not in failed[0], failed
+    assert res["dt"] < LOOKUP_BUDGET + 1, res
 
 
 def test_colab_notebook_name_outside_colab_is_none(tmp_path):
@@ -207,7 +252,15 @@ def test_install_kernel_writes_colab_spec(tmp_path):
 
 
 def test_make_pins_reproduces_committed_files(tmp_path):
-    """make_pins.py at the committed backend-info commit gives exactly the committed pins (the weekly refresh step)."""
+    """make_pins.py at the committed backend-info commit gives exactly the committed pins (the weekly refresh step).
+
+    Reads GitHub's API, so it runs only with a token in GITHUB_TOKEN (60
+    unauthenticated requests/hour made it flaky). In CI it runs in one job,
+    colab-like, in a step of its own that gets the token and requires it
+    (DAVOS_REQUIRE_TOOLS=github-api), so it can't pass by skipping.
+    """
+    if not os.environ.get("GITHUB_TOKEN"):
+        require_or_skip("github-api", "no GITHUB_TOKEN: make_pins.py reads GitHub's API")
     runtime: dict[str, Any] = json.loads((HERE / "colab-runtime.json").read_text())
     proc = subprocess.run(
         [sys.executable, str(HERE / "make_pins.py"), "--ref", runtime["backend_info_sha"], "--out-dir", str(tmp_path)],

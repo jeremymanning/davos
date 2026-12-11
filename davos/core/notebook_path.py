@@ -446,12 +446,20 @@ def _from_session_name(session_name):
     return str(Path.cwd() / Path(session_name).name)
 
 
-def _colab_name_from_servers(kernel_id, timeout, deadline):
-    """(Colab) This kernel's notebook name from a server session, or `None`."""
-    for server in running_servers():
+def _colab_name_from_servers(kernel_id, timeout, deadline, tried=None):
+    """
+    (Colab) This kernel's notebook name from a server session, or `None`.
+
+    Without a name, what was asked is appended to `tried` (a list).
+    """
+    runtime_dir = _runtime_dir()
+    servers = [] if runtime_dir is None else running_servers(runtime_dir)
+    asked = []
+    for server in servers:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
+        asked.append(_display_url(server.url))
         session = _session_for_kernel(server, kernel_id, min(timeout, remaining))
         if session is None:
             continue
@@ -466,10 +474,26 @@ def _colab_name_from_servers(kernel_id, timeout, deadline):
             name = path.rstrip('/').rpartition('/')[2]
             if name:
                 return name
+    if tried is not None:
+        tried.append(_servers_tried(runtime_dir, servers, asked, kernel_id))
     return None
 
 
-def _colab_name_from_frontend(timeout):
+def _servers_tried(runtime_dir, servers, asked, kernel_id):
+    """What asking `servers` (of which `asked`) in `runtime_dir` for `kernel_id` found: nothing."""
+    where = 'no Jupyter runtime directory' if runtime_dir is None else str(runtime_dir)
+    if not servers:
+        return f"Jupyter servers in {where} (none running)"
+    unasked = len(servers) - len(asked)
+    note = f"; {unasked} not asked: time budget used up" if unasked else ""
+    return (
+        f"sessions of the Jupyter servers in {where} (asked "
+        f"{', '.join(asked) or 'none'}: no session for kernel "
+        f"{kernel_id} found{note})"
+    )
+
+
+def _colab_name_from_frontend(timeout, tried=None):
     """
     (Colab) The notebook name from Colab's front-end, or `None`.
 
@@ -477,7 +501,9 @@ def _colab_name_from_frontend(timeout):
     and reads `reply['ipynb']['metadata']['colab']['name']` (the shape
     of the reply with a browser front-end is unconfirmed: U1). Without
     a front-end (e.g. `colab run`), the request gets no reply and
-    returns `None` after `timeout` seconds.
+    returns `None` after `timeout` seconds. When the request is made and
+    gives no name, what happened is appended to `tried` (a list); when
+    it isn't made, nothing is.
     """
     if timeout <= 0 or 'google.colab' not in sys.modules:
         # not a Colab kernel; or no time left (a timeout of 0 would
@@ -486,25 +512,41 @@ def _colab_name_from_frontend(timeout):
     # google.colab exists only in Colab (and Colab-like) environments
     # pylint: disable-next=import-outside-toplevel,import-error
     from google.colab import _message
-    reply = _message.blocking_request('get_ipynb', timeout_sec=timeout)
+    try:
+        reply = _message.blocking_request('get_ipynb', timeout_sec=timeout)
+    except Exception as e:    # pylint: disable=broad-exception-caught
+        if tried is not None:
+            tried.append(f"the Colab front-end (get_ipynb failed: {type(e).__name__})")
+        return None
+    if reply is None:
+        if tried is not None:
+            tried.append(f"the Colab front-end (get_ipynb: no reply within {timeout:.3g} s)")
+        return None
+    name = reply
     for key in ('ipynb', 'metadata', 'colab', 'name'):
-        if not isinstance(reply, dict):
-            return None
-        reply = reply.get(key)
-    if isinstance(reply, str) and reply:
-        return reply
+        name = name.get(key) if isinstance(name, dict) else None
+    if isinstance(name, str) and name:
+        return name
+    if tried is not None:
+        tried.append("the Colab front-end (get_ipynb: the reply has no notebook name)")
     return None
 
 
-def _colab_name(kernel_id, timeout, deadline):
-    """`colab_notebook_name` with a deadline (see there); never raises."""
+def _colab_name(kernel_id, timeout, deadline, tried=None):
+    """
+    `colab_notebook_name` with a deadline (see there); never raises.
+
+    Without a name, each step that ran is described in `tried` (a list).
+    """
     try:
         if kernel_id is not None:
-            name = _colab_name_from_servers(kernel_id, timeout, deadline)
+            name = _colab_name_from_servers(kernel_id, timeout, deadline, tried)
             if name is not None:
                 return name
-        return _colab_name_from_frontend(min(timeout, deadline - time.monotonic()))
-    except Exception:    # pylint: disable=broad-exception-caught
+        return _colab_name_from_frontend(min(timeout, deadline - time.monotonic()), tried)
+    except Exception as e:    # pylint: disable=broad-exception-caught
+        if tried is not None:
+            tried.append(f"the Colab notebook name (failed: {type(e).__name__})")
         return None
 
 
@@ -547,7 +589,6 @@ def _ask_servers(kernel_id, deadline, tried):
     """Ask the runtime dir's servers for `kernel_id`'s notebook."""
     runtime_dir = _runtime_dir()
     servers = [] if runtime_dir is None else running_servers(runtime_dir)
-    where = 'no Jupyter runtime directory' if runtime_dir is None else str(runtime_dir)
     asked = []
     for server in servers:
         remaining = deadline - time.monotonic()
@@ -557,16 +598,7 @@ def _ask_servers(kernel_id, deadline, tried):
         path = notebook_from_sessions(server, kernel_id, min(LOOKUP_TIMEOUT, remaining))
         if path is not None:
             return str(Path(path).resolve())
-    if not servers:
-        tried.append(f"Jupyter servers in {where} (none running)")
-    else:
-        unasked = len(servers) - len(asked)
-        note = f"; {unasked} not asked: time budget used up" if unasked else ""
-        tried.append(
-            f"sessions of the Jupyter servers in {where} (asked "
-            f"{', '.join(asked) or 'none'}: no session for kernel "
-            f"{kernel_id} found{note})"
-        )
+    tried.append(_servers_tried(runtime_dir, servers, asked, kernel_id))
     return None
 
 
@@ -580,16 +612,9 @@ def _lookup():
 
     kernel_id = current_kernel_id()
     if config.environment == 'Colaboratory':
-        name = _colab_name(kernel_id, COLAB_LOOKUP_TIMEOUT, deadline)
+        name = _colab_name(kernel_id, COLAB_LOOKUP_TIMEOUT, deadline, tried)
         if name is not None:
             return True, name
-        runtime_dir = _runtime_dir()
-        where = 'no Jupyter runtime directory' if runtime_dir is None else str(runtime_dir)
-        tried.append(
-            f"Colab notebook name from the server sessions in {where} and "
-            "from the Colab front-end (get_ipynb: no name within "
-            f"{COLAB_LOOKUP_TIMEOUT:g} s)"
-        )
     elif kernel_id is None:
         tried.append('Jupyter server sessions (not running in a Jupyter kernel)')
     else:

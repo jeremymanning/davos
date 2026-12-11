@@ -264,24 +264,98 @@ def test_pip_refuses_location_settings_in_config_file(venv_target, tmp_path, mon
     assert not outside.exists() and installed_versions(venv_target) == {}
 
 
-def test_location_settings_read_files_pip_config_debug_hides(tmp_path, uv_exe):
-    """pip 26.2.2 (Colab's pin) runs `pip config debug` as `pip config --user debug` when a
-    configuration file sets `[global] user = yes`, so it prints none of that file's settings,
-    while `pip install` still applies them; davos reads the listed files itself."""
-    venv = tmp_path / "pip-26.2.2"
+@pytest.fixture(scope="module")
+def pip_26_2_2(tmp_path_factory, uv_exe) -> Path:
+    """The python of a fresh venv with pip 26.2.2 (Colab's pin)."""
+    venv = tmp_path_factory.mktemp("pip-26.2.2") / "venv"
     subprocess.run([str(uv_exe), "venv", "--python", sys.executable, str(venv)], check=True, capture_output=True)
     python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     subprocess.run(
         [str(uv_exe), "pip", "install", "--python", str(python), "pip==26.2.2"], check=True, capture_output=True
     )
+    return python
+
+
+def _pip_out(python: Path, args: list[str], **env: str) -> str:
+    """stdout of `python -m pip <args>` with no inherited PIP_* variables, plus `env`."""
+    full_env = {k: v for k, v in os.environ.items() if not k.startswith("PIP_")} | env
+    return subprocess.run(
+        [str(python), "-m", "pip", *args], env=full_env, check=True, capture_output=True, text=True
+    ).stdout
+
+
+def test_location_settings_read_files_pip_config_debug_hides(tmp_path, pip_26_2_2):
+    """pip 26.2.2 (Colab's pin) runs `pip config debug` as `pip config --user debug` when a
+    configuration file sets `[global] user = yes`, so it prints none of that file's settings,
+    while `pip install` still applies them; davos reads the listed files itself."""
     conf = tmp_path / "pip.conf"
     conf.write_text("[global]\nuser = yes\n")
-    env = {k: v for k, v in os.environ.items() if not k.startswith("PIP_")} | {"PIP_CONFIG_FILE": str(conf)}
-    out = subprocess.run(
-        [str(python), "-m", "pip", "config", "debug"], env=env, check=True, capture_output=True, text=True
-    ).stdout
+    out = _pip_out(pip_26_2_2, ["config", "debug"], PIP_CONFIG_FILE=str(conf))
     assert f"{conf}, exists: True" in out and "global.user" not in out, out  # the pip behavior
     assert location_settings(out) == [("global.user", "yes", str(conf))]
+
+
+def test_location_settings_pip_config_file_devnull_loads_no_file(tmp_path, pip_26_2_2):
+    """Review Important 1: with PIP_CONFIG_FILE=os.devnull pip loads no configuration file
+    (it still lists them in `pip config debug`), so a `target` in the site pip.conf isn't applied
+    and davos mustn't refuse it."""
+    site_conf = pip_26_2_2.parent.parent / "pip.conf"
+    site_conf.write_text(f"[global]\ntarget = {tmp_path / 'outside'}\n")
+    try:
+        applied = _pip_out(pip_26_2_2, ["config", "debug"])
+        assert location_settings(applied) == [("global.target", str(tmp_path / "outside"), str(site_conf))]
+        out = _pip_out(pip_26_2_2, ["config", "debug"], PIP_CONFIG_FILE=os.devnull)
+        assert f"{os.devnull}, exists: True" in out and f"{site_conf}, exists: True" in out, out
+        # pip applies nothing from the files (`config list` shows only the variable itself)
+        listed = _pip_out(pip_26_2_2, ["config", "list"], PIP_CONFIG_FILE=os.devnull)
+        assert listed == f":env:.config-file='{os.devnull}'\n", listed
+        assert location_settings(out) == []
+    finally:
+        site_conf.unlink()
+
+
+def test_pip_with_config_file_devnull_installs_into_target(venv_target, tmp_path, monkeypatch):
+    """Review Important 1, end to end: the target's site pip.conf sets `target`, but
+    PIP_CONFIG_FILE=os.devnull makes pip ignore it, so davos installs (into the target)."""
+    outside = tmp_path / "outside"
+    (venv_target.prefix / "pip.conf").write_text(f"[global]\ntarget = {outside}\n")
+    monkeypatch.setenv("PIP_CONFIG_FILE", os.devnull)
+    pip = get_installer("pip")
+    assert pip.dry_run(["tabulate==0.9.0"], venv_target, ()).changes == (PlannedChange("tabulate", None, "0.9.0"),)
+    pip.install(["tabulate==0.9.0"], venv_target, (), live=False)
+    assert installed_versions(venv_target)["tabulate"] == "0.9.0"
+    assert not outside.exists()
+
+
+@pytest.mark.parametrize("case", ["user-file", "config-file-set", "isolated"])
+def test_pip_user_config_applies_only_when_pip_loads_it(venv_target, tmp_path, monkeypatch, case):
+    """pip loads the per-user file only without --isolated and when PIP_CONFIG_FILE doesn't name
+    an existing file (pip Configuration.iter_config_files); davos refuses exactly then."""
+    home = tmp_path / "home"
+    user_conf = home / ".pip" / "pip.conf"  # pip's legacy per-user file, read on every platform but Windows
+    user_conf.parent.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    user_conf.write_text(f"[install]\ntarget = {outside}\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("PIP_CONFIG_FILE", raising=False)
+    args: tuple[str, ...] = ()
+    if case == "config-file-set":
+        other = tmp_path / "other.conf"
+        other.write_text("[global]\ntimeout = 60\n")
+        monkeypatch.setenv("PIP_CONFIG_FILE", str(other))
+    elif case == "isolated":
+        args = ("--isolated",)
+    pip = get_installer("pip")
+    if case == "user-file":
+        with pytest.raises(UnsafeTargetError) as exc:
+            pip.dry_run(["tabulate==0.9.0"], venv_target, args)
+        assert f"install.target = {outside}" in str(exc.value) and str(user_conf) in str(exc.value)
+        assert installed_versions(venv_target) == {}
+    else:
+        pip.install(["tabulate==0.9.0"], venv_target, args, live=False)
+        assert installed_versions(venv_target)["tabulate"] == "0.9.0"
+    assert not outside.exists()
 
 
 def test_pip_refuses_location_settings_in_target_site_config(venv_target, tmp_path):

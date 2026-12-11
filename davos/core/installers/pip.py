@@ -5,6 +5,7 @@ from __future__ import annotations
 import configparser
 import json
 import locale
+import os
 import re
 import sys
 import tempfile
@@ -79,7 +80,24 @@ def _file_settings(path: str) -> list[tuple[str, str]]:
     ]
 
 
-def location_settings(debug_output: str) -> list[tuple[str, str, str]]:
+def _loads_no_files(lines: Sequence[str]) -> bool:
+    """Whether the `pip config debug` lines show `PIP_CONFIG_FILE` set to `os.devnull`.
+
+    pip then loads no configuration file at all (`Configuration.
+    _load_config_files`), though `pip config debug` still lists them.
+    """
+    variant = ""
+    for line in lines:
+        if not line.startswith(" "):
+            variant = line.rstrip(":")
+            continue
+        file_line = _DEBUG_FILE_RE.fullmatch(line)
+        if variant == "env" and file_line is not None:
+            return file_line.group(1) == os.devnull
+    return False
+
+
+def location_settings(debug_output: str, *, isolated: bool = False) -> list[tuple[str, str, str]]:
     """`(setting, value, where it is set)` per location setting in `pip config debug` output.
 
     Every configuration file the output lists as existing is also read
@@ -87,23 +105,35 @@ def location_settings(debug_output: str) -> list[tuple[str, str, str]]:
     `user = yes` in a `[global]` section runs `pip config debug` as if
     `--user` were given, so it shows only the per-user files' settings,
     while `pip install` still applies the setting).
+
+    Only the files pip would load are read, as pip decides it: pip lists
+    no per-user files when `PIP_CONFIG_FILE` names an existing file or
+    pip runs with `--isolated` (`Configuration.iter_config_files`), and
+    it loads none of the listed files when `PIP_CONFIG_FILE` is
+    `os.devnull`. With `isolated` (pip runs with `--isolated`), the
+    `PIP_*` environment variables are skipped too: pip ignores them then,
+    though `pip config debug` prints them.
     """
     found: list[tuple[str, str, str]] = []
     source = ""
-    for line in debug_output.splitlines():
+    lines = debug_output.splitlines()
+    read_files = not _loads_no_files(lines)
+    for line in lines:
         if not line.startswith(" "):
             source = ""
             continue
         env_var = _DEBUG_ENV_VAR_RE.fullmatch(line)
         if env_var is not None:
+            if isolated:
+                continue
             key = env_var.group(1).lower().replace("_", "-")
             if _moves_install(key, env_var.group(2)):
                 found.append((f"PIP_{env_var.group(1)}", env_var.group(2), "environment variable"))
             continue
         file_line = _DEBUG_FILE_RE.fullmatch(line)
         if file_line is not None:
-            source = file_line.group(1)
-            if file_line.group(2) == "True":
+            source = file_line.group(1) if read_files else ""
+            if read_files and file_line.group(2) == "True":
                 for name, value in _file_settings(source):
                     key = name.partition(".")[2].lower().replace("_", "-")
                     if _moves_install(key, value) and (name, value, source) not in found:
@@ -189,17 +219,21 @@ class PipInstaller(Installer):
             *requirements,
         ]
 
-    def _check_configuration(self, target: InstallTarget) -> None:
+    def _check_configuration(self, target: InstallTarget, args: Sequence[str]) -> None:
         """Refuse a pip configuration that would install outside `target`.
 
         pip reads configuration files (and `PIP_CONFIG_FILE`) for every run;
         `target`, `prefix`, `root`, `src` or a true `user` in any of them
         would move (part of) the install out of the target environment.
         `pip config debug` is run exactly as the install would run pip
-        (same pip, `--python`, environment).
+        (same pip, `--python`, environment, and `--isolated` when the
+        install's options include it: pip then skips the per-user files
+        and the `PIP_*` variables).
         """
-        cmd = [*_pip_command(), "--python", str(target.python), "config", "debug"]
-        settings = location_settings(self._run(cmd, live=False).stdout)
+        isolated = "--isolated" in args
+        isolation = ["--isolated"] if isolated else []
+        cmd = [*_pip_command(), *isolation, "--python", str(target.python), "config", "debug"]
+        settings = location_settings(self._run(cmd, live=False).stdout, isolated=isolated)
         if settings:
             listed = "; ".join(f"{key} = {value} (in {where})" for key, value, where in settings)
             raise UnsafeTargetError(
@@ -218,7 +252,7 @@ class PipInstaller(Installer):
         *,
         pins: Mapping[str, str] | None = None,
     ) -> InstallPlan:
-        self._check_configuration(target)
+        self._check_configuration(target, args)
         with tempfile.TemporaryDirectory(prefix="davos-pip-") as tmp:
             report_file = Path(tmp) / "report.json"
             extra = ["--dry-run", "--quiet", "--report", str(report_file)]
@@ -244,5 +278,5 @@ class PipInstaller(Installer):
         live: bool,
         pins: Mapping[str, str] | None = None,
     ) -> None:
-        self._check_configuration(target)
+        self._check_configuration(target, args)
         self._run(self._command(requirements, target, args, []), live=live)
