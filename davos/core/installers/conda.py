@@ -11,6 +11,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import ClassVar, Final, Literal
 
+from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from davos.core.exceptions import InstallerError, UnsafeTargetError
@@ -29,10 +30,12 @@ __all__ = [
     "CONDA_DROP_ENV",
     "CondaInstaller",
     "MambaInstaller",
+    "conda_parent_pins",
     "conda_root_prefix",
     "find_conda",
     "is_base_environment",
     "parse_conda_version",
+    "record_python_dists",
 ]
 
 # Environment variables removed from every conda/mamba subprocess. Verified
@@ -67,6 +70,21 @@ CONDA_DROP_ENV: Final[tuple[str, ...]] = (
 )
 
 _VERSION_RE: Final = re.compile(r"\d+(?:\.\d+)+")
+# a `files` entry of a conda record that is a Python distribution's metadata:
+# `<...>/site-packages/<dist>-<version>.dist-info/...` (or `.egg-info`)
+_DIST_INFO_RE: Final = re.compile(r"(?:^|/)site-packages/([^/-]+)-[^/]*\.(?:dist|egg)-info(?:/|$)")
+# the package name at the start of a conda match spec (after any `channel::`)
+_SPEC_NAME_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# The variable conda / mamba read `pinned_packages` from, and its list
+# separator. Verified (conda 26.9.4, mamba 2.9.0, 2026-12-11): conda splits
+# CONDA_PINNED_PACKAGES at `&` (at `,` the whole value is one bad spec and
+# conda fails); mamba reads only MAMBA_PINNED_PACKAGES, split at `,`. A
+# pinned package is installed only if something needs it, and then only at
+# the pinned version.
+_PINNED_ENV: Final[dict[str, tuple[str, str]]] = {
+    "conda": ("CONDA_PINNED_PACKAGES", "&"),
+    "mamba": ("MAMBA_PINNED_PACKAGES", ","),
+}
 
 _version_cache: dict[tuple[str, ...], Version] = {}
 _root_cache: dict[tuple[str, str | None], Path] = {}
@@ -136,6 +154,67 @@ def is_base_environment(prefix: Path, exe: Path) -> bool:
     return any(same_path(prefix, root) for root in roots)
 
 
+def record_python_dists(record: Mapping[str, object]) -> set[str]:
+    """The canonical Python distribution names a `conda-meta` record installed (its `files`)."""
+    files = record.get("files")
+    dists: set[str] = set()
+    for file in files if isinstance(files, list) else ():
+        match = _DIST_INFO_RE.search(str(file).replace("\\", "/"))
+        if match is not None:
+            dists.add(canonicalize_name(match.group(1)))
+    return dists
+
+
+def _same_version(a: str, b: str) -> bool:
+    """Whether versions `a` and `b` are equal (as PEP 440 versions when they are)."""
+    try:
+        return Version(a) == Version(b)
+    except InvalidVersion:
+        return a == b
+
+
+def conda_parent_pins(
+    pins: Mapping[str, str], parent: Path, requirements: Sequence[str]
+) -> dict[str, str]:
+    """
+    `pins` (Python distribution -> loaded version) as conda pins (conda name -> version).
+
+    A distribution is pinned only if a conda record in `parent/conda-meta`
+    installed it at the loaded version; it is pinned under that record's
+    name and version (e.g. `msgpack` 1.1.0 -> `msgpack-python` 1.1.0).
+    Distributions conda has no record of (e.g. pip-installed ones, such as
+    davos itself) are left out, and so are packages that `requirements`
+    (conda match specs) name: changing a requested package must stay a
+    conflict.
+    """
+    requested = set()
+    for spec in requirements:
+        match = _SPEC_NAME_RE.match(spec.strip().rpartition("::")[2])
+        if match is not None:
+            requested.add(canonicalize_name(match.group(0)))
+    loaded = {canonicalize_name(dist): version for dist, version in pins.items()}
+    found: dict[str, str] = {}
+    if not loaded:
+        return found
+    for meta in sorted((parent / "conda-meta").glob("*.json")):
+        try:
+            document: object = json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(document, dict):
+            continue
+        name: object = document.get("name")
+        version: object = document.get("version")
+        if not isinstance(name, str) or not isinstance(version, str):
+            continue
+        if canonicalize_name(name) in requested:
+            continue
+        for dist in record_python_dists(document):
+            if dist in loaded and _same_version(loaded[dist], version):
+                found[name] = version
+    return found
+
+
 def _target_python_pin(target: InstallTarget) -> list[str]:
     """`["python=<X.Y.Z>"]` for the Python installed in `target` (`[]` if it has none)."""
     version = conda_python_version(target.prefix)
@@ -170,6 +249,9 @@ class CondaInstaller(Installer):
 
     name: ClassVar[InstallerName] = "conda"
     drop_env: ClassVar[tuple[str, ...]] = CONDA_DROP_ENV
+    # conda solves from the target's own conda records: without pins it would
+    # plan to replace imported parent packages (E12)
+    takes_pins: ClassVar[bool] = True
 
     @property
     def _flavor(self) -> Literal["conda", "mamba"]:
@@ -182,6 +264,18 @@ class CondaInstaller(Installer):
         cmd = [str(exe), "--version"]
         version, reason = self._probe_version(cmd, parse_conda_version, _version_cache)
         return "" if version is not None else f"{self.name} is not usable: {reason}"
+
+    def _pins_env(self, pins: Mapping[str, str] | None) -> dict[str, str]:
+        """The `pinned_packages` variable holding `pins` (conda name -> version) as `name==version`.
+
+        A value the variable already has (the user's own pins) is kept.
+        """
+        if not pins:
+            return {}
+        var, sep = _PINNED_ENV[self._flavor]
+        specs = [f"{name}=={version}" for name, version in sorted(pins.items())]
+        existing = os.environ.get(var)
+        return {var: sep.join([existing, *specs] if existing else specs)}
 
     def _executable(self) -> Path:
         """The executable, or `InstallerError` with `unavailable_reason()` if unusable."""
@@ -220,8 +314,10 @@ class CondaInstaller(Installer):
             *requirements,
         ]
 
-    # `pins` are for installers that don't see the parent's packages; the
-    # conda solver works from conda's own records, so it is never given any
+    # `pins` (conda name -> version, from `conda_parent_pins`): the parent's
+    # imported packages, which the solver doesn't see (it works from the
+    # target's own conda records); passed as `pinned_packages`, so a pinned
+    # package is installed only if something needs it, at its pinned version
     def dry_run(
         self,
         requirements: Sequence[str],
@@ -234,7 +330,7 @@ class CondaInstaller(Installer):
         self._check_target(exe, target)
         cmd = self._command(exe, requirements, target, args, ["--dry-run", "--json"])
         try:
-            stdout = self._run(cmd, live=False).stdout
+            stdout = self._run(cmd, live=False, set_env=self._pins_env(pins)).stdout
         except InstallerError as e:
             raise InstallerError(
                 returncode=e.returncode,
@@ -303,7 +399,9 @@ class CondaInstaller(Installer):
         # Pinning the target's own Python keeps the solver from changing the
         # interpreter between the dry run and the install.
         pinned = [*requirements, *_target_python_pin(target)]
-        self._run(self._command(exe, pinned, target, args, []), live=live)
+        self._run(
+            self._command(exe, pinned, target, args, []), live=live, set_env=self._pins_env(pins)
+        )
 
 
 class MambaInstaller(CondaInstaller):

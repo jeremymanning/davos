@@ -16,9 +16,26 @@ import pytest
 
 from davos.core.exceptions import ProjectEnvironmentError
 from davos.core.installers import get_installer
-from davos.core.project import _filepath_to_safename, _safename_to_filepath
+from davos.core.project import _filepath_to_safename, _planned_env_kind, _safename_to_filepath
 
 from .helpers import REPO, run_with_pty
+
+# The kind of Project this interpreter makes: "venv", or "conda" when the
+# suite runs on a conda Python with conda or mamba (the CI `conda` job).
+KIND = _planned_env_kind()
+# what marks each kind's environment, and the tools that may create it
+MARKER = {"venv": "pyvenv.cfg", "conda": "conda-meta"}
+CREATORS = {"venv": {"uv", "venv"}, "conda": {"conda", "mamba"}}
+
+
+def _own_packages_before_installs(project):
+    """What a new Project's environment holds of its own: nothing in a venv; conda's pip in a conda env."""
+    packages = project.installed_packages
+    if KIND == "venv":
+        assert packages == []
+    else:  # the conda Python package brings pip (`add_pip_as_python_dependency`)
+        assert {name for name, _ in packages} <= {"pip", "setuptools", "wheel"}, packages
+    return packages
 
 
 def test_env_created_lazily_then_real_venv(fresh_project):
@@ -26,14 +43,14 @@ def test_env_created_lazily_then_real_venv(fresh_project):
     assert not p.env_dir.exists()
     assert p.kind is None
     t = p.ensure_env()
-    assert (p.env_dir / "pyvenv.cfg").is_file() and t.python == p.python and p.kind == "venv"
+    assert (p.env_dir / MARKER[KIND]).exists() and t.python == p.python and p.kind == KIND
     out = subprocess.run(
         [p.python, "-c", "import sys; print(sys.version_info[:2])"], capture_output=True, text=True
     ).stdout
     assert out.strip() == str(sys.version_info[:2])
     meta = json.loads(p.metadata_file.read_text())
-    assert meta["kind"] == "venv" and meta["python_version"] == platform.python_version()
-    assert meta["created_with"] in {"uv", "venv"}
+    assert meta["kind"] == KIND and meta["python_version"] == platform.python_version()
+    assert meta["created_with"] in CREATORS[KIND]
     assert meta["parent_executable"] == sys.executable
     assert t.site_packages == p.site_packages_dir and p.site_packages_dir.is_dir()
     assert p.target == t
@@ -99,9 +116,12 @@ def test_parent_change_rewrites_pth(fresh_project):
 
 
 def test_installed_packages_and_freeze(fresh_project):
-    get_installer("pip").install(["tabulate==0.9.0"], fresh_project.ensure_env(), (), live=False)
-    assert fresh_project.installed_packages == [("tabulate", "0.9.0")]
-    assert fresh_project.freeze() == "tabulate==0.9.0"
+    target = fresh_project.ensure_env()
+    own = _own_packages_before_installs(fresh_project)
+    get_installer("pip").install(["tabulate==0.9.0"], target, (), live=False)
+    expected = sorted([*own, ("tabulate", "0.9.0")])
+    assert fresh_project.installed_packages == expected
+    assert fresh_project.freeze() == "\n".join(f"{n}=={v}" for n, v in expected)
 
 
 def test_safe_names():
@@ -195,8 +215,12 @@ def test_leftover_partial_env_is_recreated(fresh_project):
     assert not (fresh_project.env_dir / "junk.txt").exists()
 
 
-def test_uv_env_creation_ignores_redirecting_config(uv_exe, tmp_path, run_script):
-    """`uv venv` runs with `--no-config` and without uv's location-steering variables."""
+def test_uv_env_creation_ignores_redirecting_config(uv_exe, plain_venv, tmp_path, run_script):
+    """`uv venv` runs with `--no-config` and without uv's location-steering variables.
+
+    The script runs in a venv (whose Projects are venvs, made with the uv on
+    PATH), also when the suite runs on a conda Python.
+    """
     bad_config = tmp_path / "bad-uv.toml"
     bad_config.write_text("this is [[[ not toml\n")
     decoy = tmp_path / "decoy-env"
@@ -210,7 +234,9 @@ def test_uv_env_creation_ignores_redirecting_config(uv_exe, tmp_path, run_script
             "VIRTUAL_ENV": str(decoy),
             "UV_PROJECT_ENVIRONMENT": str(decoy),
             "UV_VENV_SEED": "1",
+            "PATH": f"{uv_exe.parent}{os.pathsep}{os.environ.get('PATH', '')}",
         },
+        python=plain_venv,
     )
     assert r.returncode == 0, r.stderr
     created_with, listing = r.stdout.strip().splitlines()[-2:]
@@ -395,7 +421,9 @@ def test_missing_parent_pth_is_repaired(fresh_project):
 def test_incomplete_env_raises_instead_of_rebuilding(fresh_project, part):
     import shutil
 
-    get_installer("pip").install(["tabulate==0.9.0"], fresh_project.ensure_env(), (), live=False)
+    target = fresh_project.ensure_env()
+    own = _own_packages_before_installs(fresh_project)
+    get_installer("pip").install(["tabulate==0.9.0"], target, (), live=False)
     if part == "python":
         fresh_project.python.unlink()
     else:
@@ -405,7 +433,7 @@ def test_incomplete_env_raises_instead_of_rebuilding(fresh_project, part):
         fresh_project.ensure_env()
     # nothing was rebuilt over it
     if part == "python":
-        assert fresh_project.installed_packages == [("tabulate", "0.9.0")]
+        assert fresh_project.installed_packages == sorted([*own, ("tabulate", "0.9.0")])
         assert not fresh_project.python.exists()
     else:
         assert not fresh_project.site_packages_dir.exists()
@@ -416,7 +444,7 @@ def test_unreadable_metadata_raises_instead_of_rebuilding(fresh_project):
     fresh_project.metadata_file.write_text("{not json")
     with pytest.raises(ProjectEnvironmentError, match="can't be read"):
         fresh_project.ensure_env()
-    assert (fresh_project.env_dir / "pyvenv.cfg").is_file()
+    assert (fresh_project.env_dir / MARKER[KIND]).exists()
 
 
 def test_remove_failure_keeps_the_project_active(fresh_project):

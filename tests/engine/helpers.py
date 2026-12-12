@@ -94,9 +94,10 @@ def _run_cells(
 ) -> str:
     """Run `cells` in order through a started kernel client; return stdout (then stderr, if asked) or raise like `run_in_kernel`.
 
-    With `on_idle`, the iopub channel is polled in 0.05 s steps and `on_idle()`
-    is called before each poll (it serves the stdin channel); `timeout` is then
-    the time a cell may take in all, not the wait for one message.
+    `timeout` is the time each cell may take in all: a deadline checked on
+    every message, so steady output can't postpone it. With `on_idle`, the
+    iopub channel is polled in 0.05 s steps and `on_idle()` is called before
+    each poll (it serves the stdin channel).
     """
     out: list[str] = []
     err: list[str] = []
@@ -105,16 +106,15 @@ def _run_cells(
         msg_id = client.execute(cell)
         deadline = time.monotonic() + timeout
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"kernel timed out after {timeout} s; stderr so far: {''.join(err)}")
             if on_idle is not None:
-                if time.monotonic() > deadline:
-                    raise RuntimeError(f"kernel timed out after {timeout} s; stderr so far: {''.join(err)}")
                 on_idle()
             try:
-                msg = client.get_iopub_msg(timeout=timeout if on_idle is None else 0.05)
-            except queue.Empty as e:
-                if on_idle is not None:
-                    continue
-                raise RuntimeError(f"kernel timed out; stderr so far: {''.join(err)}") from e
+                msg = client.get_iopub_msg(timeout=remaining if on_idle is None else min(remaining, 0.05))
+            except queue.Empty:
+                continue
             if msg["parent_header"].get("msg_id") != msg_id:
                 continue
             kind = msg["msg_type"]

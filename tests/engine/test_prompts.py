@@ -5,18 +5,27 @@ installed, the Colab-like `colab` one), replies to the kernel's `input_request`
 messages with `input_reply` (`run_in_kernel_with_input`), and reads back what
 the code printed and the prompts the kernel sent. `input` and `prompt_input`
 are never replaced. These replace the notebook tests that stubbed `input`
-(Behavior row C3).
+(Behavior row C3). The last tests check the kernel helpers' own timeouts.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import time
 from pathlib import Path
 
 import pytest
 from jupyter_client.kernelspec import find_kernel_specs
 
-from .helpers import require_or_skip, run_in_kernel_with_input
+from .helpers import (
+    make_notebook,
+    open_session,
+    require_or_skip,
+    run_in_kernel,
+    run_in_kernel_with_input,
+    run_in_session_kernel,
+    start_jupyter_server,
+)
 
 KERNELS = ["python3", "colab"]
 
@@ -178,10 +187,35 @@ def test_remove_user_cancels(env, kernel):
     assert len(prompts) == 1 and "tmp-project" in prompts[0], prompts
 
 
+# a cell that prints forever, a message every 10 ms
+STEADY_OUTPUT = "import time\nwhile True:\n    print('x')\n    time.sleep(0.01)"
+
+
 def test_run_in_kernel_with_input_times_out_despite_steady_output(nb_env):
     """The helper's timeout is a deadline for the cell: output arriving all the time does not postpone it."""
-    cell = "import time\nwhile True:\n    print('x')\n    time.sleep(0.01)"
     start = time.monotonic()
     with pytest.raises(RuntimeError, match="timed out"):
-        run_in_kernel_with_input(["import davos", cell], nb_env, [], timeout=5)
+        run_in_kernel_with_input(["import davos", STEADY_OUTPUT], nb_env, [], timeout=5)
     assert time.monotonic() - start < 5 + 25  # deadline + kernel start and shutdown
+
+
+def test_run_in_kernel_times_out_despite_steady_output(nb_env):
+    """As for `run_in_kernel_with_input`: `run_in_kernel`'s timeout is a deadline for the cell."""
+    start = time.monotonic()
+    with pytest.raises(RuntimeError, match="timed out after 5 s"):
+        run_in_kernel(["import davos", STEADY_OUTPUT], nb_env, timeout=5)
+    assert time.monotonic() - start < 5 + 25  # deadline + kernel start and shutdown
+
+
+def test_run_in_session_kernel_times_out_despite_steady_output(tmp_path):
+    """As for `run_in_kernel`, in a kernel a real Jupyter server started."""
+    if importlib.util.find_spec("jupyter_server") is None:
+        require_or_skip("jupyter-servers", "jupyter_server not importable: no server to start a kernel")
+    make_notebook(tmp_path / "root" / "nb.ipynb")
+    with start_jupyter_server("server", tmp_path / "root", env={"DAVOS_HOME": str(tmp_path / "home")}) as s:
+        kid = open_session(s, "nb.ipynb")
+        assert run_in_session_kernel(s, kid, "print('ready')").strip() == "ready"
+        start = time.monotonic()
+        with pytest.raises(RuntimeError, match="timed out after 5 s"):
+            run_in_session_kernel(s, kid, STEADY_OUTPUT, timeout=5)
+        assert time.monotonic() - start < 5 + 10  # deadline + connecting

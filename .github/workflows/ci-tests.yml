@@ -98,6 +98,40 @@ jobs:
       - name: Run tests
         run: pytest tests/ -v
 
+  conda:
+    # davos in a conda environment: the tests run on a conda-forge Python
+    # from Miniforge, so davos's Projects are conda environments, and the
+    # conda / mamba installer tests (which skip in the jobs without conda)
+    # must run here (DAVOS_REQUIRE_TOOLS).
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      DAVOS_REQUIRE_TOOLS: uv,conda,mamba
+    defaults:
+      run:
+        # a login shell, so the environment setup-miniconda made is active
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: conda-incubator/setup-miniconda@v4.1.0
+        with:
+          miniforge-version: latest
+          python-version: "3.13"
+          auto-update-conda: false
+      - name: Show conda, mamba and the Python
+        run: |
+          conda --version
+          mamba --version
+          command -v conda mamba python
+          python --version
+      - name: Install davos and test dependencies
+        # (tests/kernel-requirements.txt: engine tests read tqdm from the
+        # running environment, as in the `tests` job)
+        run: python -m pip install -e ".[tests]" -r tests/kernel-requirements.txt
+      - name: Run the engine tests
+        run: pytest tests/engine -v --durations=25
+
   browser:
     # davos's kernel restart in real front-ends (tests/browser): real Jupyter
     # servers and Playwright's Chromium. The JupyterLab / Notebook 7 restart

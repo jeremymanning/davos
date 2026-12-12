@@ -7,6 +7,7 @@ import json
 import locale
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -15,9 +16,16 @@ from typing import ClassVar, Final
 
 from packaging.version import InvalidVersion, Version
 
-from davos.core.exceptions import UnsafeTargetError
-from davos.core.installers.base import InstallPlan, Installer, InstallTarget
+from davos.core.exceptions import InstallerError, UnsafeTargetError
+from davos.core.installers.base import (
+    InstallPlan,
+    Installer,
+    InstallTarget,
+    installer_env,
+    same_path,
+)
 from davos.core.onion import InstallerName
+from davos.core.process import run_command
 
 __all__ = ["PIP_LOCATION_ENV", "PipInstaller", "location_settings"]
 
@@ -44,6 +52,29 @@ PIP_LOCATION_ENV: Final[tuple[str, ...]] = (
 
 
 _version_cache: dict[tuple[str, ...], Version] = {}
+_location_cache: dict[tuple[str, ...], Path] = {}
+
+# `pip --version`: "pip 26.3 from /path/to/site-packages/pip (python 3.11)"
+_PIP_LOCATION_RE: Final = re.compile(r"^pip \S+ from (.+) \(python [^)]*\)\s*$")
+
+# Runs pip in a conda Project's interpreter as if it were a virtual
+# environment whose base is the parent environment (argv: pip's
+# `__pip-runner__.py`, the parent's prefix, then pip's arguments). A conda
+# environment is no virtual environment, and there pip counts every
+# directory on `sys.path` as its own ("If we're not in a virtualenv, all
+# paths are considered 'local'", pip/_internal/utils/misc.py `is_local`):
+# with `--python`, pip uninstalls a parent package the Project sees through
+# `_davos_parent.pth` when it installs another version of it. As in a venv
+# Project, pip then leaves the parent alone ("Not uninstalling ...,
+# outside environment") and installs into the Project only.
+_VENV_RUNNER: Final = """\
+import runpy, sys
+runner, sys.base_prefix = sys.argv[1], sys.argv[2]
+sys.base_exec_prefix = sys.base_prefix
+del sys.argv[1:3]
+sys.argv[0] = runner
+runpy.run_path(runner, run_name="__main__")
+"""
 
 # pip configuration keys that move an install (or, `src`, the checkouts of
 # editable VCS requirements) out of the target environment; `user` only
@@ -156,6 +187,30 @@ def _pip_command() -> list[str]:
     return [sys.executable, "-m", "pip"]
 
 
+def _pip_runner() -> Path:
+    """The `__pip-runner__.py` of the pip davos runs (what `--python` runs in the target)."""
+    cmd = [*_pip_command(), "--version"]
+    key = tuple(cmd)
+    if key not in _location_cache:
+        try:
+            out = run_command(cmd, live=False, env=installer_env(PIP_LOCATION_ENV)).stdout
+        except (OSError, subprocess.CalledProcessError) as e:
+            raise InstallerError(
+                returncode=1, cmd=" ".join(cmd), stderr=f"could not run pip: {e}", show_output=True
+            ) from e
+        match = _PIP_LOCATION_RE.match(out.strip())
+        runner = Path(match.group(1), "__pip-runner__.py") if match is not None else None
+        if runner is None or not runner.is_file():
+            raise InstallerError(
+                returncode=1,
+                cmd=" ".join(cmd),
+                stderr=f"could not find pip's __pip-runner__.py from {out.strip()!r}",
+                show_output=True,
+            )
+        _location_cache[key] = runner
+    return _location_cache[key]
+
+
 def _parse_pip_version(text: str) -> Version:
     match = re.match(r"pip (\S+)", text)
     if match is None:
@@ -204,10 +259,14 @@ class PipInstaller(Installer):
         # `--src`: pip checks editable VCS requirements out into
         # `sys.prefix/src` only in a virtualenv; anywhere else (e.g. a conda
         # environment) into `<cwd>/src`. Users can't pass `--src` (reserved).
+        if target.kind == "conda" and not same_path(target.prefix, sys.prefix):
+            # a conda Project: pip runs as in a venv Project (`_VENV_RUNNER`)
+            # (`-P`: the working directory is not put on `sys.path`)
+            runner = [str(target.python), "-P", "-c", _VENV_RUNNER, str(_pip_runner()), sys.prefix]
+        else:
+            runner = [*_pip_command(), "--python", str(target.python)]
         return [
-            *_pip_command(),
-            "--python",
-            str(target.python),
+            *runner,
             "install",
             "--disable-pip-version-check",
             "--src",
@@ -243,7 +302,8 @@ class PipInstaller(Installer):
             )
 
     # pip sees the parent's packages (through `_davos_parent.pth`), so it
-    # is never given `pins`
+    # is never given `pins`; in a conda Project it runs as in a venv, so it
+    # never uninstalls them either (`_VENV_RUNNER`)
     def dry_run(
         self,
         requirements: Sequence[str],

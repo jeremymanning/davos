@@ -48,6 +48,7 @@ from davos.core.installers.base import (
     PlannedChange,
     installed_versions,
 )
+from davos.core.installers.conda import conda_parent_pins, record_python_dists
 from davos.core.installers.specs import conda_to_pep440
 from davos.core.loaders import get_loader
 from davos.core.onion import InstallerName, Onion, SmuggleRequest
@@ -479,9 +480,6 @@ def _conda_meta_versions(prefix: Path) -> dict[str, set[str]]:
     return found
 
 
-_DIST_INFO_RE = re.compile(r"(?:^|/)site-packages/([^/-]+)-[^/]*\.(?:dist|egg)-info(?:/|$)")
-
-
 def _conda_python_dists(conda_name: str, prefixes: Iterable[Path]) -> set[str]:
     """
     The Python distributions conda package `conda_name` installed in
@@ -495,16 +493,8 @@ def _conda_python_dists(conda_name: str, prefixes: Iterable[Path]) -> set[str]:
                 document: object = json.loads(meta.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            if not isinstance(document, dict):
-                continue
-            name: object = document.get("name")
-            if name != conda_name:
-                continue
-            files: object = document.get("files")
-            for file in files if isinstance(files, list) else ():
-                match = _DIST_INFO_RE.search(str(file).replace("\\", "/"))
-                if match is not None:
-                    dists.add(canonicalize_name(match.group(1)))
+            if isinstance(document, dict) and document.get("name") == conda_name:
+                dists |= record_python_dists(document)
     return dists
 
 
@@ -572,8 +562,9 @@ def _imported_parent_pins(target: InstallTarget, onion: Onion) -> dict[str, str]
     The imported distributions `target` sees only through its parent
     environment (`_davos_parent.pth`), at their loaded versions; the
     requested distribution is left out (changing it must stay a
-    conflict). For an installer that doesn't see the parent (uv), so it
-    resolves around them instead of planning to replace them.
+    conflict). For an installer that doesn't see the parent (uv, conda,
+    mamba), so it resolves around them instead of planning to replace
+    them.
     """
     if target.kind == "interpreter":
         return {}  # the installer sees everything the interpreter does
@@ -598,11 +589,17 @@ def _imported_parent_pins(target: InstallTarget, onion: Onion) -> dict[str, str]
     return pins
 
 
+def _pin_named(name: str, version: str, text: str) -> bool:
+    """Whether `text` names the pin `name==version` (mamba writes `pin on name ==version`)."""
+    pattern = rf"(?<![\w.-]){re.escape(name)} ?=={re.escape(version)}(?!\.?[\w+])"
+    return re.search(pattern, text, flags=re.IGNORECASE) is not None
+
+
 def _note_pins(error: InstallerError, installer: Installer, pins: dict[str, str] | None) -> None:
     """Explain the pins named in `error` (the installer's output), if any."""
     text = str(error)
     named = [f"{name}=={version}" for name, version in sorted((pins or {}).items())
-             if f"{name}=={version}" in text]
+             if _pin_named(name, version, text)]
     if named:
         error.add_note(
             f"davos asked {installer.name} to keep {', '.join(named)}: already imported, at "
@@ -635,6 +632,9 @@ def _install(request: SmuggleRequest) -> InstallPlan | None:
     installer, args, requirement = select_installer(onion, target)
     requirements = [requirement] if requirement else []
     pins = _imported_parent_pins(target, onion) if installer.takes_pins else None
+    if pins is not None and installer.name in _CONDA_INSTALLERS:
+        # conda pins only what the parent's conda records installed, by conda name
+        pins = conda_parent_pins(pins, Path(sys.prefix), requirements)
     try:
         plan = installer.dry_run(requirements, target, args, pins=pins)
     except InstallerError as e:

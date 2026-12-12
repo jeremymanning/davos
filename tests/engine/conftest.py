@@ -227,6 +227,41 @@ def conda_target(
     return _make
 
 
+@pytest.fixture(scope="session")
+def conda_parent(tmp_path_factory: pytest.TempPathFactory, conda_exe: Path) -> Callable[[str], Path]:
+    """Factory `(specs)`: the Python of a conda environment with davos installed, cached per `specs`.
+
+    The environment (made by conda from conda-forge, under the session's
+    temp dir) has `python=<the running X.Y>`, the space-separated conda
+    `specs` and pip; davos is pip-installed into it from this checkout.
+    It stands for a user's conda environment running davos.
+    """
+    cache: dict[str, Path] = {}
+
+    def _make(specs: str) -> Path:
+        if specs not in cache:
+            prefix = tmp_path_factory.mktemp("conda-parent") / "env"
+            python_spec = f"python={sys.version_info.major}.{sys.version_info.minor}"
+            subprocess.run(
+                [str(conda_exe), "create", "--prefix", str(prefix), "--yes", "--quiet",
+                 "--override-channels", "--channel", "conda-forge", python_spec, *specs.split(), "pip"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            python = prefix / ("python.exe" if os.name == "nt" else "bin/python")
+            subprocess.run(
+                [str(python), "-m", "pip", "install", "--disable-pip-version-check", str(REPO)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            cache[specs] = python
+        return cache[specs]
+
+    return _make
+
+
 @pytest.fixture
 def nb_env(tmp_path: Path) -> dict[str, str]:
     """A kernel environment with a real notebook Project: `<tmp>/nb.ipynb`, `DAVOS_HOME=<tmp>/home`.

@@ -370,10 +370,96 @@ def test_conda_package_named_unlike_its_python_dist_conflicts(conda_davos_python
     assert "(1, 0, 7)" not in r.stdout.strip().splitlines()[-1]
 
 
-def test_conda_spec_without_pip_equivalent_is_not_a_usable_fallback(run_script):
-    # the running .venv is no conda environment, so conda and mamba are not
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_respects_imported_parent_version(flavor, conda_parent, run_script, request):
+    """E12: ecdsa needs six>=1.9; the conda solver must keep the parent's imported six 1.16.0."""
+    request.getfixturevalue(f"{flavor}_exe")  # the flavor under test must be the one that runs
+    py = conda_parent("six=1.16.0")
+    r = run_script(f"import six, davos\ne = davos.smuggle('ecdsa', '{flavor}: ecdsa')\n"
+                   "import importlib.metadata as m\nprint(six.__version__, m.version('six'), e.__name__)", python=py)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.split()[-3:] == ["1.16.0", "1.16.0", "ecdsa"]
+
+
+def test_pip_in_conda_project_leaves_the_parents_packages_alone(conda_parent, run_script):
+    """pip installs another six into a conda Project; the parent's six stays (pip counted it as the Project's)."""
+    py = conda_parent("six=1.16.0")
+    r = run_script("import davos\nm = davos.smuggle('six', 'pip: six==1.17.0')\n"
+                   "print(m.__version__, m.__file__.startswith(str(davos.config.project.env_dir)))", python=py)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.split()[-2:] == ["1.17.0", "True"]
+    assert "Not uninstalling six" in r.stdout and "Uninstalling six" not in r.stdout, r.stdout
+    parent = subprocess.run([str(py), "-c", "import six; print(six.__version__)"],
+                            capture_output=True, text=True, check=True).stdout.strip()
+    assert parent == "1.16.0"
+
+
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_keeps_the_users_own_pins(flavor, conda_parent, run_script, request):
+    """A `pinned_packages` value the user set in the environment still applies next to davos's pins."""
+    request.getfixturevalue(f"{flavor}_exe")
+    py = conda_parent("six=1.16.0")
+    r = run_script(f"import six, davos\ne = davos.smuggle('ecdsa', '{flavor}: ecdsa')\n"
+                   "import importlib.metadata as m\nprint(six.__version__, m.version('six'), m.version('ecdsa'))",
+                   python=py, env={f"{flavor.upper()}_PINNED_PACKAGES": "ecdsa==0.18.0"})
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.split()[-3:] == ["1.16.0", "1.16.0", "0.18.0"]
+
+
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_dependency_needing_another_imported_version_fails_with_the_solvers_reason(
+    flavor, conda_parent, run_script, request
+):
+    """cattrs 24.1 needs attrs>=23.1; the parent's imported attrs 22.1.0 must be kept: the solver says why not."""
+    request.getfixturevalue(f"{flavor}_exe")
+    py = conda_parent("attrs=22.1.0")
+    r = run_script("import attr, davos\n"
+                   "from davos.core.exceptions import InstallerError\n"
+                   "try:\n"
+                   f"    davos.smuggle('cattrs', '{flavor}: cattrs=24.1')\n"
+                   "except InstallerError as e:\n"
+                   "    print('ERR', str(e).replace(chr(10), ' '))\n"
+                   "    print('NOTES', e.__notes__)\n"
+                   "p = davos.config.project\n"
+                   "print('LOADED', attr.__version__)\n"
+                   "print('INSTALLED', sorted(dict(p.installed_packages)) if p.env_exists() else [])", python=py)
+    assert r.returncode == 0, r.stderr
+    err = next((line for line in r.stdout.splitlines() if line.startswith("ERR")), "")
+    assert "attrs" in err and "23.1.0" in err, r.stdout
+    assert (f"NOTES ['davos asked {flavor} to keep attrs==22.1.0: already imported, at that version, from "
+            f"the environment running this code (which {flavor} does not see).']") in r.stdout
+    lines = r.stdout.strip().splitlines()
+    assert lines[-2] == "LOADED 22.1.0"
+    assert "cattrs" not in lines[-1] and "'attrs'" not in lines[-1], lines[-1]
+
+
+def test_conda_parent_pins_from_the_parents_conda_records(conda_parent):
+    """Only distributions a parent conda record installed, at the loaded version, by conda name."""
+    from davos.core.installers.conda import conda_parent_pins
+
+    py = conda_parent("six=1.16.0")
+    prefix = py.parent if os.name == "nt" else py.parents[1]
+    versions = subprocess.run([str(py), "-c", "import importlib.metadata as m; "
+                               "print(m.version('six'), m.version('davos'), m.version('packaging'))"],
+                              capture_output=True, text=True, check=True).stdout.split()
+    loaded = dict(zip(("six", "davos", "packaging"), versions))
+    assert loaded["six"] == "1.16.0"
+    pins = conda_parent_pins(loaded, prefix, ["ecdsa"])
+    # davos was pip-installed: conda has no record of it
+    assert pins["six"] == "1.16.0" and "davos" not in pins
+    # a requested package is never pinned (any spec form)
+    assert conda_parent_pins({"six": "1.16.0"}, prefix, ["conda-forge::six>=1.17"]) == {}
+    assert conda_parent_pins({"six": "1.16.0"}, prefix, ["SIX=1.17"]) == {}
+    # a loaded version that isn't the recorded one (e.g. pip replaced it) is not pinned
+    assert conda_parent_pins({"six": "1.17.0"}, prefix, ["ecdsa"]) == {}
+    assert conda_parent_pins({}, prefix, ["ecdsa"]) == {}
+
+
+def test_conda_spec_without_pip_equivalent_is_not_a_usable_fallback(scratch_venv, run_script):
+    # a venv (with pip) is no conda environment, so conda and mamba are not
     # usable; the pip fallback can't take a `|` spec: no installer, clear error
-    r = run_script("import davos\ndavos.smuggle('numpy', 'conda: numpy|pandas')")
+    # (a venv explicitly: the suite itself may run on a conda Python)
+    r = run_script("import davos\ndavos.smuggle('numpy', 'conda: numpy|pandas')", python=scratch_venv)
     assert "InstallerUnavailableError" in r.stderr
     assert "pip: the conda spec has no pip equivalent" in r.stderr and "OnionArgumentError" not in r.stderr
 

@@ -254,14 +254,19 @@ class Installer(ABC):
         if reason:
             raise InstallerError(returncode=1, cmd=self.name, stderr=reason, show_output=True)
 
-    def _run(self, cmd: list[str], *, live: bool) -> subprocess.CompletedProcess[str]:
+    def _run(
+        self, cmd: list[str], *, live: bool, set_env: Mapping[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
         """Run an installer command with `drop_env` removed; failures raise `InstallerError`.
 
-        Unless the output was shown live, the error message ends with the
-        tail of the tool's output, where it states why it failed.
+        `set_env` holds variables set for this command (after `drop_env`
+        is removed). Unless the output was shown live, the error message
+        ends with the tail of the tool's output, where it states why it
+        failed.
         """
         try:
-            return run_command(cmd, live=live, env=installer_env(self.drop_env))
+            env = {**installer_env(self.drop_env), **(set_env or {})}
+            return run_command(cmd, live=live, env=env)
         except subprocess.CalledProcessError as e:
             raise InstallerError.from_error(e, show_output=not live) from e
         except OSError as e:
@@ -303,8 +308,10 @@ class Installer(ABC):
     #: whether the installer is given `pins`: the imported packages the
     #: target sees through `_davos_parent.pth`, for an installer that
     #: doesn't see them itself (so it resolves around them instead of
-    #: replacing them). pip sees them; conda and mamba solve from conda's
-    #: own records and are not given any.
+    #: replacing them). pip sees them; uv, conda and mamba don't (conda
+    #: and mamba solve from the target's own conda records, so they are
+    #: given the pins that come from the parent's conda records, by their
+    #: conda names: `davos.core.installers.conda.conda_parent_pins`).
     takes_pins: ClassVar[bool] = False
 
     @abstractmethod
@@ -318,8 +325,10 @@ class Installer(ABC):
     ) -> InstallPlan:
         """What installing `requirements` into `target` would change (installs nothing).
 
-        `pins` (distribution -> version) must not be resolved to another
-        version; only installers with `takes_pins` are given any.
+        `pins` (package -> version, by the name the installer knows the
+        package by: a distribution name, or a conda name for conda and
+        mamba) must not be resolved to another version; only installers
+        with `takes_pins` are given any.
         """
 
     @abstractmethod
