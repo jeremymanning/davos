@@ -7,6 +7,7 @@ import os
 import re
 import signal
 import sys
+import time
 import types
 from collections.abc import Sequence
 from contextlib import redirect_stdout
@@ -44,6 +45,7 @@ from packaging.requirements import Requirement
 _E = TypeVar('_E', bound=BaseException)
 _E1 = TypeVar('_E1', bound=BaseException)
 _F = TypeVar('_F', bound=Callable[..., None])
+_T = TypeVar('_T')
 _IpyVersions = Literal['5.5.0', '7.3.0', '7.15', '7.16', '7.31', 'latest']
 _StrOrListStr = TypeVar('_StrOrListStr', str, List[str])
 _NbTypes = Literal['colab', 'jupyter']
@@ -200,6 +202,66 @@ def is_installed(pkg_name: str) -> bool:
     except metadata.PackageNotFoundError:
         return False
     return not requirement.specifier or installed_version in requirement.specifier
+
+
+#: a failure of the network between git (or pip) and the remote host, not
+#: of the code under test: e.g. "RPC failed; curl 92 HTTP/2 stream 5 was not
+#: closed cleanly: CANCEL (err 8)" (GitHub Actions, 2026-12-12)
+GIT_TRANSPORT_ERROR = re.compile(
+    r"RPC failed|\bcurl \d+\b|early EOF|unexpected disconnect|the remote end hung up"
+    r"|Could not resolve host|Failed to connect to|Connection (?:reset|refused|timed out)"
+    r"|Operation timed out|gnutls_handshake|SSL_ERROR|returned error: 5\d\d"
+    r"|HTTP/2 stream \d+ was not closed cleanly|index-pack failed",
+    re.IGNORECASE
+)
+
+
+def _failure_text(error: BaseException) -> str:
+    """`error`'s message, captured output and those of the errors it was raised from."""
+    parts = []
+    seen = set()
+    current: Optional[BaseException] = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        parts.append(str(current))
+        for attr in ('output', 'stdout', 'stderr'):
+            value = getattr(current, attr, None)
+            if isinstance(value, str):
+                parts.append(value)
+        current = current.__cause__ or current.__context__
+    return '\n'.join(parts)
+
+
+def retry_on_transport_error(
+        func: Callable[[], _T],
+        *,
+        attempts: int = 3,
+        backoff: float = 5.0,
+        cleanup: Optional[Callable[[], None]] = None
+) -> _T:
+    """
+    `func()`, called again (at most `attempts` times in all, `backoff` x
+    the attempt number seconds apart) only while it fails with a
+    git/HTTP transport error (`GIT_TRANSPORT_ERROR`). Any other failure,
+    and the last attempt's, is raised at once. `cleanup` runs before
+    each retry (e.g. to remove a half-made checkout).
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return func()
+        except Exception as e:    # pylint: disable=broad-except
+            match = GIT_TRANSPORT_ERROR.search(_failure_text(e))
+            if match is None or attempt == attempts:
+                raise
+            print(
+                f"transport error on attempt {attempt} of {attempts} "
+                f"({match.group(0)!r}); retrying",
+                file=sys.stderr
+            )
+            if cleanup is not None:
+                cleanup()
+            time.sleep(backoff * attempt)
+    raise AssertionError("unreachable")
 
 
 class mark:

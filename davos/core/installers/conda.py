@@ -76,7 +76,13 @@ CONDA_DROP_ENV: Final[tuple[str, ...]] = (
 # ~/.conda/environments.txt (the list `conda env list` shows), a file outside
 # the Project; `register_envs: false` stops that. Verified with a temporary
 # HOME (conda 26.9.4, mamba 2.9.0, 2026-12-12): with CONDA_REGISTER_ENVS=false
-# neither `conda create` nor `conda install` wrote the file. mamba 1.x reads
+# neither `conda create` nor `conda install` writes an entry. conda still
+# touches the file in every create or install (a new mtime; an empty file,
+# and ~/.conda, if there was none): conda 26.9.4 conda/core/path_actions.py:1175
+# `RegisterEnvironmentLocationAction.verify` calls `touch(...)` whatever
+# `register_envs` is, and no setting stops it. davos writes no entry
+# (test_engine.py `test_conda_calls_leave_the_environments_registry_alone`).
+# mamba 1.x reads
 # conda's own settings, so the variable covers it too. mamba 2 has no such
 # variable (MAMBA_REGISTER_ENVS=false and CONDA_REGISTER_ENVS=false were both
 # ignored: libmamba's `Context::register_envs` is not a configurable, see

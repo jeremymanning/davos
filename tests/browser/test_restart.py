@@ -19,6 +19,7 @@ import time
 
 import pytest
 
+from davos.implementations.jupyter import _REQUEST_MARGIN
 from engine.helpers import require_or_skip
 
 from .conftest import (
@@ -161,13 +162,13 @@ def test_reload_while_kernel_busy_does_not_restart_again(notebook_page, tmp_path
     still young (the replay guard alone would let it through), it does nothing.
 
     Both conditions are held, not raced: the busy cell runs until the test removes `hold`, and the request's
-    maxAge (restart_timeout + 5 s) is far longer than the test's waits; the age is checked explicitly, so a
+    maxAge (restart_timeout + `_REQUEST_MARGIN`) is far longer than the test's waits; the age is checked explicitly, so a
     missed precondition fails with its own message."""
     hold = tmp_path / "hold-busy"
     hold.touch()
     busy = f"import os, time\nprint('BUSY')\nwhile os.path.exists({str(hold)!r}):\n    time.sleep(0.2)"
     restart_timeout = 900
-    max_age = restart_timeout + 5  # davos's maxAge for the request (js_functions.py)
+    max_age = restart_timeout + _REQUEST_MARGIN  # davos's maxAge for the request
     c0_long = c0.replace("davos.auto_rerun = True",
                          f"davos.auto_rerun = True; davos.restart_timeout = {restart_timeout}")
     page = notebook_page("lab", [c0_long, c1, busy], test_options={"skipRegistry": True})

@@ -32,10 +32,11 @@ REPO = Path(__file__).resolve().parents[2]
 def create_conda_env(exe: Path, prefix: Path, specs: Sequence[str]) -> None:
     """Create a conda-forge environment at `prefix` with `exe` (conda or mamba), as davos does.
 
-    Like a davos Project, it is not registered in ~/.conda/environments.txt:
-    `CONDA_REGISTER_ENVS=false`, and for mamba (which registers every
-    environment it `create`s, whatever the setting) `install` into a
-    prepared empty environment.
+    Like a davos Project, it is not registered in ~/.conda/environments.txt
+    (no entry is written; conda still touches the file, see conda.py
+    `CONDA_SET_ENV`): `CONDA_REGISTER_ENVS=false`, and for mamba (which
+    registers every environment it `create`s, whatever the setting)
+    `install` into a prepared empty environment.
     """
     from davos.core.installers.conda import CONDA_SET_ENV
 
