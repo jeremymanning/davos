@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+import shutil
+import stat
 import subprocess
+import zipapp
 from importlib import metadata
 from pathlib import Path
 
@@ -15,7 +18,7 @@ from davos.core.installers import get_installer
 from davos.core.installers.base import InstallPlan, PlannedChange
 from davos.core.onion import Onion
 
-from .helpers import REPO, git_project, parent_version
+from .helpers import REPO, create_conda_env, git_project, parent_version
 
 
 def test_function_installs_into_script_project(run_script, tmp_path):
@@ -314,9 +317,7 @@ def test_check_landed_ignores_parent_visible_packages(venv_target, tmp_path):
 def conda_davos_python(tmp_path_factory, conda_exe):
     """A conda-forge Python 3.11 (with pip and msgpack-python) that has davos installed."""
     prefix = tmp_path_factory.mktemp("conda-davos") / "env"
-    subprocess.run([str(conda_exe), "create", "--prefix", str(prefix), "--yes", "--quiet", "--override-channels",
-                    "--channel", "conda-forge", "python=3.11", "pip", "msgpack-python"],
-                   check=True, capture_output=True, text=True)
+    create_conda_env(conda_exe, prefix, ["python=3.11", "pip", "msgpack-python"])
     python = prefix / ("python.exe" if os.name == "nt" else "bin/python")
     subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", str(REPO)],
                    check=True, capture_output=True, text=True)
@@ -453,6 +454,115 @@ def test_conda_parent_pins_from_the_parents_conda_records(conda_parent):
     # a loaded version that isn't the recorded one (e.g. pip replaced it) is not pinned
     assert conda_parent_pins({"six": "1.17.0"}, prefix, ["ecdsa"]) == {}
     assert conda_parent_pins({}, prefix, ["ecdsa"]) == {}
+
+
+def test_pip_in_a_conda_projects_own_python_leaves_the_parent_alone(conda_parent, run_script):
+    """davos run by a conda Project's own Python, outside Projects: pip must not remove the parent's six."""
+    # its own parent environment: a failure must not change the one other tests share
+    py = conda_parent("six=1.16.0 toolz")
+    r = run_script("import davos\np = davos.config.project\np.ensure_env()\nprint(p.kind, p.python)", python=py)
+    assert r.returncode == 0, r.stderr
+    kind, project_python = r.stdout.split()[-2:]
+    assert kind == "conda"
+    r = run_script("import davos\ndavos.config.project = None\n"
+                   "m = davos.smuggle('six', 'pip: six==1.17.0')\nprint(m.__version__)",
+                   python=project_python, env={"DAVOS_ALLOW_OUTSIDE_PROJECT": "1"})
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.split()[-1] == "1.17.0"
+    assert "Not uninstalling six" in r.stdout and "Uninstalling six" not in r.stdout, r.stdout
+    parent = subprocess.run([str(py), "-c", "import six; print(six.__version__)"],
+                            capture_output=True, text=True, check=True).stdout.strip()
+    assert parent == "1.16.0"
+
+
+def test_zipapp_pip_into_conda_project_is_a_clear_error(conda_parent, run_script, tmp_path):
+    """A pip zipapp can't run pip's `__pip-runner__.py` in a conda Project: InstallerError says why."""
+    py = conda_parent("six=1.16.0")
+    pip_dir = Path(subprocess.run([str(py), "-c", "import pip, os; print(os.path.dirname(pip.__file__))"],
+                                  capture_output=True, text=True, check=True).stdout.strip())
+    # built like https://bootstrap.pypa.io/pip/pip.pyz: pip plus a `__main__.py` running it
+    build = tmp_path / "pyz-build"
+    shutil.copytree(pip_dir, build / "pip", ignore=shutil.ignore_patterns("__pycache__"))
+    (build / "__main__.py").write_text("import os, runpy, sys\nsys.path.insert(0, os.path.dirname(__file__))\n"
+                                       "runpy.run_module('pip', run_name='__main__')\n")
+    pyz = tmp_path / "pip.pyz"
+    zipapp.create_archive(build, pyz, interpreter=str(py))
+    pyz.chmod(pyz.stat().st_mode | stat.S_IXUSR)
+    assert subprocess.run([str(pyz), "--version"], capture_output=True, text=True,
+                          check=True).stdout.startswith("pip ")
+    r = run_script("import davos\nfrom davos.core.exceptions import InstallerError\n"
+                   f"davos.config.pip_executable = {str(pyz)!r}\n"
+                   "try:\n    davos.smuggle('six', 'pip: six==1.17.0')\n"
+                   "except InstallerError as e:\n    print('ERR', str(e).replace(chr(10), ' '))\n"
+                   "print('INSTALLED', dict(davos.config.project.installed_packages).get('six'))", python=py)
+    assert r.returncode == 0, r.stderr
+    err = next((line for line in r.stdout.splitlines() if line.startswith("ERR")), "")
+    assert f"pip runs from inside the file {pyz} (a zipapp" in err, r.stdout + r.stderr
+    assert "needs pip installed as a package directory" in err
+    assert r.stdout.strip().splitlines()[-1] == "INSTALLED None"
+
+
+def test_conda_spec_crash_shows_condas_own_reason(conda_parent, run_script):
+    """conda crashes on `numpy|pandas` with `--json`; the InstallerError shows conda's reason, not only the crash."""
+    py = conda_parent("six=1.16.0")
+    r = run_script("import davos\nfrom davos.core.exceptions import InstallerError\n"
+                   "try:\n    davos.smuggle('numpy', 'conda: numpy|pandas')\n"
+                   "except InstallerError as e:\n    print('ERR', str(e).replace(chr(10), ' '))", python=py)
+    assert r.returncode == 0, r.stderr
+    err = next((line for line in r.stdout.splitlines() if line.startswith("ERR")), "")
+    assert "Invalid spec 'numpy|pandas': package name contains invalid characters (|)" in err, r.stdout
+
+
+def test_conda_parent_pins_use_the_conda_name(conda_davos_python):
+    """conda's `msgpack-python` installed the Python distribution `msgpack`: pinned by its conda name."""
+    from davos.core.installers.conda import conda_parent_pins
+
+    prefix = conda_davos_python.parent if os.name == "nt" else conda_davos_python.parents[1]
+    loaded = subprocess.run([str(conda_davos_python), "-c", "import importlib.metadata as m; print(m.version('msgpack'))"],
+                            capture_output=True, text=True, check=True).stdout.strip()
+    assert conda_parent_pins({"msgpack": loaded}, prefix, ["ecdsa"]) == {"msgpack-python": loaded}
+    # requested by its conda name: not pinned
+    assert conda_parent_pins({"msgpack": loaded}, prefix, ["msgpack-python>=1"]) == {}
+
+
+def test_conda_parent_records_are_read_again_when_conda_meta_changes(conda_parent, tmp_path):
+    """The parsed records are cached per process; a record added or removed is seen."""
+    from davos.core.installers.conda import conda_parent_pins
+
+    py = conda_parent("six=1.16.0")
+    source = (py.parent if os.name == "nt" else py.parents[1]) / "conda-meta"
+    six_record = next(source.glob("six-1.16.0-*.json"))
+    prefix = tmp_path / "env"
+    (prefix / "conda-meta").mkdir(parents=True)
+    assert conda_parent_pins({"six": "1.16.0"}, prefix, ["ecdsa"]) == {}
+    shutil.copy(six_record, prefix / "conda-meta" / six_record.name)
+    assert conda_parent_pins({"six": "1.16.0"}, prefix, ["ecdsa"]) == {"six": "1.16.0"}
+    assert conda_parent_pins({"six": "1.16.0"}, prefix, ["ecdsa"]) == {"six": "1.16.0"}
+    (prefix / "conda-meta" / six_record.name).unlink()
+    assert conda_parent_pins({"six": "1.16.0"}, prefix, ["ecdsa"]) == {}
+
+
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_project_is_not_registered(flavor, conda_parent, run_script, request, tmp_path):
+    """Creating a conda Project and installing into it leave ~/.conda/environments.txt alone (temporary HOME)."""
+    exe = request.getfixturevalue(f"{flavor}_exe")
+    py = conda_parent("six=1.16.0")
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {"HOME": str(home), "USERPROFILE": str(home)}
+    condarc = Path.home() / ".condarc"
+    if condarc.is_file():  # the user's conda settings (channels), which the temporary HOME hides
+        env["CONDARC"] = str(condarc)
+    if flavor == "mamba":  # conda (davos's first choice) not found: mamba makes the Project
+        env.update({"CONDA_EXE": "", "MAMBA_EXE": str(exe), "PATH": os.defpath})
+    r = run_script(f"import davos\nm = davos.smuggle('tabulate', '{flavor}: tabulate')\n"
+                   "p = davos.config.project\nimport json\n"
+                   "print(p.kind, json.loads(p.metadata_file.read_text())['created_with'], m.__name__)",
+                   python=py, env=env)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.split()[-3:] == ["conda", flavor, "tabulate"]
+    registry = home / ".conda" / "environments.txt"
+    assert not registry.exists() or registry.read_text().strip() == "", registry.read_text()
 
 
 def test_conda_spec_without_pip_equivalent_is_not_a_usable_fallback(scratch_venv, run_script):

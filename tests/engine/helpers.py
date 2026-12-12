@@ -29,6 +29,30 @@ from jupyter_client.manager import start_new_kernel
 REPO = Path(__file__).resolve().parents[2]
 
 
+def create_conda_env(exe: Path, prefix: Path, specs: Sequence[str]) -> None:
+    """Create a conda-forge environment at `prefix` with `exe` (conda or mamba), as davos does.
+
+    Like a davos Project, it is not registered in ~/.conda/environments.txt:
+    `CONDA_REGISTER_ENVS=false`, and for mamba (which registers every
+    environment it `create`s, whatever the setting) `install` into a
+    prepared empty environment.
+    """
+    from davos.core.installers.conda import CONDA_SET_ENV
+
+    mamba = Path(exe).name.lower().startswith("mamba")
+    if mamba:
+        (prefix / "conda-meta").mkdir(parents=True)
+        (prefix / "conda-meta" / "history").touch()
+    subprocess.run(
+        [str(exe), "install" if mamba else "create", "--prefix", str(prefix), "--yes", "--quiet",
+         "--override-channels", "--channel", "conda-forge", *specs],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={**os.environ, **CONDA_SET_ENV},
+    )
+
+
 # The tool names `require_or_skip` and `DAVOS_REQUIRE_TOOLS` know.
 # "github-api": a GitHub token in GITHUB_TOKEN (tests that read GitHub's API)
 KNOWN_TOOLS = ("uv", "conda", "mamba", "jupyter-servers", "chromium", "colab-kernel", "github-api")

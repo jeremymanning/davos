@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import shutil
 import site
 import subprocess
 import sys
@@ -16,16 +17,31 @@ import pytest
 
 from davos.core.exceptions import ProjectEnvironmentError
 from davos.core.installers import get_installer
-from davos.core.project import _filepath_to_safename, _planned_env_kind, _safename_to_filepath
+from davos.core.project import _filepath_to_safename, _safename_to_filepath
 
 from .helpers import REPO, run_with_pty
 
-# The kind of Project this interpreter makes: "venv", or "conda" when the
-# suite runs on a conda Python with conda or mamba (the CI `conda` job).
-KIND = _planned_env_kind()
-# what marks each kind's environment, and the tools that may create it
-MARKER = {"venv": "pyvenv.cfg", "conda": "conda-meta"}
+
+def _conda_tool_present() -> bool:
+    """Whether conda or mamba is installed: `$CONDA_EXE`/`$MAMBA_EXE` naming a file, or on PATH."""
+    return any(
+        (os.environ.get(f"{tool.upper()}_EXE") and Path(os.environ[f"{tool.upper()}_EXE"]).is_file())
+        or shutil.which(tool)
+        for tool in ("conda", "mamba")
+    )
+
+
+# The kind of Project this interpreter must make, from facts about it (not
+# from davos): "conda" for a conda Python (a `conda-meta` directory in its
+# prefix) when conda or mamba is installed (the CI `conda` job), else "venv".
+KIND = "conda" if Path(sys.prefix, "conda-meta").is_dir() and _conda_tool_present() else "venv"
 CREATORS = {"venv": {"uv", "venv"}, "conda": {"conda", "mamba"}}
+
+
+def _is_env_of_kind(env_dir: Path) -> bool:
+    """Whether `env_dir` is an environment of kind `KIND` (and not of the other kind)."""
+    venv, conda = (env_dir / "pyvenv.cfg").is_file(), (env_dir / "conda-meta").is_dir()
+    return (venv, conda) == ((True, False) if KIND == "venv" else (False, True))
 
 
 def _own_packages_before_installs(project):
@@ -33,8 +49,11 @@ def _own_packages_before_installs(project):
     packages = project.installed_packages
     if KIND == "venv":
         assert packages == []
-    else:  # the conda Python package brings pip (`add_pip_as_python_dependency`)
-        assert {name for name, _ in packages} <= {"pip", "setuptools", "wheel"}, packages
+    else:
+        # the conda Python package brings pip (`add_pip_as_python_dependency`);
+        # on conda-forge, with Python 3.11 also setuptools, wheel and wheel's
+        # packaging (Python 3.13: pip only)
+        assert {name for name, _ in packages} <= {"pip", "setuptools", "wheel", "packaging"}, packages
     return packages
 
 
@@ -43,7 +62,7 @@ def test_env_created_lazily_then_real_venv(fresh_project):
     assert not p.env_dir.exists()
     assert p.kind is None
     t = p.ensure_env()
-    assert (p.env_dir / MARKER[KIND]).exists() and t.python == p.python and p.kind == KIND
+    assert _is_env_of_kind(p.env_dir) and t.python == p.python and p.kind == KIND
     out = subprocess.run(
         [p.python, "-c", "import sys; print(sys.version_info[:2])"], capture_output=True, text=True
     ).stdout
@@ -444,7 +463,7 @@ def test_unreadable_metadata_raises_instead_of_rebuilding(fresh_project):
     fresh_project.metadata_file.write_text("{not json")
     with pytest.raises(ProjectEnvironmentError, match="can't be read"):
         fresh_project.ensure_env()
-    assert (fresh_project.env_dir / MARKER[KIND]).exists()
+    assert _is_env_of_kind(fresh_project.env_dir)
 
 
 def test_remove_failure_keeps_the_project_active(fresh_project):
@@ -554,3 +573,21 @@ def test_project_properties_run_no_subprocess(conda_exe, conda_target, run_scrip
         env={"CONDA_EXE": str(conda_exe)},
     )
     assert r.stdout.strip() == "[]", r.stderr
+
+
+def test_projects_own_python_keeps_the_parent_link(run_script):
+    """A script run by its Project's own Python activates that Project: its parent link must stay."""
+    r = run_script("import davos\np = davos.config.project\np.ensure_env()\n"
+                   "print(p.python, p.site_packages_dir, p.metadata_file)")
+    assert r.returncode == 0, r.stderr
+    project_python, site_packages, metadata_file = r.stdout.split()[-3:]
+    link = Path(site_packages, "_davos_parent.pth")
+    before = link.read_text()
+    assert set(site.getsitepackages()) <= set(before.splitlines())
+    # an editable davos isn't importable through the link (its .pth isn't processed there)
+    r = run_script("import davos\np = davos.config.project\nprint(p.python)",
+                   python=project_python, env={"PYTHONPATH": str(REPO)})
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.split()[-1] == project_python  # the same Project
+    assert link.read_text() == before
+    assert json.loads(Path(metadata_file).read_text())["parent_executable"] == sys.executable

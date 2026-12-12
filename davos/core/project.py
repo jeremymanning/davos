@@ -676,7 +676,9 @@ class Project(metaclass=ProjectChecker):
         """
         env_path = str(self.env_dir.absolute())
         if kind == 'conda':
-            from davos.core.installers.conda import CONDA_DROP_ENV, is_base_environment
+            from davos.core.installers.conda import (
+                CONDA_DROP_ENV, CONDA_SET_ENV, is_base_environment
+            )
             creator = _conda_creator()
             if creator is None:
                 raise ProjectEnvironmentError(
@@ -704,11 +706,16 @@ class Project(metaclass=ProjectChecker):
                     "DAVOS_HOME environment variable to a shorter directory, or use "
                     "a shorter project name."
                 )
+            # mamba 2 registers every environment it `create`s in
+            # ~/.conda/environments.txt, with no setting against it, but
+            # never one it `install`s into: a mamba Project is made by
+            # `install` into a prefix `_create_env` prepares (`CONDA_SET_ENV`)
+            subcommand = 'install' if flavor == 'mamba' else 'create'
             cmd = [
-                str(exe), 'create', '--prefix', env_path, '--yes', '--quiet',
+                str(exe), subcommand, '--prefix', env_path, '--yes', '--quiet',
                 f'python={platform.python_version()}'
             ]
-            return flavor, cmd, installer_env(CONDA_DROP_ENV)
+            return flavor, cmd, {**installer_env(CONDA_DROP_ENV), **CONDA_SET_ENV}
         from davos.core.installers import get_installer
         from davos.core.installers.uv import UV_LOCATION_ENV, find_uv
         uv_exe = find_uv() if get_installer('uv').available() else None
@@ -771,6 +778,12 @@ class Project(metaclass=ProjectChecker):
         created_with, cmd, env = self._env_command(kind)
         self._clear_leftover_env()
         try:
+            if created_with == 'mamba':
+                # an empty conda environment for `mamba install` (conda,
+                # which mamba 1.x is, needs `conda-meta/history` there)
+                meta = self.env_dir / 'conda-meta'
+                meta.mkdir(parents=True)
+                meta.joinpath('history').touch()
             run_command(cmd, live=False, env=env)
             self._write_parent_pth()
             # last: marks the environment complete
@@ -822,8 +835,9 @@ class Project(metaclass=ProjectChecker):
         prepended to `sys.path` and its `.pth` files are processed. If
         the environment was created with a different Python minor
         version, a `RuntimeWarning` is issued and nothing is added. If it
-        was created from a different parent interpreter, its
-        `_davos_parent.pth` and metadata are rewritten for this one.
+        was created from a different parent interpreter (other than the
+        Project's own), its `_davos_parent.pth` and metadata are
+        rewritten for this one.
         Before the environment exists, the Project is only marked
         active; `ensure_env()` adds it to `sys.path` once created.
         """
@@ -850,7 +864,11 @@ class Project(metaclass=ProjectChecker):
             )
             return
         metadata = self._read_metadata()
-        if metadata.get('parent_executable') != sys.executable:
+        # the Project's own Python (e.g. running a script whose Project this
+        # is) is no new parent: relinking would make the Project its own
+        # parent and cut off the environment it was made from
+        own_python = same_path(sys.prefix, self.env_dir)
+        if metadata.get('parent_executable') != sys.executable and not own_python:
             try:
                 self._write_parent_pth()
                 metadata['parent_executable'] = sys.executable

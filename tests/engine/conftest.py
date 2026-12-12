@@ -16,7 +16,7 @@ import pytest
 
 from davos.core.installers.base import InstallTarget
 
-from .helpers import REPO, installer_command, make_notebook, require_or_skip
+from .helpers import REPO, create_conda_env, installer_command, make_notebook, require_or_skip
 
 if TYPE_CHECKING:
     from davos.core.project import ConcreteProject
@@ -204,23 +204,7 @@ def conda_target(
         if key not in cache:
             exe = request.getfixturevalue("conda_exe" if flavor == "conda" else "mamba_exe")
             prefix = tmp_path_factory.mktemp(f"cenv-{flavor}") / name
-            subprocess.run(
-                [
-                    str(exe),
-                    "create",
-                    "--prefix",
-                    str(prefix),
-                    "--yes",
-                    "--quiet",
-                    "--override-channels",
-                    "--channel",
-                    "conda-forge",
-                    "python=3.11",
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            create_conda_env(exe, prefix, ["python=3.11"])
             cache[key] = InstallTarget.from_prefix(prefix, "conda", python_version="3.11")
         return cache[key]
 
@@ -242,13 +226,7 @@ def conda_parent(tmp_path_factory: pytest.TempPathFactory, conda_exe: Path) -> C
         if specs not in cache:
             prefix = tmp_path_factory.mktemp("conda-parent") / "env"
             python_spec = f"python={sys.version_info.major}.{sys.version_info.minor}"
-            subprocess.run(
-                [str(conda_exe), "create", "--prefix", str(prefix), "--yes", "--quiet",
-                 "--override-channels", "--channel", "conda-forge", python_spec, *specs.split(), "pip"],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            create_conda_env(conda_exe, prefix, [python_spec, *specs.split(), "pip"])
             python = prefix / ("python.exe" if os.name == "nt" else "bin/python")
             subprocess.run(
                 [str(python), "-m", "pip", "install", "--disable-pip-version-check", str(REPO)],

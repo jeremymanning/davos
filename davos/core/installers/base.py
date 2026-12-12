@@ -16,7 +16,7 @@ from pathlib import Path, PurePath
 from typing import ClassVar, Literal
 
 from packaging.utils import canonicalize_name
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 from davos.core.exceptions import InstallerError
 from davos.core.onion import InstallerName
@@ -31,6 +31,7 @@ __all__ = [
     "installed_versions",
     "installer_env",
     "same_path",
+    "same_version",
 ]
 
 PARENT_PTH = "_davos_parent.pth"
@@ -72,6 +73,14 @@ def same_path(a: str | os.PathLike[str], b: str | os.PathLike[str]) -> bool:
         return os.path.samefile(a, b)
     except OSError:  # one of them does not exist: it cannot be the other
         return False
+
+
+def same_version(a: str, b: str) -> bool:
+    """Whether versions `a` and `b` are equal (as PEP 440 versions when they are)."""
+    try:
+        return Version(a) == Version(b)
+    except InvalidVersion:
+        return a == b
 
 
 def conda_python_version(prefix: Path) -> str | None:

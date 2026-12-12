@@ -22,12 +22,14 @@ from davos.core.installers.base import (
     conda_python_version,
     installer_env,
     same_path,
+    same_version,
 )
 from davos.core.onion import InstallerName
 from davos.core.process import run_command
 
 __all__ = [
     "CONDA_DROP_ENV",
+    "CONDA_SET_ENV",
     "CondaInstaller",
     "MambaInstaller",
     "conda_parent_pins",
@@ -69,25 +71,51 @@ CONDA_DROP_ENV: Final[tuple[str, ...]] = (
     "MAMBA_TARGET_PREFIX",
 )
 
+# Environment variables set for every conda/mamba subprocess. By default
+# conda records each environment it creates or installs into in
+# ~/.conda/environments.txt (the list `conda env list` shows), a file outside
+# the Project; `register_envs: false` stops that. Verified with a temporary
+# HOME (conda 26.9.4, mamba 2.9.0, 2026-12-12): with CONDA_REGISTER_ENVS=false
+# neither `conda create` nor `conda install` wrote the file. mamba 1.x reads
+# conda's own settings, so the variable covers it too. mamba 2 has no such
+# variable (MAMBA_REGISTER_ENVS=false and CONDA_REGISTER_ENVS=false were both
+# ignored: libmamba's `Context::register_envs` is not a configurable, see
+# libmamba/src/core/environments_manager.cpp `register_env`), but it
+# registers only on `create`, never on `install` (verified), so davos makes
+# mamba Projects with `mamba install` (project.py `_env_command`).
+CONDA_SET_ENV: Final[dict[str, str]] = {"CONDA_REGISTER_ENVS": "false"}
+
 _VERSION_RE: Final = re.compile(r"\d+(?:\.\d+)+")
 # a `files` entry of a conda record that is a Python distribution's metadata:
 # `<...>/site-packages/<dist>-<version>.dist-info/...` (or `.egg-info`)
 _DIST_INFO_RE: Final = re.compile(r"(?:^|/)site-packages/([^/-]+)-[^/]*\.(?:dist|egg)-info(?:/|$)")
 # the package name at the start of a conda match spec (after any `channel::`)
 _SPEC_NAME_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-# The variable conda / mamba read `pinned_packages` from, and its list
+# The variables conda / mamba read `pinned_packages` from, each with its list
 # separator. Verified (conda 26.9.4, mamba 2.9.0, 2026-12-11): conda splits
 # CONDA_PINNED_PACKAGES at `&` (at `,` the whole value is one bad spec and
-# conda fails); mamba reads only MAMBA_PINNED_PACKAGES, split at `,`. A
-# pinned package is installed only if something needs it, and then only at
-# the pinned version.
-_PINNED_ENV: Final[dict[str, tuple[str, str]]] = {
-    "conda": ("CONDA_PINNED_PACKAGES", "&"),
-    "mamba": ("MAMBA_PINNED_PACKAGES", ","),
+# conda fails); mamba 2 reads only MAMBA_PINNED_PACKAGES, split at `,`. mamba
+# 1.x (a Python wrapper around conda) takes its pins from conda's settings:
+# mamba 1.5.12 mamba/mamba.py `install()` calls conda's
+# `get_pinned_specs(context.target_prefix)`, which reads
+# `context.pinned_packages` (conda/core/solve.py), i.e. CONDA_PINNED_PACKAGES
+# split at `&` (conda/base/context.py `string_delimiter="&"`); so mamba gets
+# both. A pinned package is installed only if something needs it, and then
+# only at the pinned version.
+# a line of one of conda's own exceptions (`conda.exceptions.InvalidMatchSpec: ...`)
+_CONDA_EXCEPTION_RE: Final = re.compile(r"^conda(?:\.\w+)+: .+$", re.MULTILINE)
+# a traceback's exception line (`TypeError: ...`)
+_EXCEPTION_LINE_RE: Final = re.compile(r"^[A-Za-z_][\w.]*: .+$", re.MULTILINE)
+_PINNED_ENV: Final[dict[str, tuple[tuple[str, str], ...]]] = {
+    "conda": (("CONDA_PINNED_PACKAGES", "&"),),
+    "mamba": (("MAMBA_PINNED_PACKAGES", ","), ("CONDA_PINNED_PACKAGES", "&")),
 }
 
 _version_cache: dict[tuple[str, ...], Version] = {}
 _root_cache: dict[tuple[str, str | None], Path] = {}
+# prefix -> (mtime of its conda-meta, `_python_records`): a large environment
+# holds hundreds of records, some of them megabytes of JSON
+_records_cache: dict[str, tuple[int, tuple[tuple[str, str, frozenset[str]], ...]]] = {}
 
 
 def find_conda(flavor: Literal["conda", "mamba"]) -> Path | None:
@@ -165,12 +193,38 @@ def record_python_dists(record: Mapping[str, object]) -> set[str]:
     return dists
 
 
-def _same_version(a: str, b: str) -> bool:
-    """Whether versions `a` and `b` are equal (as PEP 440 versions when they are)."""
+def _python_records(prefix: Path) -> tuple[tuple[str, str, frozenset[str]], ...]:
+    """
+    (name, version, Python distributions) of each record in `prefix/conda-meta`.
+
+    Parsed once per process and parsed again when the directory's mtime
+    changes: conda adds and removes whole records (their file names hold
+    the version), which changes it. Records installing no Python
+    distribution are left out; unreadable ones are skipped.
+    """
+    meta_dir = prefix / "conda-meta"
     try:
-        return Version(a) == Version(b)
-    except InvalidVersion:
-        return a == b
+        stamp = meta_dir.stat().st_mtime_ns
+    except OSError:
+        return ()
+    cached = _records_cache.get(str(prefix))
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    records: list[tuple[str, str, frozenset[str]]] = []
+    for meta in sorted(meta_dir.glob("*.json")):
+        try:
+            document: object = json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(document, dict):
+            continue
+        name: object = document.get("name")
+        version: object = document.get("version")
+        dists = record_python_dists(document)
+        if isinstance(name, str) and isinstance(version, str) and dists:
+            records.append((name, version, frozenset(dists)))
+    _records_cache[str(prefix)] = (stamp, tuple(records))
+    return tuple(records)
 
 
 def conda_parent_pins(
@@ -196,22 +250,11 @@ def conda_parent_pins(
     found: dict[str, str] = {}
     if not loaded:
         return found
-    for meta in sorted((parent / "conda-meta").glob("*.json")):
-        try:
-            document: object = json.loads(meta.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(document, dict):
-            continue
-        name: object = document.get("name")
-        version: object = document.get("version")
-        if not isinstance(name, str) or not isinstance(version, str):
-            continue
+    for name, version, dists in _python_records(parent):
         if canonicalize_name(name) in requested:
             continue
-        for dist in record_python_dists(document):
-            if dist in loaded and _same_version(loaded[dist], version):
-                found[name] = version
+        if any(dist in loaded and same_version(loaded[dist], version) for dist in dists):
+            found[name] = version
     return found
 
 
@@ -221,12 +264,36 @@ def _target_python_pin(target: InstallTarget) -> list[str]:
     return [] if version is None else [f"python={version}"]
 
 
+def _crash_reason(stderr: str) -> str:
+    """
+    conda's own exception lines in `stderr`, then its last line (`stderr` if there are none).
+
+    conda can crash while it reports an error as JSON: conda 26.9.4 with
+    `--json` and the spec `numpy|pandas` prints nothing on stdout and a
+    130-line traceback on stderr ending in "TypeError: Object of type
+    InvalidMatchSpec is not JSON serializable". The reason ("Invalid spec
+    'numpy|pandas': package name contains invalid characters (|)") is in
+    conda's exception lines far above, which the tail an `InstallerError`
+    shows would leave out.
+    """
+    reasons = list(dict.fromkeys(m.group(0).strip() for m in _CONDA_EXCEPTION_RE.finditer(stderr)))
+    if not reasons:
+        return stderr
+    raised = _EXCEPTION_LINE_RE.findall(stderr)
+    last = raised[-1].strip() if raised else stderr.rstrip().splitlines()[-1].strip()
+    return "\n".join([*reasons, *([] if last in reasons else [last])])
+
+
 def _failure_message(output: str, fallback: str) -> str:
-    """The reason in the JSON of a failed `--json` run (conda: `message`; mamba: logged errors)."""
+    """The reason in the JSON of a failed `--json` run (conda: `message`; mamba: logged errors).
+
+    Without JSON: `output`, else `fallback` (stderr) reduced to conda's own
+    exception lines if it is a traceback (`_crash_reason`).
+    """
     try:
         document: object = json.loads(output)
     except ValueError:
-        return output.strip() or fallback
+        return output.strip() or _crash_reason(fallback)
     if not isinstance(document, dict):
         return output.strip() or fallback
     for key in ("message", "error"):
@@ -265,17 +332,20 @@ class CondaInstaller(Installer):
         version, reason = self._probe_version(cmd, parse_conda_version, _version_cache)
         return "" if version is not None else f"{self.name} is not usable: {reason}"
 
-    def _pins_env(self, pins: Mapping[str, str] | None) -> dict[str, str]:
-        """The `pinned_packages` variable holding `pins` (conda name -> version) as `name==version`.
+    def _subprocess_env(self, pins: Mapping[str, str] | None) -> dict[str, str]:
+        """`CONDA_SET_ENV` plus the `pinned_packages` variables holding `pins` as `name==version`.
 
-        A value the variable already has (the user's own pins) is kept.
+        `pins` maps conda name -> version. A value a variable already has
+        (the user's own pins) is kept.
         """
+        env = dict(CONDA_SET_ENV)
         if not pins:
-            return {}
-        var, sep = _PINNED_ENV[self._flavor]
+            return env
         specs = [f"{name}=={version}" for name, version in sorted(pins.items())]
-        existing = os.environ.get(var)
-        return {var: sep.join([existing, *specs] if existing else specs)}
+        for var, sep in _PINNED_ENV[self._flavor]:
+            existing = os.environ.get(var)
+            env[var] = sep.join([existing, *specs] if existing else specs)
+        return env
 
     def _executable(self) -> Path:
         """The executable, or `InstallerError` with `unavailable_reason()` if unusable."""
@@ -330,7 +400,7 @@ class CondaInstaller(Installer):
         self._check_target(exe, target)
         cmd = self._command(exe, requirements, target, args, ["--dry-run", "--json"])
         try:
-            stdout = self._run(cmd, live=False, set_env=self._pins_env(pins)).stdout
+            stdout = self._run(cmd, live=False, set_env=self._subprocess_env(pins)).stdout
         except InstallerError as e:
             raise InstallerError(
                 returncode=e.returncode,
@@ -400,7 +470,9 @@ class CondaInstaller(Installer):
         # interpreter between the dry run and the install.
         pinned = [*requirements, *_target_python_pin(target)]
         self._run(
-            self._command(exe, pinned, target, args, []), live=live, set_env=self._pins_env(pins)
+            self._command(exe, pinned, target, args, []),
+            live=live,
+            set_env=self._subprocess_env(pins),
         )
 
 

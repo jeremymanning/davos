@@ -47,6 +47,7 @@ from davos.core.installers.base import (
     InstallTarget,
     PlannedChange,
     installed_versions,
+    same_version,
 )
 from davos.core.installers.conda import conda_parent_pins, record_python_dists
 from davos.core.installers.specs import conda_to_pep440
@@ -240,7 +241,7 @@ def find_conflicts(plan: InstallPlan) -> tuple[PlannedChange, ...]:
         if imported and (
             loaded is None
             or change.new_version is None
-            or not _same_version(loaded, change.new_version)
+            or not same_version(loaded, change.new_version)
         ):
             conflicts.append(PlannedChange(change.name, loaded, change.new_version))
     return tuple(conflicts)
@@ -457,14 +458,6 @@ def select_installer(onion: Onion, target: InstallTarget) -> tuple[Installer, tu
     )
 
 
-def _same_version(a: str, b: str) -> bool:
-    """Whether versions `a` and `b` are equal (as PEP 440 versions when they are)."""
-    try:
-        return Version(a) == Version(b)
-    except InvalidVersion:
-        return a == b
-
-
 def _conda_meta_versions(prefix: Path) -> dict[str, set[str]]:
     """Package name -> versions recorded in `prefix/conda-meta`."""
     found: dict[str, set[str]] = {}
@@ -535,7 +528,7 @@ def _check_landed(installer: Installer, plan: InstallPlan, target: InstallTarget
         for change in plan.changes:
             version = present.get(change.name)
             if version is None or (
-                change.new_version is not None and not _same_version(version, change.new_version)
+                change.new_version is not None and not same_version(version, change.new_version)
             ):
                 missing.append(change)
     if missing:
@@ -717,7 +710,7 @@ def smuggle(name: str, onion: str | None = None, *, top_level: bool = False) -> 
                 plan = _install(request)
             elif dist is not None:
                 loaded = loaded_version(dist)
-                if loaded is not None and not _same_version(loaded, view[dist]):
+                if loaded is not None and not same_version(loaded, view[dist]):
                     raise _conflict_error(name, (PlannedChange(dist, loaded, view[dist]),))
         except ImportedPackageConflictError as e:
             # a restart may resolve it: say how (or ask the notebook to)

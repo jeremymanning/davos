@@ -18,11 +18,11 @@ from packaging.version import InvalidVersion, Version
 
 from davos.core.exceptions import InstallerError, UnsafeTargetError
 from davos.core.installers.base import (
+    PARENT_PTH,
     InstallPlan,
     Installer,
     InstallTarget,
     installer_env,
-    same_path,
 )
 from davos.core.onion import InstallerName
 from davos.core.process import run_command
@@ -67,6 +67,11 @@ _PIP_LOCATION_RE: Final = re.compile(r"^pip \S+ from (.+) \(python [^)]*\)\s*$")
 # `_davos_parent.pth` when it installs another version of it. As in a venv
 # Project, pip then leaves the parent alone ("Not uninstalling ...,
 # outside environment") and installs into the Project only.
+# This relies on two pip internals (pip 26.3): `running_under_virtualenv()`
+# is `sys.prefix != sys.base_prefix`, and pip ships `__pip-runner__.py` (what
+# its own `--python` runs). test_engine.py's
+# `test_pip_in_conda_project_leaves_the_parents_packages_alone` and
+# `test_pip_in_a_conda_projects_own_python_leaves_the_parent_alone` guard them.
 _VENV_RUNNER: Final = """\
 import runpy, sys
 runner, sys.base_prefix = sys.argv[1], sys.argv[2]
@@ -187,6 +192,32 @@ def _pip_command() -> list[str]:
     return [sys.executable, "-m", "pip"]
 
 
+def _linked_parent_prefix(target: InstallTarget) -> str | None:
+    """
+    The parent environment a conda environment sees through `_davos_parent.pth`.
+
+    `None` if `target` has no such link (it is no Project). Otherwise the
+    nearest ancestor of the first directory the link lists that is an
+    environment (has `conda-meta` or `pyvenv.cfg`), else that directory.
+    An unreadable link still counts as one: pip must not treat what it may
+    list as the Project's own.
+    """
+    link = target.site_packages / PARENT_PTH
+    if not link.exists():
+        return None
+    try:
+        lines = link.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        lines = []
+    listed = next((Path(line) for line in lines if line.strip() and Path(line).is_absolute()), None)
+    if listed is None:
+        return str(link.parent.parent)
+    for candidate in (listed, *listed.parents):
+        if (candidate / "conda-meta").is_dir() or (candidate / "pyvenv.cfg").is_file():
+            return str(candidate)
+    return str(listed)
+
+
 def _pip_runner() -> Path:
     """The `__pip-runner__.py` of the pip davos runs (what `--python` runs in the target)."""
     cmd = [*_pip_command(), "--version"]
@@ -199,12 +230,28 @@ def _pip_runner() -> Path:
                 returncode=1, cmd=" ".join(cmd), stderr=f"could not run pip: {e}", show_output=True
             ) from e
         match = _PIP_LOCATION_RE.match(out.strip())
-        runner = Path(match.group(1), "__pip-runner__.py") if match is not None else None
-        if runner is None or not runner.is_file():
+        location = Path(match.group(1)) if match is not None else None
+        runner = location / "__pip-runner__.py" if location is not None else None
+        if location is None or runner is None or not runner.is_file():
+            archive = next(
+                (p for p in (location.parents if location is not None else ()) if p.is_file()),
+                None,
+            )
+            what = (
+                f"pip runs from inside the file {archive} (a zipapp, such as pip.pyz)"
+                if archive is not None
+                else f"could not find pip's __pip-runner__.py from {out.strip()!r}"
+            )
             raise InstallerError(
                 returncode=1,
                 cmd=" ".join(cmd),
-                stderr=f"could not find pip's __pip-runner__.py from {out.strip()!r}",
+                stderr=(
+                    f"{what}. To install into a conda Project, davos runs pip's "
+                    "__pip-runner__.py with the Project's Python, so that pip leaves "
+                    "the packages of the environment running davos alone; that needs "
+                    "pip installed as a package directory. Set "
+                    "davos.config.pip_executable to such a pip, or install with conda."
+                ),
                 show_output=True,
             )
         _location_cache[key] = runner
@@ -259,10 +306,13 @@ class PipInstaller(Installer):
         # `--src`: pip checks editable VCS requirements out into
         # `sys.prefix/src` only in a virtualenv; anywhere else (e.g. a conda
         # environment) into `<cwd>/src`. Users can't pass `--src` (reserved).
-        if target.kind == "conda" and not same_path(target.prefix, sys.prefix):
-            # a conda Project: pip runs as in a venv Project (`_VENV_RUNNER`)
+        parent = _linked_parent_prefix(target) if target.kind == "conda" else None
+        if parent is not None:
+            # a conda Project (also when it is the running environment, e.g.
+            # davos run by the Project's own Python with `project = None`):
+            # pip runs as in a venv Project (`_VENV_RUNNER`)
             # (`-P`: the working directory is not put on `sys.path`)
-            runner = [str(target.python), "-P", "-c", _VENV_RUNNER, str(_pip_runner()), sys.prefix]
+            runner = [str(target.python), "-P", "-c", _VENV_RUNNER, str(_pip_runner()), parent]
         else:
             runner = [*_pip_command(), "--python", str(target.python)]
         return [
