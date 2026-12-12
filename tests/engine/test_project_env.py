@@ -591,3 +591,23 @@ def test_projects_own_python_keeps_the_parent_link(run_script):
     assert r.stdout.split()[-1] == project_python  # the same Project
     assert link.read_text() == before
     assert json.loads(Path(metadata_file).read_text())["parent_executable"] == sys.executable
+
+
+def test_projects_own_python_does_not_link_the_project_to_itself(run_script):
+    """A missing parent link can't be restored by the Project's own Python (it would list the Project): refused."""
+    r = run_script("import davos\np = davos.config.project\np.ensure_env()\n"
+                   "print(p.python, p.site_packages_dir)")
+    assert r.returncode == 0, r.stderr
+    project_python, site_packages = r.stdout.split()[-2:]
+    link = Path(site_packages, "_davos_parent.pth")
+    link.unlink()
+    # davos and its requirements from the parent, which the Project no longer sees
+    pythonpath = os.pathsep.join([str(REPO), *site.getsitepackages()])
+    r = run_script("import davos\nfrom davos.core.exceptions import ProjectEnvironmentError\n"
+                   "try:\n    davos.config.project.ensure_env()\n"
+                   "except ProjectEnvironmentError as e:\n    print('REFUSED', str(e).replace(chr(10), ' '))",
+                   python=project_python, env={"PYTHONPATH": pythonpath})
+    assert r.returncode == 0, r.stderr
+    assert f"REFUSED {link} is missing, and davos is running in the Project's own Python" in r.stdout, r.stdout
+    assert f"Run davos once from that environment ({sys.executable}) to restore it." in r.stdout
+    assert not link.exists()

@@ -542,17 +542,73 @@ def test_conda_parent_records_are_read_again_when_conda_meta_changes(conda_paren
     assert conda_parent_pins({"six": "1.16.0"}, prefix, ["ecdsa"]) == {}
 
 
-@pytest.mark.parametrize("flavor", ["conda", "mamba"])
-def test_conda_project_is_not_registered(flavor, conda_parent, run_script, request, tmp_path):
-    """Creating a conda Project and installing into it leave ~/.conda/environments.txt alone (temporary HOME)."""
-    exe = request.getfixturevalue(f"{flavor}_exe")
-    py = conda_parent("six=1.16.0")
+# a registry entry whose environment is gone: conda prunes such entries when
+# it rewrites the file (`conda info --json` did)
+STALE_ENTRY = "/nonexistent/davos-stale-env"
+
+
+def _temporary_conda_home(tmp_path: Path, seeded: bool) -> tuple[dict[str, str], Path, tuple[bytes, int] | None]:
+    """A temporary HOME for conda/mamba: (environment, its ~/.conda/environments.txt, (bytes, mtime_ns) before).
+
+    `seeded`: the registry exists, holds `STALE_ENTRY`, and has an old mtime.
+    """
     home = tmp_path / "home"
     home.mkdir()
     env = {"HOME": str(home), "USERPROFILE": str(home)}
     condarc = Path.home() / ".condarc"
     if condarc.is_file():  # the user's conda settings (channels), which the temporary HOME hides
         env["CONDARC"] = str(condarc)
+    registry = home / ".conda" / "environments.txt"
+    if not seeded:
+        return env, registry, None
+    registry.parent.mkdir()
+    registry.write_text(f"{STALE_ENTRY}\n")
+    os.utime(registry, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+    return env, registry, (registry.read_bytes(), registry.stat().st_mtime_ns)
+
+
+# conda touches ~/.conda/environments.txt in every transaction it carries out
+# (create or install, not a dry run), whatever `register_envs` is: conda
+# 26.9.4 conda/core/path_actions.py `RegisterEnvironmentLocationAction.verify`
+# calls `touch(user_environments_txt_file, mkdir=True)` unconditionally; only
+# `register_env` checks `context.register_envs`. No setting stops it. The
+# file's contents stay the same (an empty file if there was none).
+_CONDA_TOUCHES = {("conda", "install"), ("conda", "create")}
+
+
+@pytest.mark.parametrize("call", ["version", "base", "dry_run", "install"])
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_calls_leave_the_environments_registry_alone(flavor, call, conda_target, run_script, request, tmp_path):
+    """Each conda/mamba command davos runs leaves ~/.conda/environments.txt as it was (temporary HOME)."""
+    request.getfixturevalue(f"{flavor}_exe")
+    target = conda_target(flavor, name="registry-install" if call == "install" else "main")
+    env, registry, before = _temporary_conda_home(tmp_path, seeded=True)
+    assert before is not None
+    code = {
+        "version": f"print(repr(get_installer('{flavor}').unavailable_reason()))",
+        "base": f"print(conda_root_prefix(find_conda('{flavor}')))",
+        "dry_run": f"print(get_installer('{flavor}').dry_run(['toolz'], target, []))",
+        "install": f"get_installer('{flavor}').install(['toolz'], target, [], live=False); print('INSTALLED')",
+    }[call]
+    r = run_script("from pathlib import Path\nfrom davos.core.installers import get_installer\n"
+                   "from davos.core.installers.base import InstallTarget\n"
+                   "from davos.core.installers.conda import conda_root_prefix, find_conda\n"
+                   f"target = InstallTarget.from_prefix(Path({str(target.prefix)!r}), 'conda', python_version='3.11')\n"
+                   + code, env=env)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip(), r.stderr
+    assert registry.read_bytes() == before[0]
+    if (flavor, call) not in _CONDA_TOUCHES:
+        assert registry.stat().st_mtime_ns == before[1]
+
+
+@pytest.mark.parametrize("seeded", [True, False], ids=["seeded-registry", "no-registry"])
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_project_is_not_registered(flavor, seeded, conda_parent, run_script, request, tmp_path):
+    """Creating a conda Project and installing into it write nothing into ~/.conda/environments.txt."""
+    exe = request.getfixturevalue(f"{flavor}_exe")
+    py = conda_parent("six=1.16.0")
+    env, registry, before = _temporary_conda_home(tmp_path, seeded)
     if flavor == "mamba":  # conda (davos's first choice) not found: mamba makes the Project
         env.update({"CONDA_EXE": "", "MAMBA_EXE": str(exe), "PATH": os.defpath})
     r = run_script(f"import davos\nm = davos.smuggle('tabulate', '{flavor}: tabulate')\n"
@@ -561,8 +617,62 @@ def test_conda_project_is_not_registered(flavor, conda_parent, run_script, reque
                    python=py, env=env)
     assert r.returncode == 0, r.stderr
     assert r.stdout.split()[-3:] == ["conda", flavor, "tabulate"]
-    registry = home / ".conda" / "environments.txt"
-    assert not registry.exists() or registry.read_text().strip() == "", registry.read_text()
+    if before is not None:
+        assert registry.read_bytes() == before[0]
+        if flavor == "mamba":
+            assert registry.stat().st_mtime_ns == before[1]
+    elif flavor == "mamba":
+        assert not registry.exists()
+    else:  # conda creates the file, empty (`_CONDA_TOUCHES`)
+        assert registry.read_bytes() == b""
+
+
+# a broken `_davos_parent.pth` -> (the error, the text it must contain)
+BROKEN_LINKS = {
+    "no-absolute-line": ("UnsafeTargetError", "{pth}: it lists no absolute directory"),
+    "unreadable": ("UnsafeTargetError", "{pth}: it can't be read"),
+    "itself": ("UnsafeTargetError", "{pth}: it links the environment to itself"),
+    # the Project's Python can't even start (site.py fails on it): pip never runs
+    "undecodable": ("InstallerError", "Fatal Python error: init_import_site: Failed to import the site module"),
+}
+
+
+@pytest.mark.parametrize("link", list(BROKEN_LINKS))
+def test_pip_refuses_a_conda_project_with_a_broken_parent_link(link, conda_parent, run_script):
+    """Without a usable parent link pip would count the parent's packages as the Project's own: refused."""
+    py = conda_parent("six=1.16.0 toolz")
+    r = run_script("import davos\np = davos.config.project\np.ensure_env()\nprint(p.site_packages_dir)", python=py)
+    assert r.returncode == 0, r.stderr
+    site_packages = Path(r.stdout.split()[-1])
+    pth = site_packages / "_davos_parent.pth"
+    good = pth.read_bytes()
+    if link == "unreadable":
+        pth.chmod(0)
+        assert not os.access(pth, os.R_OK), "precondition: this user can read a mode-000 file (root?)"
+    else:
+        pth.write_bytes({"no-absolute-line": b"relative/dir\n# comment\n", "undecodable": b"\xff\xfe/bad\n",
+                         "itself": f"{site_packages}\n".encode()}[link])
+    error, text = BROKEN_LINKS[link]
+    try:
+        r = run_script(f"import davos\nfrom davos.core.exceptions import {error}\n"
+                       "try:\n    davos.smuggle('six', 'pip: six==1.17.0')\n"
+                       f"except {error} as e:\n    print('REFUSED', str(e).replace(chr(10), ' '))",
+                       python=py)
+    finally:
+        pth.chmod(0o644)
+        pth.write_bytes(good)
+    assert r.returncode == 0, r.stderr
+    refused = next((line for line in r.stdout.splitlines() if line.startswith("REFUSED")), "")
+    expected = text.format(pth=pth)
+    if error == "UnsafeTargetError":
+        expected = f"davos will not run pip in the conda environment of {expected}"
+    assert expected in refused, r.stdout + r.stderr
+    if link == "undecodable":  # `import davos` warned instead of raising
+        assert "davos could not process the .pth files of Project" in r.stderr, r.stderr
+    assert not list(site_packages.glob("six*")), list(site_packages.iterdir())
+    parent = subprocess.run([str(py), "-c", "import six; print(six.__version__)"],
+                            capture_output=True, text=True, check=True).stdout.strip()
+    assert parent == "1.16.0"
 
 
 def test_conda_spec_without_pip_equivalent_is_not_a_usable_fallback(scratch_venv, run_script):

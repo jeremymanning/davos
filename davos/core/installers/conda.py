@@ -85,6 +85,8 @@ CONDA_DROP_ENV: Final[tuple[str, ...]] = (
 # mamba Projects with `mamba install` (project.py `_env_command`).
 CONDA_SET_ENV: Final[dict[str, str]] = {"CONDA_REGISTER_ENVS": "false"}
 
+# mamba 2's `info --base` line
+_BASE_LINE_RE: Final = re.compile(r"^base environment\s*:\s*(.+)$")
 _VERSION_RE: Final = re.compile(r"\d+(?:\.\d+)+")
 # a `files` entry of a conda record that is a Python distribution's metadata:
 # `<...>/site-packages/<dist>-<version>.dist-info/...` (or `.egg-info`)
@@ -139,21 +141,29 @@ def parse_conda_version(text: str) -> Version:
 
 
 def conda_root_prefix(exe: Path) -> Path:
-    """The base environment of `exe`, from `<exe> info --json` (mamba: `base environment`)."""
+    """
+    The base environment of `exe`, from `<exe> info --base`.
+
+    Not `info --json`: conda (26.9.4) then rewrites the user's
+    ~/.conda/environments.txt, dropping entries whose environment no longer
+    exists, even with CONDA_REGISTER_ENVS=false. `info --base` leaves it
+    alone (verified with a temporary HOME, conda 26.9.4 and mamba 2.9.0).
+    conda prints the path; mamba 2 prints `base environment : <path>`.
+    """
     key = (str(exe), os.environ.get("MAMBA_ROOT_PREFIX"))
     if key in _root_cache:
         return _root_cache[key]
-    cmd = [str(exe), "info", "--json"]
+    cmd = [str(exe), "info", "--base"]
     try:
-        document: object = json.loads(
-            run_command(cmd, live=False, env=installer_env(CONDA_DROP_ENV)).stdout
-        )
-        if not isinstance(document, dict):
-            raise TypeError(f"expected a JSON object, got {type(document).__name__}")
-        raw: object = document.get("root_prefix", document.get("base environment"))
-        if not isinstance(raw, str) or not raw:
-            raise KeyError("root_prefix")
-    except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError) as e:
+        out = run_command(cmd, live=False, env=installer_env(CONDA_DROP_ENV)).stdout
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        if not lines:
+            raise ValueError("no output")
+        match = _BASE_LINE_RE.match(lines[-1])
+        raw = match.group(1).strip() if match is not None else lines[-1]
+        if not Path(raw).is_absolute():
+            raise ValueError(f"not an absolute path: {raw!r}")
+    except (OSError, subprocess.CalledProcessError, ValueError) as e:
         raise InstallerError(
             returncode=1,
             cmd=" ".join(cmd),

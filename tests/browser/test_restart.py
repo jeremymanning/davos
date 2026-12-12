@@ -52,6 +52,8 @@ RERUN_YOURSELF = "If the kernel restarts but the cells don't run again, run them
 # what davos's restart JavaScript logs when it does nothing (davos/implementations/js_functions.py)
 NOT_LIVE = "log: davos: not restarting the kernel (this request is not live: the kernel is idle"
 ALREADY_HANDLED = "log: davos: not restarting the kernel (this request was already handled in this browser)"
+# any "not live" reason (idle kernel, or a request older than its maxAge)
+NOT_LIVE_ANY = "log: davos: not restarting the kernel (this request is not live"
 
 
 def logged(page, text: str) -> list[str]:
@@ -154,27 +156,49 @@ def test_registry_missing_falls_back_to_rest_restart(notebook_page, app):  # Rev
     assert rerun_pid(page) == pid2
 
 
-def test_reload_while_kernel_busy_does_not_restart_again(notebook_page):  # review M1
+def test_reload_while_kernel_busy_does_not_restart_again(notebook_page, tmp_path):  # review M1
     """A saved restart request is acted on once: reloaded while the same kernel is busy and the request is
-    still young (the replay guard alone would let it through), it does nothing."""
-    busy = "import time\nprint('BUSY')\ntime.sleep(40)"
-    c0_long = c0.replace("davos.auto_rerun = True", "davos.auto_rerun = True; davos.restart_timeout = 120")
+    still young (the replay guard alone would let it through), it does nothing.
+
+    Both conditions are held, not raced: the busy cell runs until the test removes `hold`, and the request's
+    maxAge (restart_timeout + 5 s) is far longer than the test's waits; the age is checked explicitly, so a
+    missed precondition fails with its own message."""
+    hold = tmp_path / "hold-busy"
+    hold.touch()
+    busy = f"import os, time\nprint('BUSY')\nwhile os.path.exists({str(hold)!r}):\n    time.sleep(0.2)"
+    restart_timeout = 900
+    max_age = restart_timeout + 5  # davos's maxAge for the request (js_functions.py)
+    c0_long = c0.replace("davos.auto_rerun = True",
+                         f"davos.auto_rerun = True; davos.restart_timeout = {restart_timeout}")
     page = notebook_page("lab", [c0_long, c1, busy], test_options={"skipRegistry": True})
-    start_conflict(page)
-    kid = kernel_id(page)
-    wait_for(lambda: restart_requests(page), 30, message=lambda: page_log(page))
-    wait_for(lambda: RERUN_YOURSELF in cell_outputs(page)[1], 30, message=lambda: str(cell_outputs(page)))
-    wait_idle(page)
-    pid2 = rerun_pid(page)
-    saved = save(page, contains=RERUN_YOURSELF)
-    # the kernel was restarted before it could replace the JavaScript: the saved notebook keeps it
-    assert "application/javascript" in json.dumps(saved["cells"][1]["outputs"])
-    run_cell(page, 2, wait=False)
-    wait_for(lambda: _kernel_busy(page), 30, message=lambda: page_log(page))
-    page.reload()  # within the request's maxAge (restart_timeout + 5 s), the kernel busy
-    page.wait_for_selector(".jp-Notebook .jp-Cell", timeout=120_000)
-    wait_for(lambda: logged(page, ALREADY_HANDLED), 30, message=lambda: page_log(page))
-    assert_no_dialog(page, 5)
+    try:
+        # the request is made after this (its age is at most the time since)
+        requested_by = time.time()
+        start_conflict(page)
+        kid = kernel_id(page)
+        wait_for(lambda: restart_requests(page), 30, message=lambda: page_log(page))
+        wait_for(lambda: RERUN_YOURSELF in cell_outputs(page)[1], 30, message=lambda: str(cell_outputs(page)))
+        wait_idle(page)
+        pid2 = rerun_pid(page)
+        saved = save(page, contains=RERUN_YOURSELF)
+        # the kernel was restarted before it could replace the JavaScript: the saved notebook keeps it
+        assert "application/javascript" in json.dumps(saved["cells"][1]["outputs"])
+        run_cell(page, 2, wait=False)
+        wait_for(lambda: _kernel_busy(page), 30, message=lambda: page_log(page))
+        page.reload()  # the kernel held busy; the request well within its maxAge
+        page.wait_for_selector(".jp-Notebook .jp-Cell", timeout=120_000)
+        wait_for(lambda: logged(page, ALREADY_HANDLED) or logged(page, NOT_LIVE_ANY), 60,
+                 message=lambda: page_log(page))
+        age_bound = time.time() - requested_by
+        assert age_bound < max_age, (
+            f"precondition missed: the reloaded page checked the request up to {age_bound:.0f} s after it "
+            f"was made, past its maxAge of {max_age} s; the test is too slow here, not davos wrong"
+        )
+        assert _kernel_busy(page), f"precondition missed: the held cell is no longer running\n{page_log(page)}"
+        assert logged(page, ALREADY_HANDLED) and not logged(page, NOT_LIVE_ANY), page_log(page)
+        assert_no_dialog(page, 5)
+    finally:
+        hold.unlink(missing_ok=True)  # lets the busy cell finish
     wait_idle(page)
     assert restart_requests(page) == [f"POST /api/kernels/{kid}/restart 200"], page_log(page)
     assert rerun_pid(page) == pid2

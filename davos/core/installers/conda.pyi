@@ -24,6 +24,7 @@ __all__ = [
 CONDA_DROP_ENV: Final[tuple[str, ...]]
 CONDA_SET_ENV: Final[dict[str, str]]
 
+_BASE_LINE_RE: Final[re.Pattern[str]]
 _VERSION_RE: Final[re.Pattern[str]]
 _DIST_INFO_RE: Final[re.Pattern[str]]
 _SPEC_NAME_RE: Final[re.Pattern[str]]

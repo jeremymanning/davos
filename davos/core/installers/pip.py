@@ -23,6 +23,7 @@ from davos.core.installers.base import (
     Installer,
     InstallTarget,
     installer_env,
+    same_path,
 )
 from davos.core.onion import InstallerName
 from davos.core.process import run_command
@@ -199,23 +200,42 @@ def _linked_parent_prefix(target: InstallTarget) -> str | None:
     `None` if `target` has no such link (it is no Project). Otherwise the
     nearest ancestor of the first directory the link lists that is an
     environment (has `conda-meta` or `pyvenv.cfg`), else that directory.
-    An unreadable link still counts as one: pip must not treat what it may
-    list as the Project's own.
+    A link that can't be read, lists no absolute directory or leads back
+    to `target` itself raises `UnsafeTargetError`: pip would count what
+    it may list as the Project's own (and may uninstall it).
     """
     link = target.site_packages / PARENT_PTH
     if not link.exists():
         return None
     try:
         lines = link.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        lines = []
+    except (OSError, UnicodeDecodeError) as e:
+        raise UnsafeTargetError(_bad_link_message(link, f"it can't be read ({e})")) from e
     listed = next((Path(line) for line in lines if line.strip() and Path(line).is_absolute()), None)
     if listed is None:
-        return str(link.parent.parent)
-    for candidate in (listed, *listed.parents):
-        if (candidate / "conda-meta").is_dir() or (candidate / "pyvenv.cfg").is_file():
-            return str(candidate)
-    return str(listed)
+        raise UnsafeTargetError(_bad_link_message(link, "it lists no absolute directory"))
+    parent = next(
+        (
+            candidate
+            for candidate in (listed, *listed.parents)
+            if (candidate / "conda-meta").is_dir() or (candidate / "pyvenv.cfg").is_file()
+        ),
+        listed,
+    )
+    if same_path(parent, target.prefix) or parent.is_relative_to(target.prefix):
+        raise UnsafeTargetError(_bad_link_message(link, "it links the environment to itself"))
+    return str(parent)
+
+
+def _bad_link_message(link: Path, why: str) -> str:
+    """Text of the `UnsafeTargetError` for an unusable `_davos_parent.pth`."""
+    return (
+        f"davos will not run pip in the conda environment of {link}: {why}. "
+        "Without the environment it was made from, pip would count that "
+        "environment's packages as the Project's own and could uninstall "
+        "them. Remove the Project (davos.get_project(<name>).remove()) and "
+        "smuggle again."
+    )
 
 
 def _pip_runner() -> Path:

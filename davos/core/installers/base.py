@@ -185,14 +185,22 @@ def _parent_paths(site_packages: Path) -> list[Path]:
     pth = site_packages / PARENT_PTH
     if not pth.is_file():
         return []
+    try:
+        text = pth.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []  # as site.py: an unreadable .pth adds nothing
     paths = []
-    for raw in pth.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in text.splitlines():
         line = raw.rstrip()
         # site.py skips blank lines, comments and `import ` / `import\t` lines
         if not line.strip() or line.startswith("#") or line.startswith(("import ", "import\t")):
             continue
-        # relative entries are relative to the .pth file's directory
-        paths.append(Path(os.path.join(site_packages, line)))
+        # relative entries are relative to the .pth file's directory; like
+        # site.py, only existing ones (`os.path.exists` is False, not an
+        # error, for a path with a NUL byte)
+        path = os.path.join(site_packages, line)
+        if os.path.exists(path):
+            paths.append(Path(path))
     return paths
 
 

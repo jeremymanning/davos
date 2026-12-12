@@ -637,6 +637,15 @@ class Project(metaclass=ProjectChecker):
             )
         target = self._target(kind)
         if not target.site_packages.joinpath(PARENT_PTH).is_file():
+            if same_path(sys.prefix, self.env_dir):
+                # the Project's own Python would link the Project to itself
+                parent = self._read_metadata().get('parent_executable')
+                raise ProjectEnvironmentError(
+                    f"{target.site_packages / PARENT_PTH} is missing, and davos "
+                    "is running in the Project's own Python, which can't stand in "
+                    "for the environment the Project was made from. Run davos "
+                    f"once from that environment ({parent}) to restore it."
+                )
             try:
                 self._write_parent_pth()
             except OSError as e:
@@ -820,12 +829,31 @@ class Project(metaclass=ProjectChecker):
         site_packages = str(self.site_packages_dir)
         before = set(sys.path)
         sys.path.insert(0, site_packages)
-        site.addsitedir(site_packages)
+        self._process_pth_files()
         self._added_paths = [site_packages] + [
             entry for entry in sys.path
             if entry not in before and entry != site_packages
         ]
         importlib.invalidate_caches()
+
+    def _process_pth_files(self):
+        """
+        `site.addsitedir()` on the site-packages directory, warning instead of raising.
+
+        `site.addsitedir()` raises `UnicodeDecodeError` for a `.pth` file
+        it can't decode (verified with Python 3.11 to 3.14 on macOS, where
+        the locale's encoding is UTF-8 too); `import davos` (which
+        activates the Project) must not raise for that.
+        """
+        try:
+            site.addsitedir(str(self.site_packages_dir))
+        except (UnicodeDecodeError, OSError) as e:
+            warn_safely(
+                f"davos could not process the .pth files of Project {self.name!r} "
+                f"in {self.site_packages_dir} ({type(e).__name__}: {e}); "
+                "packages they add may not be importable.",
+                category=UserWarning
+            )
 
     def activate(self):
         """
@@ -896,7 +924,7 @@ class Project(metaclass=ProjectChecker):
         if not self._active or not self._added_paths:
             return
         before = set(sys.path)
-        site.addsitedir(str(self.site_packages_dir))
+        self._process_pth_files()
         self._added_paths.extend(entry for entry in sys.path if entry not in before)
         importlib.invalidate_caches()
 
