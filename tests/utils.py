@@ -3,6 +3,7 @@
 import functools
 import html
 import inspect
+import math
 import os
 import re
 import signal
@@ -232,6 +233,11 @@ def _failure_text(error: BaseException) -> str:
     return '\n'.join(parts)
 
 
+#: the limits (seconds) of the `mark.timeout` tests running now, innermost
+#: last: `retry_on_transport_error` gives each attempt the whole limit
+_RUNNING_TIMEOUTS: List[int] = []
+
+
 def retry_on_transport_error(
         func: Callable[[], _T],
         *,
@@ -244,7 +250,9 @@ def retry_on_transport_error(
     the attempt number seconds apart) only while it fails with a
     git/HTTP transport error (`GIT_TRANSPORT_ERROR`). Any other failure,
     and the last attempt's, is raised at once. `cleanup` runs before
-    each retry (e.g. to remove a half-made checkout).
+    each retry (e.g. to remove a half-made checkout). In a test marked
+    with `mark.timeout`, the limit applies to each attempt (after the
+    wait before it), not to all of them together.
     """
     for attempt in range(1, attempts + 1):
         try:
@@ -260,7 +268,11 @@ def retry_on_transport_error(
             )
             if cleanup is not None:
                 cleanup()
-            time.sleep(backoff * attempt)
+            delay = backoff * attempt
+            if _RUNNING_TIMEOUTS:
+                # restart the test's alarm: the wait, then a whole limit
+                signal.alarm(math.ceil(delay) + _RUNNING_TIMEOUTS[-1])
+            time.sleep(delay)
     raise AssertionError("unreachable")
 
 
@@ -325,11 +337,13 @@ class mark:
             @functools.wraps(func)    # noqa: E306
             def wrapper(*args: Any, **kwargs: Any) -> None:
                 signal.signal(signal.SIGALRM, handler)
+                _RUNNING_TIMEOUTS.append(timeout)
                 signal.alarm(timeout)
                 try:
                     return func(*args, **kwargs)
                 finally:
                     signal.alarm(0)
+                    _RUNNING_TIMEOUTS.pop()
             return wrapper
         return decorator
 

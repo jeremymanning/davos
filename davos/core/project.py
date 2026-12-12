@@ -23,11 +23,19 @@ environment), with a few differences from one you'd set up yourself:
       `sys.path` of the running interpreter, so its package versions
       take precedence over the main environment's.
 All davos projects are stored in `davos.DAVOS_PROJECT_DIR`
-(`$DAVOS_HOME/projects/`, by default `~/.davos/projects/`). Each
-Project's directory holds its environment (`env/`) and a metadata file
-(`davos-project.json`) recording the davos version, the environment
+(`$DAVOS_HOME/projects/`, by default `~/.davos/projects/`). A Project
+with a simple name (e.g., "my-project") lives in a directory of that
+name; a Project named for a notebook or script path lives in a
+directory named `<file name, at most 40 characters>-<16 hex digits of
+the SHA-256 of the full path>` (see `project_dirname()`), so long paths
+never exceed the file system's limits. Each Project's directory holds
+its environment (`env/`) and a metadata file (`davos-project.json`)
+recording the Project's full name, the davos version, the environment
 kind ("venv" or "conda"), the Python version and the parent interpreter
-it was created with, and the tool that created it. By default, each
+it was created with, and the tool that created it. Directories made by
+earlier davos versions (named for the whole path, with each path
+separator replaced by "___", and without a name in their metadata) keep
+working where they are. By default, each
 davos-enhanced notebook will create and use a notebook-specific project
 named for the path to the notebook file (scripts: the script's path).
 Any packages (or specific package versions) smuggled in that notebook
@@ -65,6 +73,7 @@ location (a known limitation).
 # 1000-line default)
 import atexit
 import contextlib
+import hashlib
 import importlib
 import json
 import os
@@ -108,6 +117,7 @@ __all__ = [
     'default_project_name',
     'get_notebook_path',
     'get_project',
+    'project_dirname',
     'prune_projects',
     'use_default_project'
 ]
@@ -170,6 +180,12 @@ _SHORT_VERSION_RE = re.compile(r'\s*(\d+)\.(\d+)')
 # environment's prefix in a 255-byte placeholder; a longer prefix fails
 # with `PaddingError` after the whole solve and download
 CONDA_MAX_PREFIX_BYTES = 255
+# D1: a notebook/script Project's directory is `<stem>-<digest>`
+_STEM_MAX_CHARS = 40
+_DIGEST_HEX_CHARS = 16
+_STEM_UNSAFE_RE = re.compile(r'[^A-Za-z0-9._-]')
+# used when the file system does not say how long a file name may be
+_DEFAULT_NAME_MAX = 255
 
 
 def _short_version(version_str):
@@ -282,11 +298,17 @@ def _check_project_location(project_dir, safe_name):
 
 
 def _remove_dir_if_empty(dirpath):
-    """Remove `dirpath` if it is an empty real directory (a `.DS_Store` file is ignored)."""
-    if dirpath.is_symlink() or not dirpath.is_dir() or not _dir_is_empty(dirpath):
+    """
+    Remove `dirpath` if it is an unused real Project directory.
+
+    Unused: nothing in it but a `.DS_Store` file and metadata holding
+    only the Project's name (see `_dir_is_unused()`).
+    """
+    if dirpath.is_symlink() or not dirpath.is_dir() or not _dir_is_unused(dirpath):
         return
     with contextlib.suppress(OSError):
         dirpath.joinpath('.DS_Store').unlink(missing_ok=True)
+        dirpath.joinpath(METADATA_FILENAME).unlink(missing_ok=True)
         dirpath.rmdir()
 
 
@@ -385,9 +407,15 @@ class Project(metaclass=ProjectChecker):
             notebook (the path doesn't have to exist, but must end in
             .ipynb). Relative paths, environment variables, symlinks,
             etc. are permitted in paths and will be resolved. Notebook
-            paths may also be specified in their "safe" form as they
-            appear in `davos.DAVOS_PROJECT_DIR` (i.e., with '/' replaced
-            by '___' and '.ipynb' removed).
+            paths may also be specified in the directory-name form of
+            earlier davos versions (i.e., with '/' replaced by '___' and
+            '.ipynb' removed).
+
+        Raises
+        ------
+        davos.core.exceptions.DavosProjectError
+            If the Project's directory (see `project_dirname()`) holds
+            the metadata of a Project with another name.
 
         Notes
         -----
@@ -398,8 +426,15 @@ class Project(metaclass=ProjectChecker):
         path-based `name`s will always be a string denoting an absolute
         path.
         """
+        # checked before any attribute is set: `__del__` of an object
+        # whose `__init__` raised must not touch the other Project's
+        # directory
+        safe_name = _project_folder(name)
+        _check_folder_owner(name, safe_name)
         self.name = name
-        self.safe_name = _filepath_to_safename(name)
+        # the directory's name: `project_dirname(name)`, or the directory
+        # an earlier davos version made for this notebook/script
+        self.safe_name = safe_name
         self.project_dir = DAVOS_PROJECT_DIR.joinpath(self.safe_name)
         self.env_dir = self.project_dir.joinpath(ENV_DIRNAME)
         self.metadata_file = self.project_dir.joinpath(METADATA_FILENAME)
@@ -409,8 +444,8 @@ class Project(metaclass=ProjectChecker):
         # the Project object must still exist so `import davos` never
         # raises; the first install reports the problem.
         try:
-            self.project_dir.mkdir(parents=False, exist_ok=True)
-        except OSError:
+            self._claim_dir()
+        except (OSError, ProjectEnvironmentError):
             pass
         # register atexit hook to remove project dir if empty
         atexit.register(cleanup_project_dir_atexit, self.project_dir)
@@ -429,7 +464,10 @@ class Project(metaclass=ProjectChecker):
         because IPython caches those outputs internally. The atexit hook
         registered in the constructor takes care of these cases.
          """
-        _remove_dir_if_empty(self.project_dir)
+        # not set if `__init__` raised
+        project_dir = self.__dict__.get('project_dir')
+        if project_dir is not None:
+            _remove_dir_if_empty(project_dir)
 
     def __eq__(self, other):
         return type(self) is type(other) and self.name == other.name
@@ -457,6 +495,24 @@ class Project(metaclass=ProjectChecker):
     def _write_metadata(self, metadata):
         """Atomically replace the Project's metadata file."""
         _atomic_write(self.metadata_file, json.dumps(metadata, indent=2) + '\n')
+
+    def _claim_dir(self):
+        """
+        Create the Project directory if it is missing.
+
+        A notebook/script Project's directory (`<stem>-<digest>`, which
+        can't be read back as a name) gets metadata holding the
+        Project's name right away; a simple name is its directory's name,
+        and its metadata is written with the environment.
+        """
+        self.project_dir.mkdir(parents=False, exist_ok=True)
+        if (
+                self.safe_name != self.name and
+                self.safe_name == project_dirname(self.name) and
+                not self.metadata_file.exists()
+        ):
+            _check_project_location(self.project_dir, self.safe_name)
+            self._write_metadata({'name': self.name})
 
     @property
     def kind(self):
@@ -585,7 +641,7 @@ class Project(metaclass=ProjectChecker):
         """
         self._check_location()
         if self.kind is None:
-            if self.metadata_file.exists():
+            if self.metadata_file.exists() and not _metadata_is_name_only(self.metadata_file):
                 raise ProjectEnvironmentError(
                     f"the metadata of Project {self.name!r} ({self.metadata_file}) "
                     "can't be read. davos does not rebuild the environment over "
@@ -671,6 +727,15 @@ class Project(metaclass=ProjectChecker):
             raise ProjectEnvironmentError(_unusable_home_message(
                 self.project_dir, PermissionError("directory is not writable")
             ))
+        if not self.metadata_file.exists():
+            # the directory is identified by its name from the start, also
+            # if creating the environment is interrupted
+            try:
+                self._write_metadata({'name': self.name})
+            except OSError as e:
+                raise ProjectEnvironmentError(
+                    f"can't write {self.metadata_file} ({type(e).__name__}: {e})"
+                ) from e
 
     def _env_command(self, kind):
         """
@@ -797,6 +862,7 @@ class Project(metaclass=ProjectChecker):
             self._write_parent_pth()
             # last: marks the environment complete
             self._write_metadata({
+                'name': self.name,
                 'davos_version': _davos_version(),
                 'kind': kind,
                 'python_version': platform.python_version(),
@@ -1023,7 +1089,7 @@ class Project(metaclass=ProjectChecker):
                 self.activate()
             raise
         if self == config.project:
-            self.project_dir.mkdir()
+            self._claim_dir()
         # still the active Project: a new environment is added to
         # `sys.path` when `ensure_env()` creates it
         self._active = was_active
@@ -1067,7 +1133,10 @@ class Project(metaclass=ProjectChecker):
 
         Notes
         -----
-        The environment is moved with the project directory. Scripts
+        The environment is moved with the project directory (to the
+        directory `project_dirname()` gives for `new_name`, also when
+        the Project was in a directory made by an earlier davos
+        version), and the name in its metadata is updated. Scripts
         inside it (console-script entry points) keep the old path in
         their shebang lines, so they may stop working; imports from the
         environment are unaffected.
@@ -1076,12 +1145,14 @@ class Project(metaclass=ProjectChecker):
         if new_project_name == self.name:
             # no change
             return
-        new_safe_name = _filepath_to_safename(new_project_name)
+        new_safe_name = _project_folder(new_project_name)
         new_project_dir = DAVOS_PROJECT_DIR.joinpath(new_safe_name)
         _check_project_location(self.project_dir, self.safe_name)
         _check_project_location(new_project_dir, new_safe_name)
-        if new_project_dir.is_dir() and not _dir_is_empty(new_project_dir):
-            # new project dir exists and is non-empty
+        _check_folder_owner(new_project_name, new_safe_name)
+        moving = new_project_dir != self.project_dir
+        if moving and new_project_dir.is_dir() and not _dir_is_unused(new_project_dir):
+            # new project dir exists and is in use
             raise DavosProjectError(
                f"a Project named {new_project_name!r} already exists and "
                "is non-empty. To use this name for another project, first "
@@ -1091,8 +1162,18 @@ class Project(metaclass=ProjectChecker):
         # the old paths stop existing once the directory is moved
         self.deactivate()
         try:
-            # rename the project directory
-            self.project_dir.rename(new_project_dir)
+            if moving:
+                # an unused directory there (only a name) makes way
+                _remove_dir_if_empty(new_project_dir)
+                # rename the project directory
+                self.project_dir.rename(new_project_dir)
+            try:
+                _set_metadata_name(new_project_dir, new_project_name)
+            except OSError:
+                # the directory must not keep the old name in its new place
+                if moving:
+                    new_project_dir.rename(self.project_dir)
+                raise
         except OSError:
             if was_active:
                 self.activate()
@@ -1110,7 +1191,7 @@ class Project(metaclass=ProjectChecker):
         # __del__ method is called before this method returns and we
         # can ensure the project directory exists after reload
         del template_instance
-        self.project_dir.mkdir(parents=False, exist_ok=True)
+        self._claim_dir()
         if was_active:
             self.activate()
 
@@ -1217,14 +1298,260 @@ def _project_dirs():
         raise ProjectEnvironmentError(_unusable_home_message(DAVOS_PROJECT_DIR, e)) from e
 
 
+def _metadata_is_name_only(metadata_file):
+    """Whether `metadata_file` is metadata holding nothing but (at most) a Project name."""
+    try:
+        document = json.loads(metadata_file.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    return isinstance(document, dict) and set(document) <= {'name'}
+
+
+def _dir_is_unused(path):
+    """
+    Whether a Project directory holds nothing davos has to keep.
+
+    It may contain a `.DS_Store` file and metadata holding only the
+    Project's name (written when a notebook/script Project's directory
+    is created), nothing else.
+    """
+    try:
+        entries = list(path.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        if entry.name == '.DS_Store':
+            continue
+        if entry.name == METADATA_FILENAME and _metadata_is_name_only(entry):
+            continue
+        return False
+    return True
+
+
+def _metadata_name(project_dir):
+    """The Project name in `project_dir`'s metadata (`None` if it has none or can't be read)."""
+    try:
+        document = json.loads(
+            project_dir.joinpath(METADATA_FILENAME).read_text(encoding='utf-8')
+        )
+    except (OSError, ValueError):
+        return None
+    name = document.get('name') if isinstance(document, dict) else None
+    return name if isinstance(name, str) else None
+
+
+def _set_metadata_name(project_dir, name):
+    """
+    Make `name` the Project name in `project_dir`'s metadata.
+
+    Other fields are kept; metadata that can't be read is left alone
+    (`ensure_env()` reports it).
+    """
+    metadata_file = project_dir.joinpath(METADATA_FILENAME)
+    try:
+        document = json.loads(metadata_file.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        document = {}
+    except (OSError, ValueError):
+        return
+    if not isinstance(document, dict):
+        return
+    _atomic_write(metadata_file, json.dumps({**document, 'name': name}, indent=2) + '\n')
+
+
+def _is_path_name(name):
+    """Whether `name` names a notebook or script (a path, or a Colab notebook's name)."""
+    return name.endswith(('.ipynb', '.py')) or PATHSEP in name or '/' in name
+
+
+def project_dirname(name):
+    """
+    The name of the directory in `DAVOS_PROJECT_DIR` for a Project name.
+
+    A simple name (e.g. "my-project") is its own directory name. A
+    notebook or script path (or a Colab notebook's name) gets
+    `<stem>-<digest>`: the file name (without `.ipynb`; `.py` is kept),
+    with every character other than ASCII letters, digits, `.`, `_` and
+    `-` replaced by `_`, cut to 40 characters; then the first 16
+    hexadecimal digits of the SHA-256 of the full name. That is at most
+    57 bytes, however long the path, and the full name is kept in the
+    directory's `davos-project.json`.
+
+    Parameters
+    ----------
+    name : str
+        A Project name as `Project` stores it (an absolute path for
+        notebook and script Projects).
+
+    Returns
+    -------
+    str
+        The directory name.
+    """
+    if not _is_path_name(name):
+        return name
+    stem = os.path.basename(name).removesuffix('.ipynb')
+    stem = _STEM_UNSAFE_RE.sub('_', stem)[:_STEM_MAX_CHARS]
+    # 'surrogateescape': a path with bytes that aren't UTF-8 (decoded by
+    # Python with that handler) still has a digest
+    digest = hashlib.sha256(name.encode('utf-8', 'surrogateescape')).hexdigest()
+    return f'{stem}-{digest[:_DIGEST_HEX_CHARS]}'
+
+
+def _legacy_dir_of(name):
+    """
+    The directory an earlier davos version made for the notebook/script `name`, if it is there.
+
+    Those directories are named for the whole path (`_filepath_to_safename`)
+    and have no name in their metadata. A directory of that name whose
+    metadata names another Project is not this one's.
+    """
+    if PATHSEP not in name:
+        return None
+    legacy = _filepath_to_safename(name)
+    legacy_dir = DAVOS_PROJECT_DIR.joinpath(legacy)
+    try:
+        # over the file-name limit, a path can't exist (and checking it
+        # can raise on some Python versions)
+        if not legacy_dir.is_dir():
+            return None
+    except (OSError, ValueError):
+        return None
+    if _metadata_name(legacy_dir) not in (None, name):
+        return None
+    return legacy
+
+
+def _project_folder(name):
+    """
+    The directory name of the Project `name` (a cleaned name, as `Project` stores it).
+
+    `project_dirname(name)`, unless an earlier davos version made a
+    directory for this notebook/script: the Project keeps using it, so
+    its installed packages aren't left behind (davos never moves a
+    directory by itself; `Project.rename()` does).
+    """
+    dirname = project_dirname(name)
+    if dirname != name:
+        legacy = _legacy_dir_of(name)
+        if legacy is not None and legacy != dirname:
+            return legacy
+    return dirname
+
+
+def _owns(name, folder):
+    """Whether the Project `name` would be kept in the directory `folder`, new style or old."""
+    return project_dirname(name) == folder or (
+        PATHSEP in name and _filepath_to_safename(name) == folder
+    )
+
+
+def _check_folder_owner(name, folder):
+    """
+    Refuse a directory that belongs to a Project with another name.
+
+    Two names never share an environment. A notebook/script Project's
+    directory (`<stem>-<digest>`) whose metadata holds another name is
+    refused. A simple-named directory is refused when the name in its
+    metadata is a Project that this directory is made for (a simple name
+    spelled like a notebook Project's directory); a name copied there
+    with the directory's contents does not make it another Project's.
+
+    Raises
+    ------
+    davos.core.exceptions.DavosProjectError
+        If the directory belongs to another Project.
+    """
+    project_dir = DAVOS_PROJECT_DIR.joinpath(folder)
+    owner = _metadata_name(project_dir)
+    if owner is None or owner == name:
+        return
+    hashed = folder != name and folder == project_dirname(name)
+    if hashed or _owns(owner, folder):
+        raise DavosProjectError(
+            f"The directory {project_dir} for Project {name!r} belongs to "
+            f"Project {owner!r} (named in its {METADATA_FILENAME}); davos never "
+            "lets two projects share an environment. Use another project "
+            f"name, or remove that project with davos.get_project({owner!r}).remove()."
+        )
+
+
+def _name_max():
+    """The longest file name (bytes) allowed in `DAVOS_PROJECT_DIR` (or its nearest parent)."""
+    path = DAVOS_PROJECT_DIR
+    while True:
+        try:
+            limit = os.pathconf(path, 'PC_NAME_MAX')
+        except (FileNotFoundError, NotADirectoryError):
+            if path.parent == path:
+                return _DEFAULT_NAME_MAX
+            path = path.parent
+            continue
+        except (OSError, ValueError, AttributeError):
+            # e.g. no `os.pathconf` (Windows)
+            return _DEFAULT_NAME_MAX
+        return limit if limit > 0 else _DEFAULT_NAME_MAX
+
+
+def _project_type_of(name):
+    """`AbstractProject` for a notebook/script path that is no file, else `ConcreteProject`."""
+    if PATHSEP in name and not Path(name).is_file():
+        return AbstractProject
+    return ConcreteProject
+
+
+def _folder_project(project_dir):
+    """
+    The name and type of the Project kept in `project_dir`.
+
+    The name in its metadata, if that Project is kept here; else the
+    directory name read as a Project name (a simple name, or a
+    directory of an earlier davos version named for a path).
+
+    Raises
+    ------
+    davos.core.exceptions.DavosProjectError
+        If no Project name leads to this directory.
+    """
+    folder = project_dir.name
+    owner = _metadata_name(project_dir)
+    if owner is not None and _project_folder(owner) == folder:
+        return owner, _project_type_of(owner)
+    name, project_type = _get_project_name_type(folder)
+    if _project_folder(name) != folder:
+        raise DavosProjectError(
+            f"no project name leads to {project_dir} (its metadata names "
+            f"{owner!r}); remove or rename the directory by hand"
+        )
+    return name, project_type
+
+
+def _listed_projects():
+    """
+    The Projects in `DAVOS_PROJECT_DIR` (`davos.all_projects`).
+
+    A directory no Project name leads to (e.g. copied by hand) is
+    skipped with a `UserWarning`.
+    """
+    projects = []
+    for project_dir in _project_dirs():
+        try:
+            name, project_type = _folder_project(project_dir)
+            projects.append(type.__call__(project_type, name))
+        except DavosProjectError as e:
+            warnings.warn(f"Skipping {project_dir}: {e}", category=UserWarning, stacklevel=3)
+    return projects
+
+
 def _filepath_to_safename(filepath):
     """
     Convert a filepath to a project name in "safe" format.
 
     Takes an absolute path to a notebook file and returns it in a format
-    that can be used as a valid directory name. This is the format used
-    to name notebook-specific projects directories in
-    `davos.DAVOS_PROJECT_DIR`.
+    that can be used as a valid directory name. This is the format
+    earlier davos versions used to name notebook-specific project
+    directories in `davos.DAVOS_PROJECT_DIR` (see `project_dirname()`
+    for the current one); such directories are still found and used.
 
     Parameters
     ----------
@@ -1305,6 +1632,11 @@ def _get_project_name_type(project_name):
             "notebooks and davos Projects must be at least one character and "
             "may not contain ':' or '\\'."
         )
+    if '\0' in project_name:
+        raise DavosProjectError(
+            f"Invalid project name: {project_name!r}. Project names may not "
+            "contain a NUL character."
+        )
 
     project_type = ConcreteProject
     if project_name.endswith('.ipynb'):
@@ -1380,9 +1712,19 @@ def _get_project_name_type(project_name):
             project_type = AbstractProject
         project_name = str(nb_path)
 
+    elif len(os.fsencode(project_name)) > _name_max():
+        # a simple name is its directory's name (`project_dirname()`)
+        raise DavosProjectError(
+            f"Invalid project name: {project_name!r} is "
+            f"{len(os.fsencode(project_name))} bytes long. A project name that "
+            "is not a notebook or script path is the name of the project's "
+            f"directory in {DAVOS_PROJECT_DIR}, where file names may be at most "
+            f"{_name_max()} bytes long."
+        )
+
     # otherwise, `project_name` is a simple/general name and no
-    # formatting or validation (beyond type and valid character checks
-    # above) is needed
+    # formatting or validation (beyond type, valid character and
+    # length checks above) is needed
     return project_name, project_type
 
 
@@ -1520,8 +1862,8 @@ def get_project(project_name, create=False):
         The name of the project to get. As is the case when creating a
         new `Project` or setting the `davos.project` field, project
         names that represent notebook filepaths may be provided as an
-        absolute or relative path, or in the "safe" name format used for
-        directories in `DAVOS_PROJECT_DIR`.
+        absolute or relative path, or in the directory-name format of
+        earlier davos versions (path separators replaced by "___").
     create : bool, optional
         Whether to create the project if it doesn't already exist
         (default: `False`).
@@ -1544,8 +1886,7 @@ def get_project(project_name, create=False):
     # a bunch of `Project` instances and registering duplicate `atexit`
     # callbacks unnecessarily
     cleaned_name, project_cls = _get_project_name_type(project_name)
-    safe_name = _filepath_to_safename(cleaned_name)
-    project_dir = DAVOS_PROJECT_DIR.joinpath(safe_name)
+    project_dir = DAVOS_PROJECT_DIR.joinpath(_project_folder(cleaned_name))
     if project_dir.is_dir():
         # since we already got the project's name and type above, we can
         # call `type.__call__` directly and bypass the `ProjectChecker`
@@ -1592,8 +1933,8 @@ def prune_projects(yes=False):
             "explicitly pass 'yes=True'."
         )
 
-    # dict of projects to remove -- keys: "safe"-formatted project
-    # directory names; values: corresponding notebook filepaths
+    # dict of projects to remove -- keys: project directory names;
+    # values: corresponding notebook filepaths
     to_remove = {}
     # iterate through project directory and do checks manually rather
     # than checking `davos.all_projects` to avoid creating a bunch of
@@ -1611,18 +1952,20 @@ def prune_projects(yes=False):
             warnings.warn(f"Skipping {project_dir}: {e}", category=UserWarning)
             continue
 
-        project_dirname = project_dir.name
-        if PATHSEP_REPLACEMENT in project_dirname:
-            # if the project is notebook-specific...
-            as_filepath = _safename_to_filepath(project_dirname)
-            if not Path(as_filepath).is_file():
-                # ... and the associated notebook does not exist (i.e.,
-                # it's an "AbstractProject"), mark it for removal
-                to_remove[project_dirname] = as_filepath
-                continue
-        if _dir_is_empty(project_dir):
-            # if the project directory is somehow empty, clean it up
-            # (see "Notes" section of docstring).
+        try:
+            name, project_type = _folder_project(project_dir)
+        except DavosProjectError:
+            # no project name leads here: not davos's to delete
+            name, project_type = None, None
+        if name is not None and project_type is AbstractProject:
+            # the project is notebook-specific and the associated
+            # notebook does not exist (i.e., it's an "AbstractProject"):
+            # mark it for removal
+            to_remove[project_dir.name] = name
+            continue
+        if _dir_is_unused(project_dir):
+            # if the project directory is somehow unused (empty, or only
+            # its name), clean it up (see "Notes" section of docstring).
             # Uses `shutil.rmtree()` rather than `Path.rmdir()` to
             # account for potential `.DS_Store` files if the project
             # directory was ever opened in Finder on a Mac
@@ -1630,8 +1973,8 @@ def prune_projects(yes=False):
 
     if yes:
         # don't list to-be-removed projects or prompt for confirmation
-        for project_dirname in to_remove:
-            shutil.rmtree(DAVOS_PROJECT_DIR.joinpath(project_dirname))
+        for dirname in to_remove:
+            shutil.rmtree(DAVOS_PROJECT_DIR.joinpath(dirname))
     elif to_remove:
         # escape codes for styled output
         ansi_bold = '\033[1m'
@@ -1649,7 +1992,7 @@ def prune_projects(yes=False):
         for filepath in to_remove.values():
             template = f"{template}\n{{}} AbstractProject({filepath})"
 
-        for i, (project_dirname, as_filepath) in enumerate(to_remove.items()):
+        for i, (dirname, as_filepath) in enumerate(to_remove.items()):
             prompt = (
                 f"{template.format(*statuses)}\n\n"
                 f"Remove {ansi_bold}AbstractProject({as_filepath}){ansi_reset}?"
@@ -1657,7 +2000,7 @@ def prune_projects(yes=False):
             remove = prompt_input(prompt, default='y')
             if remove:
                 try:
-                    shutil.rmtree(DAVOS_PROJECT_DIR.joinpath(project_dirname))
+                    shutil.rmtree(DAVOS_PROJECT_DIR.joinpath(dirname))
                 except OSError:
                     statuses[i] = f"{ansi_bold}{ansi_yellow}failed to remove{ansi_reset}"
                 else:

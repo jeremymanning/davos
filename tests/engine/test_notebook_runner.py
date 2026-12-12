@@ -89,6 +89,35 @@ def test_runner_reports_timeout_once_for_every_test(pytester, monkeypatch):
     assert (pytester.path / "runs.txt").read_text() == "x"
 
 
+def test_timeout_limits_each_retry_attempt_not_all(pytester):
+    """`mark.timeout` applies to each `retry_on_transport_error` attempt (after its wait), not to their sum.
+
+    Three 2 s attempts (two failing with a real git transport error text)
+    plus the 0.5 s and 1 s waits take 7.5 s, over the 3 s limit; each
+    attempt is within it. One attempt over the limit still times out.
+    """
+    pytester.makeconftest((TESTS_DIR / "conftest.py").read_text())
+    (pytester.path / "utils.py").write_text((TESTS_DIR / "utils.py").read_text())
+    _write_nb(pytester, "test_retry_timeout.ipynb", [
+        NB_TYPE,
+        "import time\nfrom utils import mark, retry_on_transport_error, run_tests",
+        "@mark.timeout(3)\ndef test_retried_within_limit():\n"
+        "    calls = []\n"
+        "    def attempt():\n"
+        "        calls.append(1)\n"
+        "        time.sleep(2)\n"
+        "        if len(calls) < 3:\n"
+        "            raise RuntimeError('RPC failed; curl 92 HTTP/2 stream 5 was not closed cleanly: CANCEL')\n"
+        "        return len(calls)\n"
+        "    assert retry_on_transport_error(attempt, backoff=0.5) == 3",
+        "@mark.timeout(3)\ndef test_one_attempt_over_limit():\n"
+        "    retry_on_transport_error(lambda: time.sleep(5), backoff=0.5)",
+        "run_tests()"])
+    result = pytester.runpytest("test_retry_timeout.ipynb", "-p", "no:cacheprovider")
+    result.assert_outcomes(passed=1, failed=1)
+    result.stdout.fnmatch_lines(["*test_one_attempt_over_limit' timed out after 3 seconds*"])
+
+
 def _helpers_test_file(pytester, call):
     # The helpers are loaded by file path, not as `tests.engine.helpers`:
     # IPython 7.34 appends its own `IPython/extensions` directory to sys.path

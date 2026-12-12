@@ -120,8 +120,8 @@ class ConfigProxyModule(ModuleType):
             If `DAVOS_PROJECT_DIR` can't be read (e.g., `DAVOS_HOME` is
             a file).
         """
-        from davos.core.project import _project_dirs
-        return [Project(path.name) for path in _project_dirs()]
+        from davos.core.project import _listed_projects
+        return _listed_projects()
 
 
 # pylint: disable=unused-argument

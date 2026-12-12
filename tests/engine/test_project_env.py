@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import site
 import subprocess
@@ -15,11 +17,11 @@ from uuid import uuid4
 
 import pytest
 
-from davos.core.exceptions import ProjectEnvironmentError
+from davos.core.exceptions import DavosProjectError, ProjectEnvironmentError
 from davos.core.installers import get_installer
-from davos.core.project import _filepath_to_safename, _safename_to_filepath
+from davos.core.project import _filepath_to_safename, _safename_to_filepath, project_dirname
 
-from .helpers import REPO, run_with_pty
+from .helpers import REPO, make_notebook, run_in_kernel, run_with_pty
 
 
 def _conda_tool_present() -> bool:
@@ -207,6 +209,8 @@ def test_conda_project_path_too_long_is_a_clear_error(conda_exe, conda_target, r
     lines = r.stdout.strip().splitlines()
     assert lines[0].startswith("raised") and "at most 255 bytes" in lines[0], r.stderr
     assert "DAVOS_HOME" in lines[0]
+    # the message names the environment path (D1: the folder name is short, the home is not)
+    assert f"{long_home}{os.sep}projects{os.sep}script.py-" in lines[0]
     assert lines[1] == "False"
 
 
@@ -611,3 +615,272 @@ def test_projects_own_python_does_not_link_the_project_to_itself(run_script):
     assert f"REFUSED {link} is missing, and davos is running in the Project's own Python" in r.stdout, r.stdout
     assert f"Run davos once from that environment ({sys.executable}) to restore it." in r.stdout
     assert not link.exists()
+
+
+# ----------------------------------------------------------------------
+# Task 10 (D1): Project folder names `<stem <= 40>-<16 hex of sha256(name)>`
+# for notebook/script paths, the full name in davos-project.json
+# ----------------------------------------------------------------------
+# 16 directories of 12 characters: the old folder name (the whole path,
+# `/` -> `___`) is over the 255-byte file-name limit
+LONG_PARTS = [f"d{i:02d}_abcdefgh" for i in range(16)]
+HASHED_DIRNAME = re.compile(r"[A-Za-z0-9._-]{1,40}-[0-9a-f]{16}")
+
+
+def _kernel_env(**extra: str) -> dict[str, str]:
+    """The test process's environment without IDE markers, plus `extra`."""
+    env = {k: v for k, v in os.environ.items() if k not in ("VSCODE_PID", "PYCHARM_HOSTED")}
+    return {**env, **extra}
+
+
+def _report_code() -> str:
+    """Source printing (as the last line, JSON) the active Project's name, folder, metadata name and kind."""
+    return (
+        "import json as _json\n"
+        "_p = davos.config.project\n"
+        "print(_json.dumps({'name': _p.name, 'dir': _p.project_dir.name, 'env': str(_p.env_dir),\n"
+        "                   'meta': _json.loads(_p.metadata_file.read_text()),\n"
+        "                   'packages': _p.installed_packages}))\n"
+    )
+
+
+def _check_hashed_project(report: dict, nb: Path) -> None:
+    assert report["name"] == str(nb)
+    assert report["dir"] == project_dirname(str(nb)) == f"nb-{hashlib.sha256(str(nb).encode()).hexdigest()[:16]}"
+    assert len(os.fsencode(report["dir"])) <= 60
+    assert report["meta"]["name"] == str(nb)
+    assert ["termcolor", "2.4.0"] in report["packages"], report["packages"]
+
+
+def test_long_notebook_path_project_installs(tmp_path):
+    """D1 regression: a notebook whose old folder name is over NAME_MAX gets a Project and installs into it.
+
+    The kernel is told its notebook (JPY_SESSION_NAME, as jupyter_server sets
+    it); the notebook file exists, so it is the default Project (F11).
+    """
+    nb = make_notebook(tmp_path.joinpath(*LONG_PARTS, "nb.ipynb"))
+    assert len(os.fsencode(_filepath_to_safename(str(nb)))) > 255
+    env = _kernel_env(DAVOS_HOME=str(tmp_path / "home"), JPY_SESSION_NAME=str(nb))
+    out = run_in_kernel(
+        ["import davos", "smuggle termcolor    # pip: termcolor==2.4.0\nprint(termcolor.__file__)", _report_code()],
+        env,
+        timeout=600,
+    )
+    report = json.loads(out.strip().splitlines()[-1])
+    _check_hashed_project(report, nb)
+    assert out.strip().splitlines()[-2].startswith(report["env"])
+    assert sorted(p.name for p in (tmp_path / "home" / "projects").iterdir()) == [report["dir"]]
+
+
+def test_conda_project_long_notebook_path(conda_exe, conda_parent, run_script, tmp_path):
+    """The same notebook path with a conda Project: its prefix is short enough for conda (F11: conda parent)."""
+    py = conda_parent("six=1.16.0")
+    nb = make_notebook(tmp_path.joinpath(*LONG_PARTS, "nb.ipynb"))
+    r = run_script(
+        f"import davos\ndavos.project = {str(nb)!r}\n"
+        "m = davos.smuggle('termcolor', 'pip: termcolor==2.4.0')\nprint(m.__file__)\n" + _report_code(),
+        python=py,
+        env={"CONDA_EXE": str(conda_exe), "DAVOS_HOME": str(tmp_path / "home")},
+    )
+    assert r.returncode == 0, r.stderr
+    lines = r.stdout.strip().splitlines()
+    report = json.loads(lines[-1])
+    _check_hashed_project(report, nb)
+    assert report["meta"]["kind"] == "conda"
+    assert lines[-2].startswith(report["env"])
+    assert len(os.fsencode(report["env"])) <= 255
+
+
+def test_project_dirname_stable_and_distinct():
+    a, b = "/x/one/nb.ipynb", "/x/two/nb.ipynb"
+    assert project_dirname(a) == project_dirname(a) != project_dirname(b)
+    assert project_dirname("davos-fallback") == "davos-fallback"
+    assert project_dirname("my project") == "my project"   # F12: simple names stay unhashed (D1)
+    digest = hashlib.sha256(a.encode()).hexdigest()[:16]
+    assert project_dirname(a) == f"nb-{digest}"
+    # `.py` is kept; other characters than [A-Za-z0-9._-] become `_`; the stem is cut to 40
+    assert project_dirname("/a/b/run.py") == f"run.py-{hashlib.sha256(b'/a/b/run.py').hexdigest()[:16]}"
+    assert project_dirname("/a/my notebooks/Übung 1.ipynb").startswith("_bung_1-")
+    long_name = f"/a/{'x' * 100}.ipynb"
+    assert project_dirname(long_name) == f"{'x' * 40}-{hashlib.sha256(long_name.encode()).hexdigest()[:16]}"
+    # a Colab notebook's name (no directory) is a notebook name too
+    assert HASHED_DIRNAME.fullmatch(project_dirname("Untitled0.ipynb"))
+    for name in (a, b, "/a/b/run.py", long_name, "/a/my notebooks/Übung 1.ipynb"):
+        assert HASHED_DIRNAME.fullmatch(project_dirname(name)), name
+
+
+def test_legacy_project_folder_is_listed_and_removable(tmp_path, run_script):
+    """A folder named the old way (`___x___nb`) without a "name" is listed as `/x/nb.ipynb`; remove works."""
+    home = tmp_path / "home"
+    legacy = home / "projects" / "___x___nb"
+    legacy.mkdir(parents=True)
+    # M1's metadata (no "name"); no environment
+    (legacy / "davos-project.json").write_text(json.dumps({"davos_version": "0.3.0.dev0", "kind": "venv"}))
+    r = run_script(
+        "import davos, json\n"
+        "print(json.dumps([(type(p).__name__, p.name, p.project_dir.name) for p in davos.all_projects]))\n"
+        "p = davos.get_project('/x/nb.ipynb')\n"
+        "print(type(p).__name__, p.project_dir.name)\n"
+        "p.remove(yes=True)\n"
+        "print(p.project_dir.exists())\n",
+        env={"DAVOS_HOME": str(home)},
+    )
+    assert r.returncode == 0, r.stderr
+    listing, got, exists = r.stdout.strip().splitlines()[-3:]
+    # (the script's own Project is listed too)
+    listed = [entry for entry in json.loads(listing) if entry[2] != project_dirname(str(tmp_path / "script.py"))]
+    assert listed == [["AbstractProject", "/x/nb.ipynb", "___x___nb"]]
+    assert got == "AbstractProject ___x___nb"
+    assert exists == "False"
+    assert not legacy.exists()
+
+
+def test_legacy_folder_keeps_serving_its_notebook(tmp_path, run_script):
+    """A real Project folder in the old layout (M1: `<path with ___>`, metadata without "name") stays in use.
+
+    The environment is made by davos (a Project named "seed" with termcolor
+    2.3.0 installed); the folder is then given its notebook's old-style name
+    and the "name" removed from its metadata, which is the M1 layout. davos
+    keeps using it in place (no new folder beside it), lists, gets, prunes
+    and renames it; renaming moves it to the new-style folder.
+    """
+    home = tmp_path / "home"
+    projects = home / "projects"
+    nb = make_notebook(tmp_path / "work" / "old.ipynb")
+    legacy_name = _filepath_to_safename(str(nb))
+    r = run_script(
+        "import json, os, davos\n"
+        "davos.project = 'seed'\n"
+        "davos.smuggle('termcolor', 'pip: termcolor==2.3.0')\n"
+        "p = davos.config.project\n"
+        "meta = json.loads(p.metadata_file.read_text())\n"
+        "assert meta.pop('name') == 'seed', meta\n"
+        "p.metadata_file.write_text(json.dumps(meta))\n"
+        f"os.rename(p.project_dir, p.project_dir.with_name({legacy_name!r}))\n",
+        env={"DAVOS_HOME": str(home)},
+    )
+    assert r.returncode == 0, r.stderr
+    assert sorted(p.name for p in projects.iterdir()) == [legacy_name]
+
+    # the notebook's Project is the legacy folder: termcolor 2.3.0 is already there
+    r = run_script(
+        f"import davos\ndavos.project = {str(nb)!r}\n"
+        "m = davos.smuggle('termcolor', 'pip: termcolor==2.3.0')\nprint(m.__file__)\n"
+        "print([(p.name, p.project_dir.name) for p in davos.all_projects])\n"
+        f"print(davos.get_project({str(nb)!r}).project_dir.name)\n" + _report_code(),
+        env={"DAVOS_HOME": str(home)},
+    )
+    assert r.returncode == 0, r.stderr
+    lines = r.stdout.strip().splitlines()
+    report = json.loads(lines[-1])
+    assert report["dir"] == lines[-2] == legacy_name
+    assert lines[-4].startswith(report["env"])
+    assert (str(nb), legacy_name) in eval(lines[-3])  # noqa: S307 (our own repr output)
+    assert "name" not in report["meta"]  # davos does not rewrite the old folder
+    assert ["termcolor", "2.3.0"] in report["packages"]
+    assert "Successfully installed" not in r.stdout
+    # nothing was created beside it (the script's own, unused Project is gone at exit)
+    assert sorted(p.name for p in projects.iterdir()) == [legacy_name]
+
+    # prune keeps it while the notebook exists; renaming moves it to the new-style folder and back
+    moved = tmp_path / "work" / "moved.ipynb"
+    r = run_script(
+        "import json, davos\n"
+        "davos.prune_projects(yes=True)\n"
+        f"p = davos.get_project({str(nb)!r})\n"
+        "print(p.project_dir.is_dir())\n"
+        f"p.rename({str(moved)!r})\n"
+        "print(type(p).__name__, p.name, p.project_dir.name, json.loads(p.metadata_file.read_text())['name'])\n"
+        "print(p.installed_packages)\n"
+        f"p.rename({str(nb)!r})\n"
+        "print(p.name, p.project_dir.name, json.loads(p.metadata_file.read_text())['name'])\n"
+        "print(p.installed_packages)\n",
+        env={"DAVOS_HOME": str(home)},
+    )
+    assert r.returncode == 0, r.stderr
+    kept, after_move, packages_moved, after_back, packages_back = r.stdout.strip().splitlines()[-5:]
+    assert kept == "True"
+    assert after_move == f"AbstractProject {moved} {project_dirname(str(moved))} {moved}"
+    assert after_back == f"{nb} {project_dirname(str(nb))} {nb}"
+    assert "('termcolor', '2.3.0')" in packages_moved and "('termcolor', '2.3.0')" in packages_back
+    assert sorted(p.name for p in projects.iterdir()) == [project_dirname(str(nb))]
+
+    # once the notebook is gone, prune removes its Project
+    nb.unlink()
+    r = run_script("import davos\ndavos.prune_projects(yes=True)\n", env={"DAVOS_HOME": str(home)})
+    assert r.returncode == 0, r.stderr
+    assert list(projects.iterdir()) == []
+
+
+def test_rename_round_trips_update_folder_and_name(fresh_project, tmp_path):
+    """simple -> notebook path -> other path -> simple: folder and metadata "name" follow; packages stay."""
+    from davos.core.project import DAVOS_PROJECT_DIR, ConcreteProject, get_project
+
+    target = fresh_project.ensure_env()
+    get_installer("pip").install(["tabulate==0.9.0"], target, (), live=False)
+    simple = fresh_project.name
+    nb1 = make_notebook(tmp_path / "one" / "nb.ipynb")
+    nb2 = make_notebook(tmp_path / "two" / "nb.ipynb")
+    for new_name in (str(nb1), str(nb2), simple):
+        old_dir = fresh_project.project_dir
+        fresh_project.rename(new_name)
+        assert isinstance(fresh_project, ConcreteProject)
+        assert fresh_project.name == new_name
+        assert fresh_project.project_dir == DAVOS_PROJECT_DIR / project_dirname(new_name)
+        assert fresh_project.safe_name == project_dirname(new_name)
+        assert not old_dir.exists()
+        assert json.loads(fresh_project.metadata_file.read_text())["name"] == new_name
+        assert ("tabulate", "0.9.0") in fresh_project.installed_packages
+        assert get_project(new_name) == fresh_project
+    assert get_project(str(nb1)) is None and get_project(str(nb2)) is None
+
+
+def test_hashed_folder_of_another_name_is_an_error(tmp_path):
+    """Two names never share a folder: a folder whose metadata holds another name that maps to it is refused."""
+    from davos.core.project import DAVOS_PROJECT_DIR, Project
+
+    nb = make_notebook(tmp_path / "nb.ipynb")
+    folder = DAVOS_PROJECT_DIR / project_dirname(str(nb))
+    owner = Project(str(nb))
+    assert json.loads(owner.metadata_file.read_text()) == {"name": str(nb)}
+    try:
+        # a simple name spelled like the notebook's folder name
+        with pytest.raises(DavosProjectError, match=re.escape(str(nb))):
+            Project(folder.name)
+        # the notebook's folder holding another notebook's name (as a sha256 collision would)
+        other = str(tmp_path / "other.ipynb")
+        owner.metadata_file.write_text(json.dumps({"name": other}))
+        with pytest.raises(DavosProjectError, match=re.escape(other)):
+            Project(str(nb))
+    finally:
+        owner.remove(yes=True)
+    assert not folder.exists()
+
+
+@pytest.mark.parametrize("name", ["x" * 256, "a\0b"])
+def test_simple_name_that_is_no_folder_name_is_a_clear_error(name):
+    from davos.core.project import DAVOS_PROJECT_DIR, Project
+
+    before = sorted(DAVOS_PROJECT_DIR.iterdir())
+    with pytest.raises(DavosProjectError, match="Invalid project name"):
+        Project(name)
+    assert sorted(DAVOS_PROJECT_DIR.iterdir()) == before
+
+
+def test_unused_hashed_folder_is_listed_by_name_and_removed_at_exit(tmp_path, run_script):
+    """A new notebook Project's folder holds only its name until it is used; it is listed by that name, then removed."""
+    nb = make_notebook(tmp_path / "unused nb.ipynb")
+    home = tmp_path / "home"
+    r = run_script(
+        "import json, davos\n"
+        f"p = davos.Project({str(nb)!r})\n"
+        "print(sorted(x.name for x in p.project_dir.iterdir()), json.loads(p.metadata_file.read_text()))\n"
+        "print([q.name for q in davos.all_projects])\n",
+        env={"DAVOS_HOME": str(home)},
+    )
+    assert r.returncode == 0, r.stderr
+    contents, listing = r.stdout.strip().splitlines()[-2:]
+    assert contents == f"['davos-project.json'] {{'name': {str(nb)!r}}}"
+    assert str(nb) in listing
+    # the script's own Project and the notebook's are both unused: removed at exit
+    assert list((home / "projects").iterdir()) == []
