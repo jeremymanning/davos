@@ -1,0 +1,40 @@
+Collecting davos
+  Using cached davos-0.3.0.dev0-py3-none-any.whl
+Requirement already satisfied: packaging in /usr/local/lib/python3.13/dist-packages (from davos) (26.4)
+collected 21 items
+
+UserWarning: Failed to identify notebook path (ProjectNotebookNotFoundError: Could not find the notebook for this kernel. Tried: JPY_SESSION_NAME (not set); sessions of the Jupyter servers in /root/.local/share/jupyter/runtime (asked http://172.28.0.12:9000/: no session for kernel 18b07f51-499d-48f5-9ffc-27fc350e727d found); the Colab front-end (get_ipynb: no reply within 1 s)). Falling back to generic default project
+test_config_is_singleton PASSED                                                 
+test_deactivate_reactivate_configlevel PASSED                                   
+test_auto_rerun_disabled_colab PASSED                                           
+test_confirm_install_disabled_noninteractive SKIPPED (requires Jupyter          
+notebooks)                                                                      
+test_environment PASSED                                                         
+test_ipython_shell_is_global_obj PASSED                                         
+test_ipython_shell_is_read_only PASSED                                          
+test_ipython_shell_is_colab_shell PASSED                                        
+test_noninteractive_warns_if_confirm_install SKIPPED (requires Jupyter          
+notebooks)                                                                      
+test_noninteractive_mode_disabled_colab PASSED                                  
+test_pip_executable_exists PASSED                                               
+test_pip_executable_in_kernel_env SKIPPED (requires Jupyter notebooks)          
+test_set_pip_executable_fails_no_exist PASSED                                   
+test_set_pip_executable_fails_is_dir PASSED                                     
+test_project_setter_accepts_None PASSED                                         
+test_project_setter_rejects_AbstractProject_object PASSED                       
+test_project_setter_rejects_AbstractProject_str PASSED                          
+test_project_setter_rejects_AbstractProject_path PASSED                         
+test_smuggled_dict_initially_empty PASSED                                       
+test_smuggled_is_read_only PASSED                                               
+test_suppress_stdout FAILED                                                     
+---------------------------------------------------------------------------     
+AssertionError Traceback (most recent call last) /content/utils.py in           
+run_tests() 508 try: 509 with open(os.devnull, 'w') as devnull,                 
+redirect_stdout(devnull): --> 510 test_func() 511 except Exception as e: 512 tb 
+= format_traceback(e) /tmp/ipykernel_1844/421759721.py in test_suppress_stdout()
+14 tabulate = smuggle("tabulate", 'pip: tabulate==0.9.0') 15 tmp_stdout =       
+tmp_stdout.getvalue() ---> 16 assert ('tabulate', '0.9.0') in                   
+tmp_project.installed_packages, ( 17 tmp_project.installed_packages 18 )        
+AssertionError: []                                                              
+---------------------------------------------------------------------------     
+DAVOS-RESULTS {"test_config_is_singleton": ["PASSED", ""], "test_deactivate_reactivate_configlevel": ["PASSED", ""], "test_auto_rerun_disabled_colab": ["PASSED", ""], "test_confirm_install_disabled_noninteractive": ["SKIPPED", "requires Jupyter notebooks"], "test_environment": ["PASSED", ""], "test_ipython_shell_is_global_obj": ["PASSED", ""], "test_ipython_shell_is_read_only": ["PASSED", ""], "test_ipython_shell_is_colab_shell": ["PASSED", ""], "test_noninteractive_warns_if_confirm_install": ["SKIPPED", "requires Jupyter notebooks"], "test_noninteractive_mode_disabled_colab": ["PASSED", ""], "test_pip_executable_exists": ["PASSED", ""], "test_pip_executable_in_kernel_env": ["SKIPPED", "requires Jupyter notebooks"], "test_set_pip_executable_fails_no_exist": ["PASSED", ""], "test_set_pip_executable_fails_is_dir": ["PASSED", ""], "test_project_setter_accepts_None": ["PASSED", ""], "test_project_setter_rejects_AbstractProject_object": ["PASSED", ""], "test_project_setter_rejects_AbstractProject_str": ["PASSED", ""], "test_project_setter_rejects_AbstractProject_path": ["PASSED", ""], "test_smuggled_dict_initially_empty": ["PASSED", ""], "test_smuggled_is_read_only": ["PASSED", ""], "test_suppress_stdout": ["FAILED", "---------------------------------------------------------------------------\nAssertionError                            Traceback (most recent call last)\n/content/utils.py in run_tests()\n    508             try:\n    509                 with open(os.devnull, 'w') as devnull, redirect_stdout(devnull):\n--> 510                     test_func()\n    511             except Exception as e:\n    512                 tb = format_traceback(e)\n\n/tmp/ipykernel_1844/421759721.py in test_suppress_stdout()\n     14             tabulate = smuggle(\"tabulate\", 'pip: tabulate==0.9.0')\n     15             tmp_stdout = tmp_stdout.getvalue()\n---> 16         assert ('tabulate', '0.9.0') in tmp_project.installed_packages, (\n     17             tmp_project.installed_packages\n     18         )\n\nAssertionError: []"]}

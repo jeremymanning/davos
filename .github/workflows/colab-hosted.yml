@@ -1,0 +1,75 @@
+name: Hosted Colab
+
+# The test notebooks on a hosted Colab CPU runtime, through the Colab CLI
+# (tests/colab/hosted.py). The notebooks install davos from GitHub at the
+# commit under test, so that commit must be pushed. Never runs for pull
+# requests (the credentials stay with this repository's own runs).
+# - weekly (scheduled runs start once this file is on the default branch)
+# - by hand: `gh workflow run colab-hosted.yml --ref <branch>` (after the
+#   first run, any branch; the UI button appears once the file is on the
+#   default branch)
+# - by pushing a tag `colab-run-<anything>` (ci-tests.yml ignores those)
+# Credentials: repository secret COLAB_ADC_JSON, Application Default
+# Credentials of the dedicated Colab account; the CLI runs with --auth adc.
+
+on:
+  schedule:
+    - cron: "41 8 * * 1"
+  workflow_dispatch:
+  push:
+    tags:
+      - "colab-run-*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: colab-hosted-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  hosted-colab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      SESSION: ci-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Install the Colab CLI
+        run: |
+          uv tool install google-colab-cli==0.8.1
+          colab version
+      - name: Write the Colab credentials file
+        env:
+          COLAB_ADC_JSON: ${{ secrets.COLAB_ADC_JSON }}
+        run: |
+          if [ -z "$COLAB_ADC_JSON" ]; then
+            echo "::error title=No Colab credentials::The repository secret COLAB_ADC_JSON is empty or not set. Add the dedicated Colab account's Application Default Credentials JSON as that secret (gh secret set COLAB_ADC_JSON < adc.json) and run this workflow again."
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$COLAB_ADC_JSON" > "$RUNNER_TEMP/adc.json"
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/adc.json" >> "$GITHUB_ENV"
+      - name: Run the test notebooks on hosted Colab
+        run: >-
+          python tests/colab/hosted.py --auth adc --session "$SESSION"
+          --ref "$GITHUB_SHA" --owner "$GITHUB_REPOSITORY_OWNER"
+          tests/test_*.ipynb
+      - name: Stop the Colab session and delete the credentials file
+        if: always()
+        run: |
+          rc=0
+          if [ -f "$RUNNER_TEMP/adc.json" ]; then
+            # hosted.py stops the session itself; "not found" means it did
+            out=$(colab --auth adc stop -s "$SESSION" 2>&1) || rc=$?
+            echo "$out"
+            if [ "$rc" -ne 0 ] && grep -q "Session '$SESSION' not found" <<< "$out"; then
+              rc=0
+            fi
+          fi
+          rm -f "$RUNNER_TEMP/adc.json"
+          exit "$rc"

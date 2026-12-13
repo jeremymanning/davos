@@ -259,13 +259,13 @@ class Colab:
 
 
 def run_notebooks(
-        colab: Colab, notebooks: Sequence[Path], values: dict[str, str], log_dir: Optional[Path]
-) -> list[NotebookRun]:
-    """Prepare the (started) session, run each notebook in it; return their outcomes."""
+        colab: Colab, notebooks: Sequence[Path], values: dict[str, str], log_dir: Optional[Path],
+        runs: list[NotebookRun],
+) -> None:
+    """Prepare the (started) session and run each notebook in it, appending its outcome to `runs`."""
     colab.check("install", "-r", str(KERNEL_REQUIREMENTS))
     for sibling in sorted({nb for notebook in notebooks for nb in notebook.resolve().parent.glob("test_*.ipynb")}):
         colab.check("upload", str(sibling), f"{COLAB_WORKDIR}/{sibling.name}")
-    runs = []
     with tempfile.TemporaryDirectory(prefix="davos-hosted-") as tmp:
         for notebook in notebooks:
             print(f"\n=== {notebook.name}", flush=True)
@@ -284,7 +284,6 @@ def run_notebooks(
                 log_dir.mkdir(parents=True, exist_ok=True)
                 (log_dir / f"{notebook.stem}.out").write_text(output, encoding="utf-8")
             runs.append(judge(notebook.name, output, returncode, seconds))
-    return runs
 
 
 def report(runs: Sequence[NotebookRun]) -> str:
@@ -321,6 +320,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--log-dir", type=Path, help="save each notebook's output here")
     parser.add_argument("notebooks", nargs="+", type=Path, metavar="NOTEBOOK")
     args = parser.parse_args(argv)
+    missing = [str(nb) for nb in args.notebooks if not nb.is_file()]
+    if missing:
+        parser.error(f"no such notebook: {', '.join(missing)}")
 
     values = template_values(args.ref, args.owner)
     colab = Colab(args.session, args.auth)
@@ -329,7 +331,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     started = time.monotonic()
     try:
         colab.check("new")
-        runs = run_notebooks(colab, args.notebooks, values, args.log_dir)
+        run_notebooks(colab, args.notebooks, values, args.log_dir, runs)
+    except subprocess.CalledProcessError as e:
+        # a failed `colab new`/`install`/`upload`/`restart-kernel`: the
+        # notebooks not run count as failed (their number is short)
+        print(f"\nstopping early: {' '.join(e.cmd[1:])} exited with status {e.returncode}", file=sys.stderr)
     finally:
         stopped = colab.stop()
     print(f"\nhosted Colab: {len(runs)} of {len(args.notebooks)} notebooks in {time.monotonic() - started:.0f} s")

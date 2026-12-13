@@ -3,7 +3,9 @@ The hosted-Colab runner's reading of notebook output (tests/colab/hosted.py; Tas
 
 `hosted-output/test_regexps.out` is the real `colab exec` output of
 tests/test_regexps.ipynb on hosted Colab (the runner's first run,
-2026-12-13, davos 19807fe), saved unchanged. The other tests run
+2026-12-13, davos 19807fe), saved unchanged; `hosted-output/test_config.out`
+is that of tests/test_config.ipynb in a later run (2026-12-13, davos
+6883361), with skipped tests and one failed test. The other tests run
 `run_tests()` and the runner's script in real local kernels.
 """
 
@@ -57,6 +59,31 @@ def test_hosted_output_is_a_passed_notebook():
     table = report([run]).splitlines()
     assert table[0].split() == ["notebook", "result", "passed", "failed", "skipped", "seconds"]
     assert table[1].split() == ["test_regexps.ipynb", "ok", "38", "0", "0", "44"]
+
+
+def test_hosted_output_with_a_failed_test_is_a_failed_notebook():
+    output = (HERE / "hosted-output" / "test_config.out").read_text(encoding="utf-8")
+    results = parse_results(output)
+    assert results is not None
+    assert list(results) == _notebook_tests(TESTS_DIR / "test_config.ipynb")
+    skipped = {name: detail for name, (status, detail) in results.items() if status == "SKIPPED"}
+    assert skipped == dict.fromkeys(
+        ["test_confirm_install_disabled_noninteractive", "test_noninteractive_warns_if_confirm_install",
+         "test_pip_executable_in_kernel_env"],
+        "requires Jupyter notebooks",
+    )
+    status, detail = results["test_suppress_stdout"]
+    assert status == "FAILED"
+    assert detail.startswith("-" * 75 + "\nAssertionError")
+    assert detail.rstrip().endswith("AssertionError: []")
+    run = judge("test_config.ipynb", output, 0, 10.0)
+    assert run.failed
+    assert run.problem == ""
+    assert (run.count("PASSED"), run.count("FAILED"), run.count("SKIPPED")) == (17, 1, 3)
+    table = report([run])
+    assert table.splitlines()[1].split() == ["test_config.ipynb", "FAILED", "17", "1", "3", "10"]
+    assert "test_config.ipynb::test_suppress_stdout FAILED\n" + detail in table
+    assert "test_config.ipynb::test_pip_executable_in_kernel_env SKIPPED (requires Jupyter notebooks)" in table
 
 
 def test_output_without_results_line_is_a_failed_notebook():

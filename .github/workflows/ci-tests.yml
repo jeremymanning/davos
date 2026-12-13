@@ -2,6 +2,13 @@ name: CI Tests
 
 on:
   push:
+    # every branch, and every tag but colab-run-* (those start only the
+    # hosted-Colab workflow, colab-hosted.yml); with a tag filter alone,
+    # branch pushes would no longer run this workflow
+    branches:
+      - "**"
+    tags-ignore:
+      - "colab-run-*"
     paths-ignore:
       - "paper/**"
   pull_request:
