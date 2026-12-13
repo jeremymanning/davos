@@ -585,12 +585,14 @@ def _start_jupyter_server_once(
             proc.wait()
 
 
-def open_session(server: ServerHandle, path: str, kernel_name: str = "python3") -> str:
+def open_session(server: ServerHandle, path: str, kernel_name: str = "python3", *, name: str | None = None) -> str:
     """Open a notebook session for `path` (relative to the server root) with `POST /api/sessions`; return the kernel id.
 
-    jupyter_server sets `JPY_SESSION_NAME` in the kernel it starts.
+    The session's name is `name`, else the last part of `path`. jupyter_server
+    sets `JPY_SESSION_NAME` in the kernel it starts.
     """
-    body = {"path": path, "name": Path(path).name, "type": "notebook", "kernel": {"name": kernel_name}}
+    body = {"path": path, "name": Path(path).name if name is None else name, "type": "notebook",
+            "kernel": {"name": kernel_name}}
     session = _api(server, "POST", "api/sessions", body, timeout=120)
     return str(session["kernel"]["id"])
 

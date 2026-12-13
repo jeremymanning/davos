@@ -244,12 +244,14 @@ class NotebookFile(pytest.File):
         if notebook_type() == "colab":
             # in Colab, the browser front-end knows the notebook's name;
             # here a stand-in answers google.colab's `get_ipynb` request
+            # (with a Drive notebook's reply: an unrecorded shape, see
+            # colab/frontend.py `unrecorded_drive_metadata`)
             from colab.frontend import ColabFrontend
 
             def start_frontend(notebook: nbformat.NotebookNode) -> None:
                 assert client.km is not None
                 frontend.enter_context(
-                    ColabFrontend.for_notebook(client.km.connection_file, dict(notebook), self.path.name)
+                    ColabFrontend.drive_notebook_unrecorded(client.km.connection_file, dict(notebook), self.path.name)
                 )
 
             client.on_notebook_start = start_frontend

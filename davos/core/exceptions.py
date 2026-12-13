@@ -37,7 +37,19 @@ if TYPE_CHECKING:
 
 
 class DavosError(Exception):
-    """Base class for all `davos` library exceptions."""
+    """
+    Base class for all `davos` library exceptions.
+
+    davos explains some errors with exception notes (PEP 678), which
+    IPython < 8.14 (e.g. Colab's 7.34) leaves out of its tracebacks.
+    Where such an IPython runs, the message (`str()`) ends with the
+    notes, one per line, so the user sees them; elsewhere the traceback
+    shows them after the message, and the message doesn't repeat them.
+    The notes stay in `__notes__` either way.
+    """
+
+    def __str__(self):
+        return _with_hidden_notes(self, super().__str__())
 
 
 class DavosConfigError(DavosError):
@@ -329,14 +341,50 @@ class InstallerError(SmugglerError, CalledProcessError):
             self.show_output = show_output
 
     def __str__(self):
-        msg = super().__str__()
+        # the command's message without notes: they go last (`DavosError`)
+        msg = CalledProcessError.__str__(self)
         if self.show_output and (self.output or self.stderr):
             msg = f"{msg} See below for details."
             if self.output:
                 msg = f"{msg}\n\nstdout:\n{indent(_tail(self.output), '    ')}"
             if self.stderr:
                 msg = f"{msg}\n\nstderr:\n{indent(_tail(self.stderr), '    ')}"
-        return msg
+        return _with_hidden_notes(self, msg)
+
+
+# the first IPython whose tracebacks show exception notes (PEP 678);
+# checked: 7.34.0 and 8.13.2 show none in any `%xmode`, 8.14.0 shows them
+_NOTES_SHOWN_SINCE_IPYTHON = (8, 14)
+
+
+def _notes_hidden():
+    """
+    Whether tracebacks here leave out exception notes: davos runs in an
+    IPython shell older than 8.14. Python itself (3.11+) and newer
+    IPython shells show them.
+    """
+    ipython = sys.modules.get('IPython')
+    if ipython is None:
+        return False
+    try:
+        from davos import config
+        shell = config.ipython_shell
+    except Exception:    # pylint: disable=broad-exception-caught
+        # davos (or its config) isn't set up yet
+        return False
+    return shell is not None and tuple(ipython.version_info[:2]) < _NOTES_SHOWN_SINCE_IPYTHON
+
+
+def _with_hidden_notes(error, message):
+    """`message`, then `error`'s notes, one per line, where tracebacks leave them out."""
+    try:
+        notes = getattr(error, '__notes__', None)
+        if not isinstance(notes, (list, tuple)) or not notes or not _notes_hidden():
+            return message
+        return '\n'.join([message, *map(str, notes)])
+    except Exception:    # pylint: disable=broad-exception-caught
+        # str() of the error must work
+        return message
 
 
 #: lines of a failed command's stdout/stderr shown in an `InstallerError`

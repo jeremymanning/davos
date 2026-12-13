@@ -4,6 +4,8 @@
 __all__ = ['auto_restart_rerun', 'prompt_restart_rerun_buttons']
 
 
+import uuid
+
 from IPython.core.display import _display_mimetype
 
 
@@ -40,11 +42,15 @@ def prompt_restart_rerun_buttons(pkgs):
     """
     Colab-specific implementation of `prompt_restart_rerun_buttons`.
 
-    Issues a warning that the notebook runtime must be restarted in
-    order to use the just-smuggled version of one or more `pkgs`, and
-    displays a button the user can click to do so. Uses one of Colab's
-    existing MIME types, since it's one of the few things explicitly
-    allowed to send messages between the frontend and kernel.
+    Displays Colab's own warning that the runtime must be restarted to
+    use the new versions of `pkgs`, with its restart button. The output
+    is exactly what Colab publishes after a `!pip install` that changed
+    an imported package (`google.colab._pip.print_previous_import_warning`):
+    the `application/vnd.colab-display-data+json` MIME type with
+    `{"pip_warning": {"packages": [<name>, ...]}, "id": <hex uuid>}`.
+    Colab's own code has published only that shape (a list since 2018,
+    with an `id` since 2024); in hosted Colab (2026-12), davos's earlier
+    `packages` string without an `id` showed no button.
 
     Parameters
     ----------
@@ -54,7 +60,10 @@ def prompt_restart_rerun_buttons(pkgs):
     _display_mimetype(
         "application/vnd.colab-display-data+json",
         (
-            {'pip_warning': {'packages': ', '.join(pkgs)}},
+            {
+                'pip_warning': {'packages': sorted(pkgs)},
+                'id': uuid.uuid4().hex,
+            },
         ),
         raw=True
     )

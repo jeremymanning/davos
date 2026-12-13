@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
+import time
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -22,12 +25,16 @@ from jupyter_client.kernelspec import find_kernel_specs
 
 from davos.core.notebook_path import LOOKUP_BUDGET
 from engine.helpers import IDE_ENV_VARS, _run_cells, _started_kernel, open_session, require_or_skip, run_in_kernel, run_in_session_kernel, start_jupyter_server
+from engine.test_engine import _local_project
 from engine.test_notebook_path import _TricklingServer
 
 from .frontend import ColabFrontend
 
 HERE = Path(__file__).resolve().parent
 KERNEL = "colab"
+COLAB_MIME = "application/vnd.colab-display-data+json"
+RESTART_NOTE = "Restart the kernel, then run the cells again."
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _colab_spec_dir() -> Path:
@@ -101,16 +108,56 @@ def test_colab_name_with_space_from_server_session(tmp_path):
     assert json.loads(out) == ["my notebook 100%25.ipynb", "my notebook 100%25.ipynb"], out
 
 
-def _run_answering_colab_requests(code: str, env: dict[str, str], ipynb: dict[str, Any] | None, timeout: float = 120) -> tuple[str, list[str]]:
-    """Run `code` in a `colab` kernel while `ColabFrontend` answers its `get_ipynb` requests with `ipynb`.
+# Recorded in hosted Colab, 2026-12-13 (colab-browser-check-1.md (b)): the server session of a
+# notebook opened from GitHub. `path` is a quoted file id, not a file path; `name` is the file name.
+GITHUB_SESSION_PATH = ("fileId=https%3A%2F%2Fgithub.com%2Fjeremymanning%2Fdavos%2Fblob%2F002-m2-notebooks"
+                       "%2Ftests%2Fcolab%2Fmanual_check.ipynb")
+GITHUB_SESSION_NAME = "manual_check.ipynb"
+
+
+def test_colab_github_notebook_is_named_by_its_server_session(tmp_path):
+    """G3, the main path in real Colab (check 1: step 1 found the name in 0.00 s): a notebook opened
+    from GitHub. Its server session (recorded shape) names the Project; the front-end, which answers
+    with the recorded GitHub reply (no name), is never asked."""
+    spec_dir = _colab_spec_dir()
+    env = {"DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_PATH": str(spec_dir.parents[1])}
+    with start_jupyter_server("server", tmp_path / "root", env) as s:
+        kernel_id = open_session(s, GITHUB_SESSION_PATH, kernel_name=KERNEL, name=GITHUB_SESSION_NAME)
+        with urllib.request.urlopen(s.url + f"api/sessions?token={s.token}", timeout=10) as r:
+            (session,) = json.loads(r.read())
+        assert (session["path"], session["name"]) == (GITHUB_SESSION_PATH, GITHUB_SESSION_NAME), session
+        connection_file = str(s.runtime_dir / f"kernel-{kernel_id}.json")
+        with ColabFrontend.github_notebook(connection_file, EMPTY_NOTEBOOK) as frontend:
+            out = run_in_session_kernel(
+                s,
+                kernel_id,
+                "import os, json, time\nos.environ.pop('JPY_SESSION_NAME', None)\n"
+                "t = time.monotonic()\nimport davos\ndt = time.monotonic() - t\n"
+                "from davos.core.notebook_path import colab_notebook_name\n"
+                "print(json.dumps([davos.config.project.name, colab_notebook_name(), dt]))",
+            )
+            requests = frontend.requests
+    project, name, dt = json.loads(out)
+    assert (project, name) == (GITHUB_SESSION_NAME, GITHUB_SESSION_NAME), out
+    assert requests == [], requests
+    assert dt < 3.0, out
+
+
+def _run_answering_colab_requests(
+    code: str, env: dict[str, str], frontend_for: Callable[[str], ColabFrontend], timeout: float = 120
+) -> tuple[str, list[str]]:
+    """Run `code` in a `colab` kernel while `frontend_for(<connection file>)` answers its `get_ipynb` requests.
 
     Returns stdout and the request types the front-end saw.
     """
     with _started_kernel(KERNEL, env) as (manager, client):
-        with ColabFrontend(manager.connection_file, ipynb) as frontend:
+        with frontend_for(manager.connection_file) as frontend:
             out = _run_cells(client, [code], timeout)
         return out, frontend.requests
 
+
+# a notebook's cells and format fields (the reply builders add the metadata)
+EMPTY_NOTEBOOK: dict[str, Any] = {"cells": [], "nbformat": 4, "nbformat_minor": 0}
 
 LOOKUP_CELL = (
     "import json, time, warnings\n"
@@ -124,20 +171,22 @@ LOOKUP_CELL = (
 
 @pytest.mark.parametrize("name", ["From Frontend.ipynb", "Week 1: intro.ipynb"])
 def test_colab_name_from_frontend_get_ipynb(tmp_path, name):
-    """No server session for this kernel: the name comes from the front-end's `get_ipynb` reply (U1 shape).
+    """No server session for this kernel: the name comes from the front-end's `get_ipynb` reply
+    (a Drive notebook's reply: unrecorded, U1; see frontend.py `unrecorded_drive_metadata`).
 
     The name is the Project's name as given, whatever characters it holds
     (Colab allows ':'); other names are handled as in Jupyter (a simple name
     is a concrete Project).
     """
     _colab_spec_dir()
-    ipynb = {"metadata": {"colab": {"name": name}}, "cells": []}
     cell = LOOKUP_CELL.replace(
         "'warnings':",
         "'type': type(davos.config.project).__name__,"
         " 'simple': type(davos.Project('simple-name')).__name__, 'warnings':",
     )
-    out, requests = _run_answering_colab_requests(cell, _kernel_env(tmp_path), ipynb)
+    out, requests = _run_answering_colab_requests(
+        cell, _kernel_env(tmp_path), lambda cf: ColabFrontend.drive_notebook_unrecorded(cf, EMPTY_NOTEBOOK, name)
+    )
     res = json.loads(out)
     assert requests == ["get_ipynb"], requests
     assert (res["project"], res["type"], res["simple"]) == (name, "ConcreteProject", "ConcreteProject"), res
@@ -177,8 +226,129 @@ def test_colab_conflict_shows_restart_button_and_note(tmp_path):  # Task 6 revie
     assert res["elapsed"] < 10, res
     buttons = [d["application/vnd.colab-display-data+json"] for d in displays
                if "application/vnd.colab-display-data+json" in d]
-    assert buttons == [{"pip_warning": {"packages": "termcolor"}}], displays
+    # Colab's own shape (google.colab._pip): a list of packages and an id
+    assert [b["pip_warning"] for b in buttons] == [{"packages": ["termcolor"]}], displays
+    assert [sorted(b) for b in buttons] == [["id", "pip_warning"]], displays
+    assert re.fullmatch(r"[0-9a-f]{32}", buttons[0]["id"]), displays
     assert not list((tmp_path / "projects").rglob(".davos-restart*.json"))
+
+
+def _execute(client: Any, code: str, timeout: float = 300) -> dict[str, Any]:
+    """Run one cell; its stdout, `display_data` contents and `error` content (None if it didn't raise)."""
+    msg_id = client.execute(code)
+    stdout: list[str] = []
+    displays: list[dict[str, Any]] = []
+    error = None
+    deadline = time.monotonic() + timeout
+    while True:
+        msg = client.get_iopub_msg(timeout=max(deadline - time.monotonic(), 0.01))
+        if msg["parent_header"].get("msg_id") != msg_id:
+            continue
+        kind, content = msg["msg_type"], msg["content"]
+        if kind == "stream" and content["name"] == "stdout":
+            stdout.append(content["text"])
+        elif kind == "display_data":
+            displays.append(content)
+        elif kind == "error":
+            error = content
+        elif kind == "status" and content["execution_state"] == "idle":
+            return {"stdout": "".join(stdout), "displays": displays, "error": error}
+
+
+def _colab_outputs(displays: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [d for d in displays if COLAB_MIME in d["data"]]
+
+
+def _rendered(error: dict[str, Any]) -> str:
+    """An `error` message's traceback as the front-end shows it (ANSI colors removed)."""
+    return _ANSI.sub("", "\n".join(error["traceback"]))
+
+
+def test_colab_restart_button_is_colabs_own_pip_warning(tmp_path):
+    """G1 (real Colab showed no button): davos's restart button is the output Colab's own pip-install
+    warning publishes (google.colab._pip.print_previous_import_warning, run in the same kernel), which
+    Colab's front-end shows as a warning with a restart button."""
+    _colab_spec_dir()
+    env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
+    with _started_kernel(KERNEL, env) as (_, client):
+        _run_cells(client, ["import davos", "smuggle termcolor  # pip: termcolor==2.4.0"], 300)
+        colab = _execute(
+            client,
+            "from google.colab import _pip\n"
+            "_pip.print_previous_import_warning('Successfully installed termcolor-2.4.0')",
+        )
+        smuggled = _execute(client, "smuggle termcolor  # pip: termcolor==2.3.0")
+    assert colab["error"] is None, colab
+    (reference,) = _colab_outputs(colab["displays"])
+    (button,) = _colab_outputs(smuggled["displays"])
+    # Colab's own output, as its front-end gets it
+    assert reference["data"][COLAB_MIME]["pip_warning"] == {"packages": ["termcolor"]}, reference
+    assert sorted(button["data"]) == sorted(reference["data"]), (button, reference)
+    assert button["metadata"] == reference["metadata"], (button, reference)
+    ours, theirs = button["data"][COLAB_MIME], reference["data"][COLAB_MIME]
+    assert sorted(ours) == sorted(theirs) == ["id", "pip_warning"], (ours, theirs)
+    assert ours["pip_warning"] == theirs["pip_warning"], (ours, theirs)
+    assert re.fullmatch(r"[0-9a-f]{32}", ours["id"]) and ours["id"] != theirs["id"], (ours, theirs)
+    # the conflict error still reaches the user, after the button
+    assert smuggled["error"] is not None and smuggled["error"]["ename"] == "ImportedPackageConflictError", smuggled
+
+
+def _kernel_ipython(client: Any) -> tuple[int, int]:
+    out = _run_cells(client, ["import IPython; print(*IPython.version_info[:2])"], 60)
+    major, minor = out.split()
+    return int(major), int(minor)
+
+
+@pytest.mark.parametrize("kernel", [KERNEL, "python3"])
+def test_conflict_traceback_shows_the_restart_note_once(tmp_path, kernel):
+    """G2: the restart note is in the traceback the user sees, exactly once: in the Colab-like kernel
+    (IPython 7.34, which doesn't render exception notes) and in a kernel whose IPython does."""
+    if kernel == KERNEL:
+        _colab_spec_dir()
+    env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
+    with _started_kernel(kernel, env) as (_, client):
+        ipython = _kernel_ipython(client)
+        _run_cells(client, ["import davos", "smuggle termcolor  # pip: termcolor==2.4.0"], 300)
+        res = _execute(client, "smuggle termcolor  # pip: termcolor==2.3.0")
+        notes = _run_cells(client, ["import sys; print(repr(sys.last_value.__notes__))"], 60)
+    if kernel == KERNEL:
+        assert ipython == (7, 34), ipython
+    assert res["error"] is not None, res
+    shown = _rendered(res["error"])
+    assert ("ImportedPackageConflictError: termcolor 2.4.0 is already imported; smuggling termcolor would change "
+            "it to 2.3.0.") in shown, shown
+    assert shown.count(RESTART_NOTE) == 1, shown
+    # the note stays an exception note in every environment
+    assert notes.strip() == repr([RESTART_NOTE]), notes
+
+
+def test_colab_traceback_shows_the_pins_note(tmp_path):
+    """G2: the note on the pins davos gave uv (engine._note_pins) is in the traceback a Colab user sees.
+
+    A real resolution failure: a local package needs a packaging other than the
+    one the kernel imported (davos imports packaging), which davos pins.
+    """
+    from davos.core.installers.uv import find_uv
+
+    _colab_spec_dir()
+    if find_uv() is None:
+        require_or_skip("uv", "the Colab-like uv pins-note test cannot run")
+    env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
+    with _started_kernel(KERNEL, env) as (_, client):
+        version = _run_cells(client, ["import davos, packaging; print(packaging.__version__)"], 120).strip()
+        src = _local_project(tmp_path, "davos_needs_other_packaging")
+        pyproject = src / "pyproject.toml"
+        pyproject.write_text(pyproject.read_text().replace(
+            'version = "0.1"\n', f'version = "0.1"\ndependencies = ["packaging!={version}"]\n'
+        ))
+        res = _execute(client, f"smuggle davos_needs_other_packaging  # uv: {src}")
+    assert res["error"] is not None and res["error"]["ename"] == "InstallerError", res
+    note = (f"davos asked uv to keep packaging=={version}: already imported, at that version, from the "
+            "environment running this code (which uv does not see).")
+    shown = _rendered(res["error"])
+    assert shown.count(note) == 1, shown
+    # after uv's output, which the message ends with
+    assert "No solution found" in shown and shown.rstrip().endswith(note), shown
 
 
 def _manual_check_cells() -> tuple[str, list[str], list[str]]:
@@ -247,9 +417,12 @@ def test_colab_jupyter_only_options_accept_false(tmp_path):
 
 
 def test_colab_frontend_reply_without_name_falls_back(tmp_path):
-    """A `get_ipynb` reply without the name's key path: the fallback Project, one warning, nothing raised."""
+    """G3: the `get_ipynb` reply recorded for a notebook opened from GitHub has no name (no
+    `metadata.colab.name`): step 2 falls through to the fallback Project, one warning, nothing raised."""
     _colab_spec_dir()
-    out, requests = _run_answering_colab_requests(LOOKUP_CELL, _kernel_env(tmp_path), {"metadata": {}, "cells": []})
+    out, requests = _run_answering_colab_requests(
+        LOOKUP_CELL, _kernel_env(tmp_path), lambda cf: ColabFrontend.github_notebook(cf, EMPTY_NOTEBOOK)
+    )
     res = json.loads(out)
     assert requests == ["get_ipynb"], requests
     assert res["project"] == "davos-fallback", res
@@ -261,7 +434,7 @@ def test_colab_frontend_reply_without_name_falls_back(tmp_path):
 def test_colab_frontend_reply_without_data_is_named_as_such(tmp_path):
     """A `get_ipynb` reply without a `data` field (blocking_request returns None at once) isn't called "no reply"."""
     _colab_spec_dir()
-    out, requests = _run_answering_colab_requests(LOOKUP_CELL, _kernel_env(tmp_path), None)
+    out, requests = _run_answering_colab_requests(LOOKUP_CELL, _kernel_env(tmp_path), ColabFrontend.without_data)
     res = json.loads(out)
     assert requests == ["get_ipynb"], requests
     assert res["project"] == "davos-fallback", res

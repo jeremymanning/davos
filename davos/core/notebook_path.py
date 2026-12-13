@@ -519,8 +519,11 @@ def _colab_name_from_frontend(timeout, tried=None):
     (Colab) The notebook name from Colab's front-end, or `None`.
 
     Asks with `google.colab._message.blocking_request('get_ipynb')`
-    and reads `reply['ipynb']['metadata']['colab']['name']` (the shape
-    of the reply with a browser front-end is unconfirmed: U1). Without
+    and reads `reply['ipynb']['metadata']['colab']['name']`. A notebook
+    opened from GitHub has no name there (its reply's metadata, recorded
+    in hosted Colab, is only `colab.provenance` and `kernelspec`), so
+    for one this returns `None`: its name comes from the server session
+    (step 1). Whether a Drive notebook's reply has it is unconfirmed (U1). Without
     a front-end (e.g. `colab run`), the request gets no reply and
     returns `None` after `timeout` seconds. When the request is made and
     gives no name, what happened is appended to `tried` (a list); when

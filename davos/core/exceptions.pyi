@@ -23,7 +23,8 @@ __all__ = [
 
 OUTPUT_TAIL_LINES: Final[int]
 
-class DavosError(Exception): ...
+class DavosError(Exception):
+    def __str__(self) -> str: ...
 
 class DavosConfigError(DavosError):
     field: str
