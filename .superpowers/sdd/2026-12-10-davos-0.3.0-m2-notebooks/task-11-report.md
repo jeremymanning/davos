@@ -5,3 +5,4 @@ Drift (all fixed, none allowlisted): stubs for davos/__init__ (re-exports, Confi
 Gate: pytest 678 passed, 27 skipped (no colab-kernel/chromium locally; earlier tasks' 700/5 used them); mypy Success; pylint 0; stubtest Success; actionlint OK; system pip freeze identical.
 Files: 11 stubs + davos/core/transform.pyi, davos/core/parsers.py, .github/workflows/ci-tests.yml, stubtest-allowlist.txt, notes/2026-12-10-m2-progress.md.
 CI run 49051257493 failed on lint (DotDict positional-only, fixed) and a port-race flake in tests/engine/helpers.py (retry added); rerun below.
+CI rerun: run 49055057585 (76dd115) green, 27/27.
