@@ -84,6 +84,7 @@ import site
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import warnings
 from importlib.metadata import PackageNotFoundError, distributions, version
 from os.path import expandvars
@@ -224,6 +225,41 @@ def _atomic_write(path, text):
         raise
 
 
+def _create_name_metadata(metadata_file, name):
+    """
+    Create name-only metadata (`{"name": name}`) at `metadata_file`, never replacing a file.
+
+    The text goes to a temporary file that is then hard-linked into
+    place (fails if anything is there), so another process's metadata
+    is never overwritten and no reader sees a partial file. Where hard
+    links aren't supported, the file is created with `O_EXCL`.
+
+    Raises
+    ------
+    FileExistsError
+        If `metadata_file` exists (it is left as it is).
+    """
+    text = json.dumps({'name': name}, indent=2) + '\n'
+    fd, tmp_name = tempfile.mkstemp(
+        dir=metadata_file.parent, prefix=f'.{metadata_file.name}.', suffix='.tmp'
+    )
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as tmp_file:
+            tmp_file.write(text)
+        try:
+            os.link(tmp_name, metadata_file)
+        except FileExistsError:
+            raise
+        except OSError:
+            # no hard links on this file system
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+            with os.fdopen(os.open(metadata_file, flags, 0o644), 'w', encoding='utf-8') as f:
+                f.write(text)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+
+
 @contextlib.contextmanager
 def _exclusive_lock(lock_path):
     """
@@ -306,10 +342,18 @@ def _remove_dir_if_empty(dirpath):
     """
     if dirpath.is_symlink() or not dirpath.is_dir() or not _dir_is_unused(dirpath):
         return
+    name = _metadata_name(dirpath)
     with contextlib.suppress(OSError):
         dirpath.joinpath('.DS_Store').unlink(missing_ok=True)
         dirpath.joinpath(METADATA_FILENAME).unlink(missing_ok=True)
-        dirpath.rmdir()
+        try:
+            dirpath.rmdir()
+        except OSError:
+            # another process put something there meanwhile: the
+            # directory keeps its name (unless that process wrote one)
+            if name is not None:
+                with contextlib.suppress(OSError):
+                    _create_name_metadata(dirpath.joinpath(METADATA_FILENAME), name)
 
 
 def _conda_creator():
@@ -466,8 +510,18 @@ class Project(metaclass=ProjectChecker):
          """
         # not set if `__init__` raised
         project_dir = self.__dict__.get('project_dir')
-        if project_dir is not None:
-            _remove_dir_if_empty(project_dir)
+        if project_dir is None:
+            return
+        try:
+            current = config.project
+        except Exception:    # pylint: disable=broad-exception-caught
+            # e.g. at interpreter shutdown; the atexit hook cleans up
+            return
+        if current is not None and current is not self and current.project_dir == project_dir:
+            # another object for the active Project (e.g. from
+            # `davos.all_projects`): its directory stays
+            return
+        _remove_dir_if_empty(project_dir)
 
     def __eq__(self, other):
         return type(self) is type(other) and self.name == other.name
@@ -512,7 +566,9 @@ class Project(metaclass=ProjectChecker):
                 not self.metadata_file.exists()
         ):
             _check_project_location(self.project_dir, self.safe_name)
-            self._write_metadata({'name': self.name})
+            # never replaces metadata another process just wrote
+            with contextlib.suppress(FileExistsError):
+                _create_name_metadata(self.metadata_file, self.name)
 
     @property
     def kind(self):
@@ -729,9 +785,12 @@ class Project(metaclass=ProjectChecker):
             ))
         if not self.metadata_file.exists():
             # the directory is identified by its name from the start, also
-            # if creating the environment is interrupted
+            # if creating the environment is interrupted; never replaces
+            # metadata another process just wrote
             try:
-                self._write_metadata({'name': self.name})
+                _create_name_metadata(self.metadata_file, self.name)
+            except FileExistsError:
+                pass
             except OSError as e:
                 raise ProjectEnvironmentError(
                     f"can't write {self.metadata_file} ({type(e).__name__}: {e})"
@@ -1149,9 +1208,15 @@ class Project(metaclass=ProjectChecker):
         new_project_dir = DAVOS_PROJECT_DIR.joinpath(new_safe_name)
         _check_project_location(self.project_dir, self.safe_name)
         _check_project_location(new_project_dir, new_safe_name)
-        _check_folder_owner(new_project_name, new_safe_name)
+        _check_folder_owner(new_project_name, new_safe_name, own_folder=self.safe_name)
         moving = new_project_dir != self.project_dir
-        if moving and new_project_dir.is_dir() and not _dir_is_unused(new_project_dir):
+        # only a new spelling of this Project's own directory (e.g. "Foo"
+        # -> "foo" on a case-insensitive file system): rename it in place
+        respelling = moving and _dir_entry(DAVOS_PROJECT_DIR, new_safe_name) == self.safe_name
+        if (
+                moving and not respelling and
+                new_project_dir.is_dir() and not _dir_is_unused(new_project_dir)
+        ):
             # new project dir exists and is in use
             raise DavosProjectError(
                f"a Project named {new_project_name!r} already exists and "
@@ -1163,8 +1228,9 @@ class Project(metaclass=ProjectChecker):
         self.deactivate()
         try:
             if moving:
-                # an unused directory there (only a name) makes way
-                _remove_dir_if_empty(new_project_dir)
+                if not respelling:
+                    # an unused directory there (only a name) makes way
+                    _remove_dir_if_empty(new_project_dir)
                 # rename the project directory
                 self.project_dir.rename(new_project_dir)
             try:
@@ -1398,21 +1464,71 @@ def project_dirname(name):
     return f'{stem}-{digest[:_DIGEST_HEX_CHARS]}'
 
 
+def _fold(text):
+    """`text` as file systems that ignore letter case and Unicode normalization compare it."""
+    return unicodedata.normalize('NFC', text).casefold()
+
+
+def _dir_entry(parent, name):
+    """
+    The entry of the directory `parent` that the name `name` opens.
+
+    `name` itself if `parent` lists it. On a file system that ignores
+    letter case or Unicode normalization (e.g. APFS and HFS+, macOS's
+    default), another spelling can open an entry: then the one entry
+    that matches it that way. `None` if nothing (or nothing
+    identifiable) is there.
+    """
+    try:
+        entries = os.listdir(parent)
+    except (OSError, ValueError):
+        return None
+    if name in entries:
+        return name
+    matches = [entry for entry in entries if _fold(entry) == _fold(name)]
+    if len(matches) == 1 and os.path.lexists(os.path.join(parent, name)):
+        return matches[0]
+    return None
+
+
+def _on_disk_spelling(path):
+    """
+    The existing absolute `path`, each part spelled as its directory lists it.
+
+    On a file system that ignores letter case or Unicode normalization,
+    `/a/Nb.ipynb` and `/A/nb.ipynb` (or NFC and NFD spellings of `Ü`)
+    open the same file; this gives the one spelling stored on disk. A
+    part is changed only when exactly one entry matches it, so on a file
+    system that tells names apart (where an existing path's parts are
+    always listed as given) nothing changes, and distinct files stay
+    distinct.
+    """
+    spelled = Path(path.parts[0])
+    for part in path.parts[1:]:
+        spelled = spelled.joinpath(_dir_entry(spelled, part) or part)
+    return spelled if spelled.exists() else path
+
+
 def _legacy_dir_of(name):
     """
     The directory an earlier davos version made for the notebook/script `name`, if it is there.
 
     Those directories are named for the whole path (`_filepath_to_safename`)
     and have no name in their metadata. A directory of that name whose
-    metadata names another Project is not this one's.
+    metadata names another Project is not this one's. A Colab notebook's
+    directory of davos 0.2 (`Untitled0` for `Untitled0.ipynb`) is not
+    looked for: it can't be told from a simple-named Project "Untitled0"
+    (0.2 wrote no metadata), and it is still listed under that name.
     """
     if PATHSEP not in name:
         return None
-    legacy = _filepath_to_safename(name)
+    # as listed on disk: the earlier version may have spelled the path
+    # in another letter case than the file's (case-insensitive systems)
+    legacy = _dir_entry(DAVOS_PROJECT_DIR, _filepath_to_safename(name))
+    if legacy is None:
+        return None
     legacy_dir = DAVOS_PROJECT_DIR.joinpath(legacy)
     try:
-        # over the file-name limit, a path can't exist (and checking it
-        # can raise on some Python versions)
         if not legacy_dir.is_dir():
             return None
     except (OSError, ValueError):
@@ -1446,7 +1562,7 @@ def _owns(name, folder):
     )
 
 
-def _check_folder_owner(name, folder):
+def _check_folder_owner(name, folder, own_folder=None):
     """
     Refuse a directory that belongs to a Project with another name.
 
@@ -1456,6 +1572,11 @@ def _check_folder_owner(name, folder):
     metadata is a Project that this directory is made for (a simple name
     spelled like a notebook Project's directory); a name copied there
     with the directory's contents does not make it another Project's.
+    On a file system that ignores letter case or Unicode normalization,
+    a name whose directory opens another spelling's directory ("foo"
+    opening "Foo"), or a directory holding such a spelling of the name,
+    is refused too. `own_folder` (`Project.rename()`) is the renamed
+    Project's directory, which a new spelling of its name may open.
 
     Raises
     ------
@@ -1463,9 +1584,29 @@ def _check_folder_owner(name, folder):
         If the directory belongs to another Project.
     """
     project_dir = DAVOS_PROJECT_DIR.joinpath(folder)
+    entry = _dir_entry(DAVOS_PROJECT_DIR, folder)
+    if entry is not None and entry != folder:
+        if entry == own_folder:
+            return
+        other = _metadata_name(DAVOS_PROJECT_DIR.joinpath(entry)) or entry
+        raise DavosProjectError(
+            f"Project {name!r} would use the directory "
+            f"{DAVOS_PROJECT_DIR.joinpath(entry)} of Project {other!r}: this "
+            "file system does not tell their names apart (letter case or "
+            "Unicode normalization), and davos never lets two projects share "
+            f"an environment. Use the name {other!r} for that project, or "
+            "another name."
+        )
     owner = _metadata_name(project_dir)
     if owner is None or owner == name:
         return
+    if _fold(owner) == _fold(name):
+        raise DavosProjectError(
+            f"The directory {project_dir} for Project {name!r} belongs to "
+            f"Project {owner!r} (named in its {METADATA_FILENAME}), another "
+            "spelling of the name; davos never lets two projects share an "
+            f"environment. Use the name {owner!r}, or another name."
+        )
     hashed = folder != name and folder == project_dirname(name)
     if hashed or _owns(owner, folder):
         raise DavosProjectError(
@@ -1660,7 +1801,10 @@ def _get_project_name_type(project_name):
                 "in '.ipynb' must point to Jupyter notebook files. "
                 f"'{nb_path}' is a directory."
             )
-        if not nb_path.is_file():
+        if nb_path.is_file():
+            # one Project per file, however its path is spelled
+            nb_path = _on_disk_spelling(nb_path)
+        else:
             project_type = AbstractProject
         project_name = str(nb_path)
     elif project_name.endswith('.py') and (
@@ -1682,7 +1826,9 @@ def _get_project_name_type(project_name):
                 f" in '.py' must point to Python script files. '{script_path}'"
                 " is a directory."
             )
-        if not script_path.is_file():
+        if script_path.is_file():
+            script_path = _on_disk_spelling(script_path)
+        else:
             project_type = AbstractProject
         project_name = str(script_path)
     elif PATHSEP in project_name or project_name in ('.', '..'):
@@ -1708,7 +1854,9 @@ def _get_project_name_type(project_name):
         # manually fixed. Instead, just make it an AbstractProject and
         # let the user rename or delete it via the davos interface.
         nb_path = Path(_safename_to_filepath(project_name))
-        if not nb_path.is_file():
+        if nb_path.is_file() and nb_path.is_absolute():
+            nb_path = _on_disk_spelling(nb_path)
+        elif not nb_path.is_file():
             project_type = AbstractProject
         project_name = str(nb_path)
 

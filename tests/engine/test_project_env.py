@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import shutil
 import site
 import subprocess
 import sys
+import unicodedata
 from importlib import metadata
 from pathlib import Path
 from uuid import uuid4
@@ -775,7 +777,7 @@ def test_legacy_folder_keeps_serving_its_notebook(tmp_path, run_script):
     report = json.loads(lines[-1])
     assert report["dir"] == lines[-2] == legacy_name
     assert lines[-4].startswith(report["env"])
-    assert (str(nb), legacy_name) in eval(lines[-3])  # noqa: S307 (our own repr output)
+    assert (str(nb), legacy_name) in ast.literal_eval(lines[-3])
     assert "name" not in report["meta"]  # davos does not rewrite the old folder
     assert ["termcolor", "2.3.0"] in report["packages"]
     assert "Successfully installed" not in r.stdout
@@ -884,3 +886,215 @@ def test_unused_hashed_folder_is_listed_by_name_and_removed_at_exit(tmp_path, ru
     assert str(nb) in listing
     # the script's own Project and the notebook's are both unused: removed at exit
     assert list((home / "projects").iterdir()) == []
+
+
+# ----------------------------------------------------------------------
+# Task 10 fix round 1: spellings, legacy + new folders, races, rollback
+# ----------------------------------------------------------------------
+def _ignores_case(directory: Path) -> bool:
+    """Whether the file system of `directory` opens `x` under the name `X` (APFS/HFS+ default)."""
+    probe = directory / f"case-probe-{uuid4().hex}"
+    probe.write_text("")
+    try:
+        return Path(str(probe).upper().replace(str(directory).upper(), str(directory))).exists()
+    finally:
+        probe.unlink()
+
+
+def test_case_variant_names_never_share_a_folder(fresh_project, tmp_path):
+    """Names a case-insensitive file system can't tell apart never share an environment.
+
+    "M1Case-<id>" and "m1case-<id>" open one directory on macOS's default
+    file system: the second is refused, naming both; a simple name spelled
+    like a hashed folder in other case is refused too. A Project can still
+    change the case of its own name. On a case-sensitive file system the
+    names get two directories.
+    """
+    from davos.core.project import DAVOS_PROJECT_DIR, Project
+
+    target = fresh_project.ensure_env()
+    get_installer("pip").install(["tabulate==0.9.0"], target, (), live=False)
+    upper = fresh_project.name.replace("m1-", "M1Case-")
+    fresh_project.rename(upper)
+    lower = upper.lower()
+    nb = make_notebook(tmp_path / "nb.ipynb")
+    owner = Project(str(nb))
+    if _ignores_case(DAVOS_PROJECT_DIR):
+        with pytest.raises(DavosProjectError, match=rf"Project '{lower}' would use the directory .*{upper}.* of Project '{upper}'"):
+            Project(lower)
+        with pytest.raises(DavosProjectError, match=re.escape(str(nb))):
+            Project(owner.safe_name.upper())
+        assert lower not in os.listdir(DAVOS_PROJECT_DIR)
+        # its own Project may change the case of its name: the directory is renamed in place
+        fresh_project.rename(lower)
+        assert fresh_project.project_dir.name == lower
+        assert lower in os.listdir(DAVOS_PROJECT_DIR) and upper not in os.listdir(DAVOS_PROJECT_DIR)
+        assert json.loads(fresh_project.metadata_file.read_text())["name"] == lower
+        assert ("tabulate", "0.9.0") in fresh_project.installed_packages
+    else:
+        other = Project(lower)
+        try:
+            assert {upper, lower} <= set(os.listdir(DAVOS_PROJECT_DIR))
+            assert other.installed_packages == []
+        finally:
+            other.remove(yes=True)
+    owner.remove(yes=True)
+
+
+def test_one_project_per_file_however_its_path_is_spelled(tmp_path):
+    """A notebook path is read as its on-disk spelling, so one file gets one Project.
+
+    On macOS (case- and normalization-insensitive) `Dir/Übung.ipynb` (NFC)
+    is also opened as `dir/Übung.ipynb` (NFD) and `DIR/...`: all are one
+    Project, named and hashed by the spelling stored on disk. On a file
+    system that tells the names apart, they are different files and stay
+    different Projects. A path that doesn't exist is kept as given.
+    """
+    from davos.core.project import ConcreteProject, Project
+
+    nfc, nfd = unicodedata.normalize("NFC", "Übung.ipynb"), unicodedata.normalize("NFD", "Übung.ipynb")
+    assert nfc != nfd
+    stored = make_notebook(tmp_path / "Dir" / nfc)
+    variants = [tmp_path / "Dir" / nfd, tmp_path / "dir" / nfc, tmp_path / "DIR" / nfd]
+    if all(v.exists() for v in variants):
+        for variant in variants:
+            p = Project(str(variant))
+            assert isinstance(p, ConcreteProject)
+            assert p.name == str(stored), (variant, p.name)
+            assert p.project_dir.name == project_dirname(str(stored))
+    else:
+        for variant in variants:
+            make_notebook(variant)
+        projects = [Project(str(v)) for v in [stored, *variants]]
+        assert [p.name for p in projects] == [str(v) for v in [stored, *variants]]
+        assert len({p.project_dir for p in projects}) == 4
+    missing = str(tmp_path / "dir" / "Missing.ipynb")
+    assert Project(missing).name == missing
+
+
+def test_legacy_and_new_folder_for_one_notebook(tmp_path, run_script):
+    """0.3 -> 0.2 -> 0.3: a notebook has a new-style folder and then an old-style one.
+
+    The old-style (legacy) folder is used; the new-style one is skipped in
+    the listing with a warning naming it; prune deletes neither.
+    """
+    home = tmp_path / "home"
+    projects = home / "projects"
+    nb = make_notebook(tmp_path / "work" / "both.ipynb")
+    legacy_name, hashed_name = _filepath_to_safename(str(nb)), project_dirname(str(nb))
+    r = run_script(
+        "import json, os, davos\n"
+        f"davos.project = {str(nb)!r}\n"
+        "davos.smuggle('termcolor', 'pip: termcolor==2.4.0')\n",
+        env={"DAVOS_HOME": str(home)},
+    )
+    assert r.returncode == 0, r.stderr
+    r = run_script(
+        "import json, os, davos\n"
+        "davos.project = 'seed'\n"
+        "davos.smuggle('termcolor', 'pip: termcolor==2.3.0')\n"
+        "p = davos.config.project\n"
+        "meta = json.loads(p.metadata_file.read_text())\n"
+        "del meta['name']\n"
+        "p.metadata_file.write_text(json.dumps(meta))\n"
+        f"os.rename(p.project_dir, p.project_dir.with_name({legacy_name!r}))\n",
+        env={"DAVOS_HOME": str(home)},
+    )
+    assert r.returncode == 0, r.stderr
+    assert sorted(p.name for p in projects.iterdir()) == sorted([legacy_name, hashed_name])
+    r = run_script(
+        "import json, warnings, davos\n"
+        "with warnings.catch_warnings(record=True) as caught:\n"
+        "    warnings.simplefilter('always')\n"
+        "    listing = [(p.name, p.project_dir.name) for p in davos.all_projects]\n"
+        "    davos.prune_projects(yes=True)\n"
+        f"used = davos.get_project({str(nb)!r})\n"
+        "print(json.dumps({'listing': listing, 'used': used.project_dir.name, 'packages': used.installed_packages,\n"
+        "                  'warnings': [str(w.message) for w in caught]}))\n",
+        env={"DAVOS_HOME": str(home)},
+    )
+    assert r.returncode == 0, r.stderr
+    report = json.loads(r.stdout.strip().splitlines()[-1])
+    assert [str(nb), legacy_name] in report["listing"]
+    assert report["used"] == legacy_name
+    assert ["termcolor", "2.3.0"] in report["packages"]
+    assert any(w.startswith(f"Skipping {projects / hashed_name}") for w in report["warnings"]), report["warnings"]
+    assert sorted(p.name for p in projects.iterdir()) == sorted([legacy_name, hashed_name])
+    assert list((projects / hashed_name / "env").rglob("termcolor-2.4.0.dist-info"))
+
+
+def test_name_metadata_never_replaces_existing_metadata(fresh_project, tmp_path):
+    """Name-only metadata is created exclusively: existing (e.g. complete) metadata is never replaced."""
+    from davos.core.project import Project, _create_name_metadata
+
+    fresh_project.ensure_env()
+    full = fresh_project.metadata_file.read_text()
+    with pytest.raises(FileExistsError):
+        _create_name_metadata(fresh_project.metadata_file, "someone else")
+    assert fresh_project.metadata_file.read_text() == full
+    assert sorted(p.name for p in fresh_project.project_dir.iterdir()) == [
+        ".davos-project.lock", "davos-project.json", "env"
+    ]
+    nb = make_notebook(tmp_path / "nb.ipynb")
+    p = Project(str(nb))
+    assert json.loads(p.metadata_file.read_text()) == {"name": str(nb)}
+    p.metadata_file.write_text(full.replace(f'"name": "{fresh_project.name}"', f'"name": "{nb}"'))
+    p._claim_dir()  # noqa: SLF001 (the folder exists with metadata: left alone)
+    assert json.loads(p.metadata_file.read_text())["kind"] == KIND
+    p.metadata_file.unlink()
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permissions, not root")
+def test_rename_rolls_back_when_the_name_cant_be_written(fresh_project):
+    """A real failure after the move (the folder is read-only): the folder moves back, the Project stays active."""
+    from davos import config
+    from davos.core.project import DAVOS_PROJECT_DIR
+
+    old = config.project
+    target = fresh_project.ensure_env()
+    get_installer("pip").install(["tabulate==0.9.0"], target, (), live=False)
+    name, folder, sp = fresh_project.name, fresh_project.project_dir, str(fresh_project.site_packages_dir)
+    try:
+        config.project = fresh_project
+        folder.chmod(0o555)
+        with pytest.raises(PermissionError):
+            fresh_project.rename(f"{name}-renamed")
+        assert fresh_project.name == name and fresh_project.project_dir == folder and folder.is_dir()
+        assert not (DAVOS_PROJECT_DIR / f"{name}-renamed").exists()
+        assert json.loads(fresh_project.metadata_file.read_text())["name"] == name
+        assert sys.path[0] == sp
+        # the move itself fails (the projects directory is read-only): also rolled back
+        folder.chmod(0o755)
+        DAVOS_PROJECT_DIR.chmod(0o555)
+        with pytest.raises(PermissionError):
+            fresh_project.rename(f"{name}-renamed")
+        assert fresh_project.project_dir == folder and folder.is_dir() and sys.path[0] == sp
+        assert ("tabulate", "0.9.0") in fresh_project.installed_packages
+    finally:
+        DAVOS_PROJECT_DIR.chmod(0o755)
+        folder.chmod(0o755)
+        config.project = old
+
+
+def test_removing_the_current_notebook_project_keeps_its_name(tmp_path):
+    """`remove()` of the active notebook Project leaves its folder with only its name, so it is still listed."""
+    import davos
+    from davos import config
+    from davos.core.project import Project
+
+    nb = make_notebook(tmp_path / "current.ipynb")
+    old = config.project
+    p = Project(str(nb))
+    try:
+        config.project = p
+        p.ensure_env()
+        p.remove(yes=True)
+        assert sorted(x.name for x in p.project_dir.iterdir()) == ["davos-project.json"]
+        assert json.loads(p.metadata_file.read_text()) == {"name": str(nb)}
+        assert p in davos.all_projects
+        # the listing's other object for this Project leaves its directory alone
+        assert p.project_dir.is_dir()
+    finally:
+        config.project = old
+        if p.project_dir.exists():
+            p.remove(yes=True)
