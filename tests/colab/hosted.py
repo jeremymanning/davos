@@ -19,6 +19,18 @@ and `$PYTHON_VERSION$`/`$IPYTHON_VERSION$` = Colab's published runtime
 then download `tests/utils.py` and install davos from
 `github.com/OWNER/davos` at SHA, so SHA must be pushed first.
 
+The session gets the test environment the local and Colab-like runs
+have (tests/conftest.py, the `colab-like` CI job): before the first
+notebook, `tests/kernel-requirements.txt` is installed on the VM
+(`colab install -r`) and every `test_*.ipynb` beside the given notebooks
+is uploaded to the kernel's working directory (/content), as the
+notebooks sit in the working directory of a local run; the kernel gets
+`DAVOS_TEST_KERNEL_PYTHON` (its own interpreter) and `GITHUB_WORKSPACE`
+(/content); and each notebook gets its own `DAVOS_HOME`. A CLI session
+has no browser front-end, so every notebook's Project is the fallback
+Project (E9); with one davos home per notebook, notebooks don't see each
+other's Projects, as locally, where each notebook has its own Project.
+
 The kernel runs with `DAVOS_TEST_RESULTS_STDOUT=1`, so `run_tests()`
 prints one `DAVOS-RESULTS <json>` line (tests/utils.py); a notebook whose
 output has no such line, or whose `colab exec` fails, counts as failed.
@@ -61,6 +73,9 @@ RESULTS_PREFIX = "DAVOS-RESULTS "
 EXEC_TIMEOUT = 900
 #: the kernel's working directory on a Colab VM
 COLAB_WORKDIR = "/content"
+#: parent of the per-notebook `DAVOS_HOME`s on the VM
+COLAB_DAVOS_HOMES = "/root/davos-test-homes"
+KERNEL_REQUIREMENTS = HERE.parent / "kernel-requirements.txt"
 STATUSES = ("PASSED", "FAILED", "SKIPPED")
 
 _ANSI_REGEX = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -70,7 +85,9 @@ _ANSI_REGEX = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 #: transformed as in a notebook); stops at the first failing cell
 _SCRIPT = '''\
 def _davos_hosted_run(name, cells):
-    import json
+    import json, os, sys
+    # as tests/conftest.py sets it: the kernel's interpreter
+    os.environ["DAVOS_TEST_KERNEL_PYTHON"] = sys.executable
     shell = get_ipython()
     for index, source in enumerate(json.loads(cells)):
         result = shell.run_cell(source, store_history=True)
@@ -207,10 +224,10 @@ class Colab:
     def command(self, *args: str) -> list[str]:
         return [*self.base, *args]
 
-    def check(self, *args: str) -> None:
-        """Run a `colab` subcommand for this session; raise if it fails."""
-        cmd = self.command(*args, "-s", self.session)
-        print("+ colab", *args, "-s", self.session, flush=True)
+    def check(self, subcommand: str, *args: str) -> None:
+        """Run `colab SUBCOMMAND -s SESSION ARGS...`; raise if it fails."""
+        cmd = self.command(subcommand, "-s", self.session, *args)
+        print("+ colab", subcommand, "-s", self.session, *args, flush=True)
         subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
 
     def exec_script(self, script: Path, env: dict[str, str]) -> tuple[str, int]:
@@ -244,8 +261,10 @@ class Colab:
 def run_notebooks(
         colab: Colab, notebooks: Sequence[Path], values: dict[str, str], log_dir: Optional[Path]
 ) -> list[NotebookRun]:
-    """Run each notebook in the (started) session; return their outcomes."""
-    env = {"DAVOS_TEST_RESULTS_STDOUT": "1", "GITHUB_WORKSPACE": COLAB_WORKDIR}
+    """Prepare the (started) session, run each notebook in it; return their outcomes."""
+    colab.check("install", "-r", str(KERNEL_REQUIREMENTS))
+    for sibling in sorted({nb for notebook in notebooks for nb in notebook.resolve().parent.glob("test_*.ipynb")}):
+        colab.check("upload", str(sibling), f"{COLAB_WORKDIR}/{sibling.name}")
     runs = []
     with tempfile.TemporaryDirectory(prefix="davos-hosted-") as tmp:
         for notebook in notebooks:
@@ -254,6 +273,11 @@ def run_notebooks(
             colab.check("restart-kernel")
             script = Path(tmp) / f"{notebook.stem}.py"
             script.write_text(notebook_script(notebook, values), encoding="utf-8")
+            env = {
+                "DAVOS_TEST_RESULTS_STDOUT": "1",
+                "GITHUB_WORKSPACE": COLAB_WORKDIR,
+                "DAVOS_HOME": f"{COLAB_DAVOS_HOMES}/{notebook.stem}",
+            }
             output, returncode = colab.exec_script(script, env)
             seconds = time.monotonic() - start
             if log_dir is not None:
