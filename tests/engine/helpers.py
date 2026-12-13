@@ -437,11 +437,11 @@ def _api(server: ServerHandle, method: str, path: str, body: object = None, time
     return json.loads(raw) if raw else None
 
 
-# Jupyter's own environment variables that would point a test server at the
-# user's Jupyter setup; they are removed from the server's environment.
 # the environment variables davos's IDE detection reads (`davos.core.restart.ide_name`):
 # tests drop them from the inherited environment and set them when they want an IDE
 IDE_ENV_VARS = ("PYCHARM_HOSTED", "TERMINAL_EMULATOR")
+# Jupyter's own environment variables that would point a test server at the
+# user's Jupyter setup; they are removed from the server's environment.
 _USER_JUPYTER_VARS = ("JUPYTER_PATH", "JUPYTER_CONFIG_PATH", "JUPYTER_TOKEN", "JPY_SESSION_NAME")
 
 

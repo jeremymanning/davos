@@ -364,9 +364,37 @@ def _conflict_error(
                     f"davos first and smuggle {imported} instead."
                 )
         else:
-            line += f"Restart the interpreter, or smuggle this before importing {c.name}."
+            line += _restart_advice(c.name)
         lines.append(line)
     return ImportedPackageConflictError("\n".join(lines), conflicts)
+
+
+def _restart_advice(dist: str) -> str:
+    """The end of a conflict line when no note follows (`" "` precedes it)."""
+    return f"Restart the interpreter, or smuggle this before importing {dist}."
+
+
+def _advice_before_note(dist: str) -> str:
+    """The same advice as `_restart_advice` for when a note follows, which says to restart."""
+    return f"(smuggling it before importing {dist} avoids this)."
+
+
+def defer_restart_advice(error: ImportedPackageConflictError) -> None:
+    """
+    Drop the restart advice from `error`'s message, for a note that gives it.
+
+    A note that follows the message carries the restart advice (in the
+    user's front-end's words), so the message keeps only the alternative:
+    `... would change it to 24.0 (smuggling it before importing six avoids
+    this).` A line that has no such advice (a package imported before
+    davos was) is left as it is.
+    """
+    message = str(error.args[0])
+    for c in error.conflicts:
+        message = message.replace(
+            f". {_restart_advice(c.name)}", f" {_advice_before_note(c.name)}"
+        )
+    error.args = (message, *error.args[1:])
 
 
 # ----------------------------------------------------------------------

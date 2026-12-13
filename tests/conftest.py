@@ -13,8 +13,9 @@ Environment variables:
 - ``DAVOS_TEST_KERNEL_NAME``: the kernelspec the notebooks run in (default
   ``python3``; ``colab`` is the Colab-like kernel of tests/colab).
 - ``DAVOS_TEST_NOTEBOOK_TYPE``: ``$NOTEBOOK_TYPE$`` (default ``jupyter``).
-  With ``colab``, ``JPY_SESSION_NAME`` is not set for the kernel (hosted
-  Colab doesn't set it), so davos uses the fallback Project; each notebook
+  With ``colab``, ``JPY_SESSION_NAME`` is not set for the kernel (Colab's
+  CLI sessions don't set it; browser Colab sets it to the Drive id or GitHub URL, and davos ignores it in Colab),
+  and there is no server session, so davos uses the fallback Project; each notebook
   gets its own ``DAVOS_HOME`` (as in the hosted run); ``colab``-marked
   tests run and ``jupyter``-marked tests are skipped.
 - ``DAVOS_TEST_KERNEL_PYTHON`` is set for the kernel to the selected

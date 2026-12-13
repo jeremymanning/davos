@@ -444,4 +444,8 @@ def handle_conflict(error: ImportedPackageConflictError) -> None:
         )
         note = None
     if note is not None:
+        # the note says to restart (or what davos did), so the message doesn't
+        from davos.core.engine import defer_restart_advice
+
+        defer_restart_advice(error)
         error.add_note(note)

@@ -48,7 +48,7 @@ def _colab_spec_dir() -> Path:
 
 
 def _kernel_env(tmp_path: Path) -> dict[str, str]:
-    """This process's environment for the kernel, without `JPY_SESSION_NAME` (hosted Colab doesn't set it, E9)."""
+    """This process's environment for the kernel, without `JPY_SESSION_NAME` (Colab's CLI sessions don't set it; browser Colab does, and davos ignores it in Colab)."""
     env = {k: v for k, v in os.environ.items() if k != "JPY_SESSION_NAME"}
     runtime = tmp_path / "rt"
     runtime.mkdir()
@@ -80,7 +80,8 @@ def test_colab_name_from_server_session(tmp_path):
         out = run_in_session_kernel(
             s,
             kernel_id,
-            # jupyter_server sets JPY_SESSION_NAME; hosted Colab doesn't (E9), so the lookup has to ask (F6)
+            # jupyter_server sets JPY_SESSION_NAME; Colab's CLI sessions don't (E9), browser Colab does,
+            # and davos ignores it in Colab (G7), so the popped variable changes nothing here (F6)
             "import os, time\nos.environ.pop('JPY_SESSION_NAME', None)\n"
             "t = time.monotonic()\nimport davos\ndt = time.monotonic() - t\n"
             "print(davos.config.environment, '|', davos.config.project.name, '|', round(dt, 2))",
@@ -112,7 +113,7 @@ def test_colab_name_with_space_from_server_session(tmp_path):
 # Recorded in hosted Colab, 2026-12-13 (colab-browser-check-1.md, check 1b (b)): the server session of
 # a Drive notebook named "davos manual check 100%.ipynb". `path` holds the Drive file id; `name` is the
 # URL-quoted notebook name.
-DRIVE_FILE_ID = "1TqjroJz5wzlBx0RrKhQVGLOAlftq8lNJ"
+DRIVE_FILE_ID = "1aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW"
 DRIVE_SESSION_PATH = f"fileId={DRIVE_FILE_ID}"
 DRIVE_SESSION_NAME = "davos%20manual%20check%20100%25.ipynb"
 DRIVE_NOTEBOOK_NAME = "davos manual check 100%.ipynb"
@@ -229,7 +230,7 @@ def test_colab_conflict_shows_restart_button_and_note(tmp_path):  # Task 6 revie
             "try:\n"
             "    smuggle termcolor  # pip: termcolor==2.3.0\n"
             "except davos.core.exceptions.ImportedPackageConflictError as e:\n"
-            "    print(json.dumps({'elapsed': time.monotonic() - t, 'notes': getattr(e, '__notes__', [])}))"
+            "    print(json.dumps({'elapsed': time.monotonic() - t, 'notes': getattr(e, '__notes__', []), 'msg': str(e)}))"
         )
         stdout, displays = [], []
         while True:
@@ -247,6 +248,13 @@ def test_colab_conflict_shows_restart_button_and_note(tmp_path):  # Task 6 revie
                 break
     res = json.loads("".join(stdout).splitlines()[-1])
     assert res["notes"] == ["Restart the kernel, then run the cells again."], res
+    # the note carries the restart advice, so the message doesn't repeat it (R1)
+    message = res["msg"].splitlines()[0]
+    assert message == (
+        "termcolor 2.4.0 is already imported; smuggling termcolor would change it to 2.3.0 "
+        "(smuggling it before importing termcolor avoids this)."
+    ), res
+    assert "Restart the interpreter" not in res["msg"], res
     assert res["elapsed"] < 10, res
     buttons = [d["application/vnd.colab-display-data+json"] for d in displays
                if "application/vnd.colab-display-data+json" in d]
@@ -339,8 +347,10 @@ def test_conflict_traceback_shows_the_restart_note_once(tmp_path, kernel):
         assert ipython == (7, 34), ipython
     assert res["error"] is not None, res
     shown = _rendered(res["error"])
+    # the note carries the restart advice, so the message only names the alternative (R1)
     assert ("ImportedPackageConflictError: termcolor 2.4.0 is already imported; smuggling termcolor would change "
-            "it to 2.3.0.") in shown, shown
+            "it to 2.3.0 (smuggling it before importing termcolor avoids this).") in shown, shown
+    assert "Restart the interpreter" not in shown, shown
     assert shown.count(RESTART_NOTE) == 1, shown
     # the note stays an exception note in every environment
     assert notes.strip() == repr([RESTART_NOTE]), notes

@@ -408,7 +408,7 @@ In simpler terms, **any valid syntax for `import` is also valid for `smuggle`**.
 it to `name`, exactly as `import module as name` would (so `name = smuggle a.b` binds `name` to the submodule `a.b`,
 whereas `smuggle a.b` binds `a`). An onion comment goes in the same place as for any other `smuggle` statement:
 ```python
-np = smuggle numpy        # pip: numpy==2.1.0
+np = smuggle numpy        # pip: numpy>=2.1
 p = smuggle os.path       # the same as `import os.path as p`
 ```
 The target must be a single identifier, and only one module may be smuggled. `x = smuggle a, b`, `x = smuggle a as b`,
@@ -828,9 +828,9 @@ the namespace causes them to throw `NameError`.
 - <a name="notes-restart"></a>**Restarting the kernel**
 
   When `davos` finds that a smuggled package cannot replace an already-imported one (see
-  [Smuggling packages with C-extensions](#notes-c-extensions)), the `smuggle` statement raises an error, and a restart
-  of the kernel followed by rerunning the cells resolves it. What `davos` does to help depends on where the notebook
-  runs:
+  [Smuggling packages with C-extensions](#notes-c-extensions)), the `smuggle` statement raises an error. Unless the
+  package was imported before `davos` was (in which case the error says what to do instead), a restart of the kernel
+  followed by rerunning the cells resolves it. What `davos` does to help depends on where the notebook runs:
   - **JupyterLab 4 and Notebook 7**, with `davos.config.auto_rerun = True` (and an active Project): `davos` prints a note
     and displays a JavaScript output that runs the notebook's "restart kernel and run up to selected cell" command;
     JupyterLab asks for confirmation first. If `davos` cannot find that command, it restarts the kernel through the

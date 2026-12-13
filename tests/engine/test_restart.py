@@ -62,6 +62,26 @@ def ide_note(ide: str) -> str:
     return f"Restart the kernel, then run the cells again (in {ide}: the notebook toolbar's Restart button)."
 
 
+# the conflict cell's message when a note follows it: the note carries the
+# restart advice, so the message only names the alternative (R1)
+DEFERRED_MESSAGE = (
+    "termcolor 2.4.0 is already imported; smuggling termcolor would change it to 2.3.0 "
+    "(smuggling it before importing termcolor avoids this)."
+)
+
+
+def assert_restart_advice_once(res: dict[str, object], note: str) -> None:
+    """The message carries no restart advice (the note does), so the advice appears exactly once."""
+    notes = res["notes"]
+    assert isinstance(notes, list) and notes == [note], res
+    message = str(res["msg"])
+    # (IPython < 8.14 appends the notes to str(error): the first line is the message itself)
+    assert message.splitlines()[0] == DEFERRED_MESSAGE, res
+    assert "Restart the interpreter" not in message, res
+    # the advice is in the note alone: the message line has no "restart" in it
+    assert "estart" not in message.splitlines()[0], res
+
+
 # "No wait": the tests that must not wait set restart_timeout to 30 s or more,
 # so a wait would take at least that long. The time measured includes the
 # installer's dry run (0.6 s locally, up to 2.6 s on CI's macOS runners), so
@@ -531,6 +551,8 @@ def test_restart_failure_is_reported_as_a_warning(nb_env, kernels):  # review M3
         after="sys.stdout = _stdout\n",
     )]))
     assert res["msg"].startswith("termcolor 2.4.0 is already imported"), res
+    # no note follows, so the message keeps its own restart advice
+    assert "Restart the interpreter, or smuggle this before importing termcolor." in res["msg"], res
     assert res["notes"] == [], res
     assert res["warnings"] == [
         "davos could not offer a kernel restart for this conflict (ValueError: I/O operation on closed file)."
@@ -551,6 +573,7 @@ def test_interrupting_the_wait_gives_the_manual_note(nb_env, kernels):  # review
     k.manager.interrupt_kernel()
     res = last_json(k.read(msg_id))
     assert res["notes"] == [MANUAL_NOTE], res
+    assert_restart_advice_once(res, MANUAL_NOTE)
     assert res["elapsed"] < 60, res
     # the marker stays (Jupyter interrupts the kernel before a restart too) ...
     assert markers(project_dir) == [k.marker_name]
@@ -574,6 +597,7 @@ def test_vscode_and_pycharm_get_manual_messages(nb_env, ide):
     project_dir, res = run_conflict(conflict_cells(setup), nb_env)
     assert res["elapsed"] < NO_WAIT, res
     assert res["notes"] == [ide_note(ide)], res
+    assert_restart_advice_once(res, ide_note(ide))
     assert markers(project_dir) == []
 
 
@@ -615,6 +639,7 @@ def test_browser_notebook_of_a_server_started_in_an_ide_terminal_is_no_ide(tmp_p
     assert {k: kernel_env.get(k) for k in INHERITED_IDE_VARS[terminal]} == INHERITED_IDE_VARS[terminal]
     res = json.loads(conflict)
     assert res["notes"] == [timeout_note(2) if auto_rerun else MANUAL_NOTE], res
+    assert_restart_advice_once(res, timeout_note(2) if auto_rerun else MANUAL_NOTE)
 
 
 def test_ipython_shell_with_ide_variables_gets_plain_manual_note(run_script):
@@ -634,6 +659,7 @@ def test_conflict_without_auto_rerun_gets_manual_note(nb_env):
     project_dir, res = run_conflict(conflict_cells("davos.restart_timeout = 30"), nb_env)
     assert res["elapsed"] < NO_WAIT, res
     assert res["notes"] == [MANUAL_NOTE], res
+    assert_restart_advice_once(res, MANUAL_NOTE)
     assert markers(project_dir) == []
 
 
