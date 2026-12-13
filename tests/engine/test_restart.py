@@ -287,7 +287,7 @@ def test_restart_marker_stops_a_second_restart(nb_env, kernels):  # Review Focus
     out = k.run(conflict_cells("davos.auto_rerun = True; davos.restart_timeout = 120"))
     res = last_json(out)
     assert res["elapsed"] < NO_WAIT, res
-    assert res["notes"] == [LOOP_NOTE], res
+    assert_restart_advice_once(res, LOOP_NOTE)
     assert markers(project_dir) == []
 
 

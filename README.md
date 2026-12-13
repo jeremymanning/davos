@@ -843,8 +843,8 @@ the namespace causes them to throw `NameError`.
     Cell. Once the wait runs out, `davos` does not restart the kernel itself. Without `auto_rerun` (or without an active
     Project), no button is shown and the error's note reads `Restart the kernel, then run the cells again.`
   - **Classic Notebook**, with `auto_rerun = True`: `davos` restarts the kernel and reruns the cells up to and including
-    the current one. Without it (or without an active Project), a "Restart Kernel and Rerun Cells" button is displayed (the error is raised right
-    away, without waiting for a click).
+    the current one. Without it (or without an active Project), a "Restart Kernel and Rerun Cells" button is displayed
+    (the error is raised right away, without waiting for a click).
   - **Colaboratory**: `auto_rerun` cannot be set to `True`. `davos` displays Colab's own warning that the package was
     previously imported, with Colab's restart button (labelled by Colab), and the error's last line reads `Restart the
     session (Runtime > Restart session), then run the cells again.` After the restart, rerunning the cells loads the
@@ -854,9 +854,9 @@ the namespace causes them to throw `NameError`.
     button).` (or `in PyCharm`).
 
   If `davos` asked the notebook for the restart (`auto_rerun = True`) and the rerun cells cause the same conflict again
-  (e.g., a cell above imports the old version of the package), `davos` does not ask for another
-  restart. Its note reads `Restarting the kernel did not resolve this conflict: a cell above
-  imports the old version again. Change that cell, then restart the kernel and run the cells again.`
+  (e.g., a cell above imports the old version of the package), `davos` does not ask for another restart. Its note
+  reads `Restarting the kernel did not resolve this conflict: a cell above imports the old version again. Change that
+  cell, then restart the kernel and run the cells again.`
 
 - <a name="notes-from-reload"></a>**_`from` ... `import` ..._ statements and reloading modules**
 

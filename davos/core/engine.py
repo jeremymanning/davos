@@ -386,8 +386,8 @@ def defer_restart_advice(error: ImportedPackageConflictError) -> None:
     A note that follows the message carries the restart advice (in the
     user's front-end's words), so the message keeps only the alternative:
     `... would change it to 24.0 (running this smuggle before six is
-    imported avoids this).` A line that has no such advice (a package imported before
-    davos was) is left as it is.
+    imported avoids this).` A line that has no such advice (a package
+    imported before davos was) is left as it is.
     """
     message = str(error.args[0])
     for c in error.conflicts:

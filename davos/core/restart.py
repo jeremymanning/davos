@@ -12,8 +12,9 @@ adds a note to the error saying what happened or what to do:
 - VS Code and PyCharm notebooks: restart by hand (davos's JavaScript
   can't restart their kernels).
 - Colab: Colab's restart button, and restart by hand.
-- An IPython shell without a kernel (terminal, embedded): restart by
-  hand (no front-end can restart it).
+- An IPython shell without a kernel (terminal, embedded): no note (no
+  front-end can restart it, and there are no cells); the message keeps
+  its own advice, as in plain Python.
 - Jupyter with `auto_rerun` and a Project: the notebook is asked to
   restart the kernel and rerun the cells up to the running one; if the
   kernel isn't restarted within `restart_timeout` seconds, the error is

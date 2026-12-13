@@ -82,7 +82,7 @@ def test_colab_name_from_server_session(tmp_path):
         out = run_in_session_kernel(
             s,
             kernel_id,
-            # davos ignores JPY_SESSION_NAME in Colab (G7)
+            # jupyter_server sets JPY_SESSION_NAME for this kernel (as browser Colab does); davos ignores it in Colab (G7)
             "import time\n"
             "t = time.monotonic()\nimport davos\ndt = time.monotonic() - t\n"
             "print(davos.config.environment, '|', davos.config.project.name, '|', round(dt, 2))",
@@ -222,7 +222,7 @@ def test_colab_name_from_server_session_any_characters(tmp_path, name):
 
 
 def test_colab_conflict_shows_restart_button_and_note(tmp_path):  # Task 6 review M5
-    """A conflict a restart can resolve: Colab's restart button (its pip-warning output) and the manual note, no wait."""
+    """A conflict a restart can resolve: Colab's restart button (its pip-warning output) and Colab's restart note, no wait."""
     _colab_spec_dir()
     env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
     with _started_kernel(KERNEL, env) as (_, client):
@@ -386,6 +386,33 @@ def test_colab_traceback_shows_the_pins_note(tmp_path):
     assert shown.count(note) == 1, shown
     # after uv's output, which the message ends with
     assert "No solution found" in shown and shown.rstrip().endswith(note), shown
+
+
+def test_colab_dependency_conflict_names_the_smuggled_package_and_gives_the_restart_note_once(tmp_path):
+    """T1, U2: smuggling yaspin 3.1.0 would change the imported termcolor (Colab's pin) to 2.3.0. The message
+    names both packages, and the restart advice is in Colab's note alone."""
+    _colab_spec_dir()
+    env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
+    with _started_kernel(KERNEL, env) as (_, client):
+        _run_cells(client, ["import davos, json", "import termcolor"], 300)
+        res = _execute(
+            client,
+            "try:\n"
+            "    smuggle yaspin  # pip: yaspin==3.1.0\n"
+            "except davos.core.exceptions.ImportedPackageConflictError as e:\n"
+            "    print(json.dumps({'notes': getattr(e, '__notes__', []), 'msg': str(e)}))",
+        )
+    assert res["error"] is None, res
+    out = json.loads(res["stdout"].splitlines()[-1])
+    assert out["notes"] == [RESTART_NOTE], out
+    assert out["msg"].splitlines()[0] == (
+        f"termcolor {_colab_pin('termcolor')} is already imported; smuggling yaspin would change it to 2.3.0 "
+        "(running this smuggle before termcolor is imported avoids this)."
+    ), out
+    assert "Restart the interpreter" not in out["msg"], out
+    # the restart advice is in the note alone (IPython 7 appends notes to str(error): look at the message line)
+    assert "estart" not in out["msg"].splitlines()[0], out
+    assert [d["data"][COLAB_MIME]["pip_warning"] for d in _colab_outputs(res["displays"])] == [{"packages": ["termcolor"]}], res
 
 
 def _colab_pin(dist: str) -> str:

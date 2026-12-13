@@ -317,6 +317,36 @@ def pytest_collect_file(file_path: Path, parent: pytest.Collector) -> Optional[N
     return None
 
 
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """With ``DAVOS_TEST_NOTEBOOK_TYPE=colab``, the notebooks must run in a kernel with Colab's kernel class.
+
+    In any other kernel davos is not in Colab (numpy is not imported before it, its environment is not
+    ``Colaboratory``), so the ``colab``-marked tests would fail for a reason that has nothing to do with davos."""
+    if notebook_type() != "colab":
+        return
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        # a session nested in a test (pytester), which tests the runner's colab mode itself
+        # (tests/engine/test_notebook_runner.py), not davos in Colab: the outer session was checked
+        return
+    from jupyter_client.kernelspec import KernelSpecManager, NoSuchKernel
+
+    name = kernel_name()
+    try:
+        argv = KernelSpecManager().get_kernel_spec(name).argv
+    except NoSuchKernel as e:
+        raise pytest.UsageError(
+            f"DAVOS_TEST_NOTEBOOK_TYPE=colab, but there is no kernelspec {name!r} "
+            f"(DAVOS_TEST_KERNEL_NAME, default 'python3'): set DAVOS_TEST_KERNEL_NAME to a kernelspec "
+            f"that runs Colab's kernel class (google.colab._kernel.Kernel), e.g. 'colab'"
+        ) from e
+    if not any("google.colab._kernel" in arg for arg in argv):
+        raise pytest.UsageError(
+            f"DAVOS_TEST_NOTEBOOK_TYPE=colab, but DAVOS_TEST_KERNEL_NAME={name!r} (default 'python3') is "
+            f"a kernelspec that does not run Colab's kernel class (google.colab._kernel.Kernel; its "
+            f"argv is {argv}): set DAVOS_TEST_KERNEL_NAME to a Colab-like kernelspec, e.g. 'colab'"
+        )
+
+
 def pytest_runtest_setup(item: pytest.Item) -> None:
     marks = {m.name for m in item.iter_markers()}
     if "colab" in marks and notebook_type() != "colab":
