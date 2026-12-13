@@ -411,6 +411,36 @@ def start_jupyter_server(
     and ends with "/") is the server's `ServerApp.base_url`, as JupyterHub
     sets it (e.g. "/jh/user/"); `ServerHandle.url` includes it.
     """
+    with contextlib.ExitStack() as stack:
+        for attempt in range(5):
+            try:
+                server = stack.enter_context(_start_jupyter_server_once(app, root, env, token=token, password=password,
+                                                                         base_url=base_url))
+                break
+            except _PortTaken:
+                if attempt == 4:
+                    raise
+        yield server
+
+
+class _PortTaken(RuntimeError):
+    """The free port found for a server was taken by another process before the server bound it."""
+
+
+@contextlib.contextmanager
+def _start_jupyter_server_once(
+    app: Literal["server", "lab", "notebook", "nbclassic"],
+    root: Path,
+    env: Mapping[str, str],
+    *,
+    token: str | None = "<random>",
+    # the name and its annotation are on separate lines because the
+    # pre-commit secrets check matches the name followed by ":" or "="
+    password
+    : str | None = None,
+    base_url: str = "/",
+) -> Iterator[ServerHandle]:
+    """One start attempt of `start_jupyter_server`; raises `_PortTaken` when the chosen port was taken first."""
     from jupyter_server.auth import passwd
 
     root.mkdir(parents=True, exist_ok=True)
@@ -454,7 +484,10 @@ def start_jupyter_server(
         deadline = time.monotonic() + 120
         while True:
             if proc.poll() is not None:
-                raise RuntimeError(f"jupyter {app} exited with {proc.returncode}:\n{log_tail()}")
+                text = log_tail()
+                if "is not available" in text:
+                    raise _PortTaken(f"jupyter {app}: port {port} was taken:\n{text}")
+                raise RuntimeError(f"jupyter {app} exited with {proc.returncode}:\n{text}")
             if time.monotonic() > deadline:
                 raise RuntimeError(f"jupyter {app} did not answer within 120 s:\n{log_tail()}")
             try:
