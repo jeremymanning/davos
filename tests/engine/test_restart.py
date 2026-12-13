@@ -13,6 +13,7 @@ the restart marker.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import queue
@@ -26,7 +27,18 @@ from pathlib import Path
 import pytest
 from jupyter_client.manager import start_new_kernel
 
-from .helpers import _run_cells, ipython_script, require_or_skip, run_in_kernel
+from .helpers import (
+    IDE_ENV_VARS,
+    KernelStderr,
+    _run_cells,
+    ipython_script,
+    make_notebook,
+    open_session,
+    require_or_skip,
+    run_in_kernel,
+    run_in_session_kernel,
+    start_jupyter_server,
+)
 
 MARKER_GLOB = ".davos-restart*.json"
 MANUAL_NOTE = "Restart the kernel, then run the cells again."
@@ -103,17 +115,29 @@ class Kernel:
     """A real kernel that a test runs cells in step by step, and restarts or interrupts like a front-end."""
 
     def __init__(self, env: dict[str, str], kernel_name: str = "python3") -> None:
-        self.manager, self.client = start_new_kernel(kernel_name=kernel_name, env=dict(env))
+        # the kernel's own log goes to a file (restarts keep it), attached to errors
+        self.stderr = KernelStderr()
+        try:
+            with self.stderr.attached():
+                self.manager, self.client = start_new_kernel(kernel_name=kernel_name, env=dict(env),
+                                                             stderr=self.stderr.file)
+        except BaseException:
+            self.stderr.close()
+            raise
         kernel_id = Path(self.manager.connection_file).stem.removeprefix("kernel-")
         # davos's restart marker for this kernel (the id survives a restart)
         self.marker_name = f".davos-restart-{kernel_id}.json"
 
     def close(self) -> None:
-        self.client.stop_channels()
-        self.manager.shutdown_kernel(now=True)
+        try:
+            self.client.stop_channels()
+            self.manager.shutdown_kernel(now=True)
+        finally:
+            self.stderr.close()
 
     def run(self, cells: Sequence[str], timeout: float = 300) -> str:
-        return _run_cells(self.client, cells, timeout)
+        with self.stderr.attached():
+            return _run_cells(self.client, cells, timeout)
 
     def start(self, cell: str) -> str:
         """Start running `cell`; its message id."""
@@ -121,6 +145,10 @@ class Kernel:
 
     def read(self, msg_id: str, until: str | None = None, timeout: float = 300) -> str:
         """The stdout of `msg_id` until it contains `until` (or, without `until`, until the cell ends)."""
+        with self.stderr.attached():
+            return self._read(msg_id, until, timeout)
+
+    def _read(self, msg_id: str, until: str | None, timeout: float) -> str:
         out: list[str] = []
         deadline = time.monotonic() + timeout
         while True:
@@ -144,8 +172,9 @@ class Kernel:
 
     def restart(self) -> None:
         """Restart the kernel the way Jupyter's Restart does (a shutdown request, same kernel id)."""
-        self.manager.restart_kernel(now=False)
-        self.client.wait_for_ready(timeout=120)
+        with self.stderr.attached():
+            self.manager.restart_kernel(now=False)
+            self.client.wait_for_ready(timeout=120)
 
 
 @pytest.fixture
@@ -157,6 +186,37 @@ def kernels() -> Iterator[list[Kernel]]:
     finally:
         for kernel in started:
             kernel.close()
+
+
+# the kernel process writes to its own stderr (fd 2), as ipykernel's and debugpy's logs do
+KERNEL_FD_STDERR = "import sys\nsys.__stderr__.write('kernel-process-stderr\\n')\nsys.__stderr__.flush()\nprint('ran')"
+
+
+def test_kernel_stderr_stays_off_the_terminal_across_restarts(nb_env, kernels, capfd):
+    """F10: `Kernel`'s process log (before and after a restart) goes to a file, not the test output."""
+    kernels.append(k := Kernel(nb_env))
+    assert k.run([KERNEL_FD_STDERR]) == "ran\n"
+    k.restart()
+    assert k.run([KERNEL_FD_STDERR]) == "ran\n"
+    captured = capfd.readouterr()
+    assert "kernel-process-stderr" not in captured.out + captured.err
+    assert "IPKernelApp" not in captured.out + captured.err
+
+
+def test_kernel_stderr_is_attached_to_errors(nb_env, kernels, capfd):
+    """F10: an error from `Kernel` carries the kernel process's log (both runs, across the restart)."""
+    kernels.append(k := Kernel(nb_env))
+    k.run([KERNEL_FD_STDERR])
+    k.restart()
+    with pytest.raises(ValueError, match="deliberate") as excinfo:
+        k.run([KERNEL_FD_STDERR, "raise ValueError('deliberate')"])
+    (note,) = excinfo.value.__notes__
+    assert note.startswith("kernel log (stderr of the kernel process):\n")
+    assert note.count("kernel-process-stderr") == 2, note
+    with pytest.raises(AssertionError, match="deliberate") as excinfo:
+        k.read(k.start("raise KeyError('deliberate')"))
+    assert excinfo.value.__notes__[0].startswith("kernel log (stderr of the kernel process):\n")
+    assert "kernel-process-stderr" not in capfd.readouterr().err
 
 
 def restart_during_wait(kernel: Kernel, setup: str = "") -> Path:
@@ -515,6 +575,58 @@ def test_vscode_and_pycharm_get_manual_messages(nb_env, ide):
     assert res["elapsed"] < NO_WAIT, res
     assert res["notes"] == [ide_note(ide)], res
     assert markers(project_dir) == []
+
+
+# F5: what an IDE's terminal passes on to a `jupyter lab` started in it, and so
+# to the kernels of the notebooks open in the browser. VS Code sets VSCODE_PID
+# in its main process (`process.env.VSCODE_PID=String(process.pid)` in its
+# out/main.js), so every process it starts has it; a JetBrains terminal sets
+# TERMINAL_EMULATOR=JetBrains-JediTerm.
+INHERITED_IDE_VARS = {
+    "vscode-terminal": {"VSCODE_PID": "4242"},
+    "jetbrains-terminal": {"PYCHARM_HOSTED": "1", "TERMINAL_EMULATOR": "JetBrains-JediTerm"},
+}
+
+
+@pytest.mark.parametrize("auto_rerun", [False, True], ids=["no-auto-rerun", "auto-rerun"])
+@pytest.mark.parametrize("terminal", sorted(INHERITED_IDE_VARS))
+def test_browser_notebook_of_a_server_started_in_an_ide_terminal_is_no_ide(tmp_path, terminal, auto_rerun):
+    """F5: IDE variables a browser notebook's kernel inherited from the server's terminal don't make it an IDE notebook.
+
+    A real JupyterLab server started with the terminal's variables, and a
+    notebook session it runs (as a browser would open it): davos asks for the
+    restart as in any Jupyter notebook. No front-end runs davos's
+    JavaScript here, so with `auto_rerun` the wait runs out (2 s).
+    """
+    missing = [m for m in ("jupyter_server", "jupyterlab") if importlib.util.find_spec(m) is None]
+    if missing:
+        require_or_skip("jupyter-servers", f"{', '.join(missing)} not importable: no real server to run")
+    make_notebook(tmp_path / "root" / "nb.ipynb")
+    # (the other markers davos reads are cleared, in case this test runs in an IDE)
+    env = {"DAVOS_HOME": str(tmp_path / "home"), **dict.fromkeys(IDE_ENV_VARS, ""), **INHERITED_IDE_VARS[terminal]}
+    setup = f"davos.auto_rerun = {auto_rerun}; davos.restart_timeout = {2 if auto_rerun else 30}"
+    with start_jupyter_server("lab", tmp_path / "root", env) as server:
+        kid = open_session(server, "nb.ipynb")
+        out = run_in_session_kernel(server, kid, [*conflict_cells(setup), "import os; print(json.dumps(dict(os.environ)))"],
+                                    timeout=600)
+    *_, conflict, kernel_env = out.splitlines()
+    kernel_env = json.loads(kernel_env)
+    # the kernel really inherited the terminal's variables
+    assert {k: kernel_env.get(k) for k in INHERITED_IDE_VARS[terminal]} == INHERITED_IDE_VARS[terminal]
+    res = json.loads(conflict)
+    assert res["notes"] == [timeout_note(2) if auto_rerun else MANUAL_NOTE], res
+
+
+def test_ipython_shell_with_ide_variables_gets_plain_manual_note(run_script):
+    """F5: an IPython shell without a kernel (e.g. in an IDE's terminal or run window) runs no IDE notebook."""
+    epilogue = (
+        "sh.run_cell('try:\\n    smuggle termcolor  # pip: termcolor==2.3.0\\n'\n"
+        "            'except davos.core.exceptions.ImportedPackageConflictError as e:\\n'\n"
+        "            '    print(\"NOTES\", e.__notes__)')\n"
+    )
+    r = run_script(ipython_script(SMUGGLE_240, epilogue=epilogue), env={"VSCODE_PID": "4242", "PYCHARM_HOSTED": "1"})
+    assert r.returncode == 0, r.stderr
+    assert f"NOTES {[MANUAL_NOTE]!r}" in r.stdout, r.stdout
 
 
 def test_conflict_without_auto_rerun_gets_manual_note(nb_env):

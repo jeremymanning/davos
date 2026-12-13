@@ -139,7 +139,7 @@ def _read_server_file(path):
         # unparsable, or a server listening on a UNIX socket
         return None
     url = info.get('url')
-    if not isinstance(url, str) or urlsplit(url).scheme not in ('http', 'https'):
+    if not isinstance(url, str) or not _usable_url(url):
         return None
     token = info.get('token') or ''
     root_dir = info.get('root_dir') or info.get('notebook_dir')
@@ -153,6 +153,21 @@ def _read_server_file(path):
             return None
     return ServerInfo(url=url, token=token, root_dir=Path(root_dir), pid=pid,
                       connect_host=_loopback_for(info.get('hostname')))
+
+
+def _usable_url(url):
+    """
+    Whether `url` is an `http`/`https` URL with a host and a valid port.
+
+    `urlsplit` raises `ValueError` for an unclosed IPv6 bracket, and
+    its `port` attribute for a port that isn't a number in 0-65535.
+    """
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+    except ValueError:
+        return False
+    return parts.scheme in ('http', 'https') and bool(parts.hostname)
 
 
 def _loopback_for(bind_host):
@@ -179,8 +194,9 @@ def running_servers(runtime_dir=None):
 
     Reads the same files `jupyter server list --json` reads:
     `jpserver-*.json`, then `nbserver-*.json`, each newest first.
-    Unparsable files, servers listening on a UNIX socket and servers
-    whose process no longer exists are skipped. Nothing is deleted and
+    Unparsable files (including one whose URL can't be parsed),
+    servers listening on a UNIX socket and servers whose process no
+    longer exists are skipped. Nothing is deleted and
     no subprocess is run.
 
     Parameters

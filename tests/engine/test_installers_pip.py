@@ -234,10 +234,13 @@ def test_pth_relative_and_import_lines(venv_target):
     assert installed_versions(venv_target) == {"fake-b": "2.0"}
 
 
-def test_run_command_utf8_output():
+def test_run_command_utf8_output(capfd):
     code = "print('caf\\u00e9 \\u2713')"
     assert run_command([sys.executable, "-c", code], live=False).stdout == "café ✓\n"
+    assert capfd.readouterr().out == ""
     assert run_command([sys.executable, "-c", code], live=True, env={"LC_ALL": "C"}).stdout == "café ✓\n"
+    # live: the command's output is also shown as it arrives
+    assert capfd.readouterr().out == "café ✓\n"
 
 
 # ---------------------------------------------------------------------------

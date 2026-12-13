@@ -19,10 +19,9 @@ from typing import Any
 
 import pytest
 from jupyter_client.kernelspec import find_kernel_specs
-from jupyter_client.manager import start_new_kernel
 
 from davos.core.notebook_path import LOOKUP_BUDGET
-from engine.helpers import _run_cells, open_session, require_or_skip, run_in_kernel, run_in_session_kernel, start_jupyter_server
+from engine.helpers import IDE_ENV_VARS, _run_cells, _started_kernel, open_session, require_or_skip, run_in_kernel, run_in_session_kernel, start_jupyter_server
 from engine.test_notebook_path import _TricklingServer
 
 from .frontend import ColabFrontend
@@ -107,14 +106,10 @@ def _run_answering_colab_requests(code: str, env: dict[str, str], ipynb: dict[st
 
     Returns stdout and the request types the front-end saw.
     """
-    manager, client = start_new_kernel(kernel_name=KERNEL, env=env)
-    try:
+    with _started_kernel(KERNEL, env) as (manager, client):
         with ColabFrontend(manager.connection_file, ipynb) as frontend:
             out = _run_cells(client, [code], timeout)
         return out, frontend.requests
-    finally:
-        client.stop_channels()
-        manager.shutdown_kernel(now=True)
 
 
 LOOKUP_CELL = (
@@ -153,9 +148,8 @@ def test_colab_name_from_frontend_get_ipynb(tmp_path, name):
 def test_colab_conflict_shows_restart_button_and_note(tmp_path):  # Task 6 review M5
     """A conflict a restart can resolve: Colab's restart button (its pip-warning output) and the manual note, no wait."""
     _colab_spec_dir()
-    env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in ("VSCODE_PID", "PYCHARM_HOSTED")}
-    manager, client = start_new_kernel(kernel_name=KERNEL, env=env)
-    try:
+    env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
+    with _started_kernel(KERNEL, env) as (_, client):
         _run_cells(client, ["import davos, json, time", "smuggle termcolor  # pip: termcolor==2.4.0"], 300)
         msg_id = client.execute(
             "t = time.monotonic()\n"
@@ -178,9 +172,6 @@ def test_colab_conflict_shows_restart_button_and_note(tmp_path):  # Task 6 revie
                 raise AssertionError("\n".join(content["traceback"]))
             elif kind == "status" and content["execution_state"] == "idle":
                 break
-    finally:
-        client.stop_channels()
-        manager.shutdown_kernel(now=True)
     res = json.loads("".join(stdout).splitlines()[-1])
     assert res["notes"] == ["Restart the kernel, then run the cells again."], res
     assert res["elapsed"] < 10, res
@@ -188,6 +179,50 @@ def test_colab_conflict_shows_restart_button_and_note(tmp_path):  # Task 6 revie
                if "application/vnd.colab-display-data+json" in d]
     assert buttons == [{"pip_warning": {"packages": "termcolor"}}], displays
     assert not list((tmp_path / "projects").rglob(".davos-restart*.json"))
+
+
+def _manual_check_cells() -> tuple[str, list[str], list[str]]:
+    """tests/colab/manual_check.ipynb: the (c) instructions, the code cell of (a), the code cells of (c)."""
+    import nbformat
+
+    nb = nbformat.read(str(HERE / "manual_check.ipynb"), as_version=4)
+    sections: dict[str, list[str]] = {}
+    instructions: dict[str, str] = {}
+    section = ""
+    for cell in nb.cells:
+        if cell.cell_type == "markdown" and cell.source.startswith("## ("):
+            section = cell.source[3:6]
+            instructions[section] = cell.source
+        elif cell.cell_type == "code":
+            sections.setdefault(section, []).append(cell.source)
+    return instructions["(c)"], sections["(a)"], sections["(c)"]
+
+
+def test_manual_check_conflict_steps_give_the_expected_result(tmp_path):
+    """F9: Maintainer action 2's step (c), followed as written in the Colab-like kernel, prints termcolor 2.3.0.
+
+    Session 1 runs (a) and both (c) cells: the second stops with the conflict.
+    The kernel is restarted (as Colab's restart button does); session 2 runs
+    what the instructions say: (a) again, not the 2.4.0 cell, then the last
+    cell. No browser front-end: the Project is the fallback one in both.
+    """
+    _colab_spec_dir()
+    text, (cell_a,), (cell_240, cell_230) = _manual_check_cells()
+    assert "termcolor==2.4.0" in cell_240 and "termcolor==2.3.0" in cell_230
+    assert "run cell **(a)** again" in text and "**skip the termcolor 2.4.0 cell**" in text, text
+    assert "termcolor after the second smuggle: 2.3.0" in text, text
+    env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
+    with _started_kernel(KERNEL, env) as (manager, client):
+        first = _run_cells(client, [cell_a, cell_240], 300)
+        assert "termcolor 2.4.0 from" in first, first
+        with pytest.raises(RuntimeError, match="ImportedPackageConflictError"):
+            _run_cells(client, [cell_230], 300)
+        manager.restart_kernel(now=False)
+        client.wait_for_ready(timeout=120)
+        second = _run_cells(client, [cell_a, cell_230], 300)
+    last = second.strip().splitlines()[-1]
+    assert last.startswith("termcolor after the second smuggle: 2.3.0 from "), second
+    assert str(tmp_path / "projects") in last, last
 
 
 def test_colab_jupyter_only_options_accept_false(tmp_path):

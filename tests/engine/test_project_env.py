@@ -21,9 +21,9 @@ import pytest
 
 from davos.core.exceptions import DavosProjectError, ProjectEnvironmentError
 from davos.core.installers import get_installer
-from davos.core.project import _filepath_to_safename, _safename_to_filepath, project_dirname
+from davos.core.project import METADATA_FILENAME, _filepath_to_safename, _safename_to_filepath, project_dirname
 
-from .helpers import REPO, make_notebook, run_in_kernel, run_with_pty
+from .helpers import IDE_ENV_VARS, REPO, make_notebook, run_in_kernel, run_with_pty
 
 
 def _conda_tool_present() -> bool:
@@ -155,7 +155,7 @@ def test_safe_names():
 
 def test_conda_kind_project(conda_exe, conda_target, run_script):
     py = conda_target("conda").python
-    subprocess.run([sys.executable, "-m", "pip", "--python", py, "install", REPO], check=True)
+    _pip_install_davos(py)
     r = run_script(
         "import davos\np = davos.config.project\np.ensure_env()\n"
         "print(p.kind, (p.env_dir / 'conda-meta').is_dir())",
@@ -175,7 +175,7 @@ def test_conda_project_refuses_the_base_environment(conda_exe, conda_target, run
     base = conda_root_prefix(conda_exe)
     before = sorted(p.name for p in (base / "conda-meta").iterdir())
     py = conda_target("conda").python
-    subprocess.run([sys.executable, "-m", "pip", "--python", py, "install", REPO], check=True)
+    _pip_install_davos(py)
     r = run_script(
         "import os, davos\n"
         "from davos.core.exceptions import ProjectEnvironmentError\n"
@@ -196,7 +196,7 @@ def test_conda_project_refuses_the_base_environment(conda_exe, conda_target, run
 def test_conda_project_path_too_long_is_a_clear_error(conda_exe, conda_target, run_script, tmp_path):
     """conda can't put an environment at a path over 255 bytes: say so before running conda."""
     py = conda_target("conda").python
-    subprocess.run([sys.executable, "-m", "pip", "--python", py, "install", REPO], check=True)
+    _pip_install_davos(py)
     long_home = tmp_path / ("h" * 200)
     r = run_script(
         "import davos\n"
@@ -565,7 +565,7 @@ def test_setter_activation_error_restores_old_without_chaining(fresh_project):
 def test_project_properties_run_no_subprocess(conda_exe, conda_target, run_script):
     """`python`, `site_packages_dir`, `kind`, `env_exists()` never start conda/mamba (conda Python)."""
     py = conda_target("conda").python
-    subprocess.run([sys.executable, "-m", "pip", "--python", py, "install", REPO], check=True)
+    _pip_install_davos(py)
     r = run_script(
         "import sys\n"
         "import davos\n"
@@ -629,9 +629,16 @@ LONG_PARTS = [f"d{i:02d}_abcdefgh" for i in range(16)]
 HASHED_DIRNAME = re.compile(r"[A-Za-z0-9._-]{1,40}-[0-9a-f]{16}")
 
 
+def _pip_install_davos(python: Path | str) -> None:
+    """pip-install davos from this checkout into `python`'s environment; its output only on failure."""
+    r = subprocess.run([sys.executable, "-m", "pip", "--python", str(python), "install", str(REPO)],
+                       capture_output=True, text=True, check=False)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
 def _kernel_env(**extra: str) -> dict[str, str]:
     """The test process's environment without IDE markers, plus `extra`."""
-    env = {k: v for k, v in os.environ.items() if k not in ("VSCODE_PID", "PYCHARM_HOSTED")}
+    env = {k: v for k, v in os.environ.items() if k not in IDE_ENV_VARS}
     return {**env, **extra}
 
 
@@ -735,6 +742,48 @@ def test_legacy_project_folder_is_listed_and_removable(tmp_path, run_script):
     assert got == "AbstractProject ___x___nb"
     assert exists == "False"
     assert not legacy.exists()
+
+
+@pytest.mark.parametrize("kind", ["simple-name", "notebook"])
+def test_davos_02_folder_with_packages_gets_one_notice(tmp_path, run_script, kind):
+    """F6: a davos 0.2 Project folder (packages in `lib/pythonX.Y/site-packages`, no metadata) is used with one notice.
+
+    davos 0.2 installed with `pip install --user` and `PYTHONUSERBASE` set to
+    the Project folder; `pip install --prefix <folder>` gives the same
+    `lib/pythonX.Y/site-packages` layout here (a venv refuses `--user`). 0.2
+    named a simple Project's folder for its name and a notebook's for its
+    whole path (`___` for `/`). The first `smuggle` creates `env/` beside
+    `lib/` and says once that `lib/` is not used; `lib/` stays.
+    """
+    home = tmp_path / "home"
+    if kind == "simple-name":
+        name = "old-project"
+        folder = home / "projects" / name
+    else:
+        name = str(make_notebook(tmp_path / "work" / "old.ipynb"))
+        folder = home / "projects" / _filepath_to_safename(name)
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-deps",
+         "--ignore-installed", "--prefix", str(folder), "termcolor==2.3.0"],
+        check=True, capture_output=True, text=True,
+    )
+    site_packages = folder / "lib" / f"python{sys.version_info[0]}.{sys.version_info[1]}" / "site-packages"
+    assert sorted(p.name for p in site_packages.glob("termcolor*")), sorted(folder.rglob("*"))
+    code = (
+        f"import davos\ndavos.project = {name!r}\n"
+        "m = davos.smuggle('termcolor', 'pip: termcolor==2.4.0')\nprint('FILE', m.__file__)\n"
+    )
+    runs = [run_script(code, env={"DAVOS_HOME": str(home)}) for _ in range(2)]
+    for r in runs:
+        assert r.returncode == 0, r.stderr
+        assert f"FILE {folder / 'env'}" in r.stdout, r.stdout
+    notices = [[line for line in r.stdout.splitlines() if line.startswith("davos: ")] for r in runs]
+    assert notices == [[
+        f"davos: Project {name!r} has packages installed by davos 0.2 in {folder / 'lib'}, which this version "
+        f"doesn't use (it installs into {folder / 'env'}); delete {folder / 'lib'} to free its space once no "
+        "davos 0.2 uses this Project."
+    ], []], notices
+    assert sorted(p.name for p in site_packages.glob("termcolor*"))
 
 
 def test_legacy_folder_keeps_serving_its_notebook(tmp_path, run_script):
@@ -867,6 +916,41 @@ def test_simple_name_that_is_no_folder_name_is_a_clear_error(name):
     with pytest.raises(DavosProjectError, match="Invalid project name"):
         Project(name)
     assert sorted(DAVOS_PROJECT_DIR.iterdir()) == before
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [("y" * 300 + ".ipynb",), ("y" * 300 + ".py",), ("y" * 300, "nb.ipynb"), ("y" * 300, "script.py")],
+    ids=["notebook-file-name", "script-file-name", "notebook-folder-name", "script-folder-name"],
+)
+@pytest.mark.parametrize("relative", [False, True], ids=["absolute", "relative"])
+def test_path_name_with_a_part_too_long_for_the_file_system_is_a_clear_error(parts, relative, tmp_path, monkeypatch):
+    """F4: a notebook/script path with a part over NAME_MAX can't exist; it is a DavosProjectError, not a raw OSError."""
+    from davos.core.project import DAVOS_PROJECT_DIR, Project, get_project
+
+    monkeypatch.chdir(tmp_path)
+    name = os.path.join(*parts) if relative else str(tmp_path.joinpath(*parts))
+    before = sorted(DAVOS_PROJECT_DIR.iterdir())
+    for make in (Project, get_project, lambda n: get_project(n, create=True)):
+        with pytest.raises(DavosProjectError, match=r"Invalid project name: .*Can't check") as info:
+            make(name)
+        assert isinstance(info.value.__cause__, OSError), info.value.__cause__
+    assert sorted(DAVOS_PROJECT_DIR.iterdir()) == before
+
+
+def test_listing_survives_a_folder_whose_name_is_no_possible_path(tmp_path, run_script):
+    """F4: a folder whose metadata names a path no file can have (hand-written) is listed, not an OSError."""
+    home = tmp_path / "home"
+    name = str(tmp_path / ("y" * 300 + ".ipynb"))
+    folder = home / "projects" / project_dirname(name)
+    folder.mkdir(parents=True)
+    (folder / METADATA_FILENAME).write_text(json.dumps({"name": name}))
+    r = run_script(
+        "import davos\nprint([(p.name, type(p).__name__) for p in davos.all_projects])\n",
+        env={"DAVOS_HOME": str(home)},
+    )
+    assert r.returncode == 0, r.stderr
+    assert (name, "AbstractProject") in ast.literal_eval(r.stdout.strip().splitlines()[-1])
 
 
 def test_unused_hashed_folder_is_listed_by_name_and_removed_at_exit(tmp_path, run_script):

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from .helpers import _run_cells, run_in_kernel
+from .helpers import _run_cells, _started_kernel, run_in_kernel
 
 
 def test_import_without_ipython(plain_venv, run_script):
@@ -223,8 +223,6 @@ def test_import_in_ipython_terminal_never_raises_with_warnings_as_errors(tmp_pat
 @pytest.mark.parametrize("notebook", ["not-found", "missing-file"])
 def test_kernel_import_never_raises_with_warnings_as_errors(tmp_path, notebook):
     """A kernel run with warnings as errors, no notebook found: `import davos` gives davos-fallback, the warning on stderr."""
-    from jupyter_client.manager import start_new_kernel
-
     env = {k: v for k, v in os.environ.items() if k != "JPY_SESSION_NAME"} | {
         "DAVOS_HOME": str(tmp_path / "h"),
         "PYTHONWARNINGS": ",".join(ERROR_BUT_DEPRECATION),
@@ -234,15 +232,11 @@ def test_kernel_import_never_raises_with_warnings_as_errors(tmp_path, notebook):
         expected = f"UserWarning: The file for the default project {str(tmp_path / 'gone.ipynb')!r} does not exist."
     else:
         expected = "UserWarning: Failed to identify notebook path (ProjectNotebookNotFoundError: "
-    manager, client = start_new_kernel(kernel_name="python3", env=env, cwd=str(tmp_path))
-    try:
+    with _started_kernel("python3", env, tmp_path) as (_, client):
         out = _run_cells(client, [
             "import sys\nprint(sys.warnoptions)",
             "import davos\nprint('ok', davos.config.project.name)",
         ], 120, include_stderr=True)
-    finally:
-        client.stop_channels()
-        manager.shutdown_kernel(now=True)
     lines = out.splitlines()
     assert lines[0] == str(ERROR_BUT_DEPRECATION), out
     assert "ok davos-fallback" in lines, out

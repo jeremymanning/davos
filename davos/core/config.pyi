@@ -1,9 +1,9 @@
-from pathlib import PosixPath
+from pathlib import Path
 from pprint import PrettyPrinter
 from typing import ClassVar, Generic, Literal, NoReturn, Protocol, Type, TypeVar
 from google.colab._shell import Shell    # type: ignore
 from IPython.core.interactiveshell import InteractiveShell
-from davos.core.project import AbstractProject, ConcreteProject
+from davos.core.project import AbstractProject, ConcreteProject, Project
 
 __all__ = [
     'DavosConfig',
@@ -80,7 +80,7 @@ class DavosConfig(metaclass=SingletonConfig):
     @property
     def pip_executable(self) -> str | None: ...
     @pip_executable.setter
-    def pip_executable(self, exe_path: PosixPath | str) -> None: ...
+    def pip_executable(self, exe_path: Path | str) -> None: ...
     @property
     def pip_executable_explicit(self) -> bool: ...
     @property
@@ -90,7 +90,7 @@ class DavosConfig(metaclass=SingletonConfig):
     @property
     def project(self) -> ConcreteProject | None: ...
     @project.setter
-    def project(self, proj: AbstractProject | ConcreteProject | PosixPath | str | None) -> None: ...
+    def project(self, proj: Project | Path | str | None) -> None: ...
     @property
     def restart_timeout(self) -> float: ...
     @restart_timeout.setter

@@ -73,6 +73,7 @@ location (a known limitation).
 # 1000-line default)
 import atexit
 import contextlib
+import errno
 import hashlib
 import importlib
 import json
@@ -81,6 +82,7 @@ import platform
 import re
 import shutil
 import site
+import stat
 import subprocess
 import sys
 import tempfile
@@ -709,10 +711,28 @@ class Project(metaclass=ProjectChecker):
                 # another process may have created it while this one waited
                 if self.kind is None:
                     self._create_env()
+                    self._note_old_packages()
         target = self._usable_target()
         if self._active and not self._added_paths:
             self._add_to_sys_path()
         return target
+
+    def _note_old_packages(self):
+        """
+        Say so if davos 0.2 installed packages in this Project's directory.
+
+        davos 0.2 kept a Project's packages in
+        `<project_dir>/lib/pythonX.Y/site-packages`; this version
+        installs into `env/` and doesn't use them. Called once, when the
+        environment has just been created (they are installed again
+        there as they are smuggled).
+        """
+        old_lib = _old_packages_dir(self.project_dir)
+        if old_lib is not None and not config.suppress_stdout:
+            print(f"davos: Project {self.name!r} has packages installed by "
+                  f"davos 0.2 in {old_lib}, which this version doesn't use (it "
+                  f"installs into {self.env_dir}); delete {old_lib} to free its "
+                  "space once no davos 0.2 uses this Project.")
 
     def _check_location(self):
         """Refuse a Project directory or environment that is not a real directory in place."""
@@ -1364,6 +1384,26 @@ def _project_dirs():
         raise ProjectEnvironmentError(_unusable_home_message(DAVOS_PROJECT_DIR, e)) from e
 
 
+def _old_packages_dir(project_dir):
+    """
+    `<project_dir>/lib` if davos 0.2 installed packages there, else `None`.
+
+    davos 0.2 installed with `pip install --user` and `PYTHONUSERBASE`
+    set to the Project directory: `lib/pythonX.Y/site-packages` (or
+    `lib/python/site-packages` for a macOS framework Python).
+    """
+    lib = project_dir / 'lib'
+    try:
+        if lib.is_symlink() or not lib.is_dir():
+            return None
+        for site_packages in sorted(lib.glob('python*/site-packages')):
+            if site_packages.is_dir() and any(site_packages.iterdir()):
+                return lib
+    except OSError:
+        return None
+    return None
+
+
 def _metadata_is_name_only(metadata_file):
     """Whether `metadata_file` is metadata holding nothing but (at most) a Project name."""
     try:
@@ -1634,9 +1674,56 @@ def _name_max():
         return limit if limit > 0 else _DEFAULT_NAME_MAX
 
 
+# errors `pathlib` reads as "nothing is there" in `is_dir()`/`is_file()`
+_NOT_THERE_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
+# their Windows counterparts (ERROR_NOT_READY, ERROR_INVALID_NAME,
+# ERROR_CANT_RESOLVE_FILENAME)
+_NOT_THERE_WINERRORS = frozenset({21, 123, 1921})
+
+
+def _path_kind(path, project_name):
+    """
+    What is at the notebook/script `path` the user named as `project_name`.
+
+    `'dir'`, `'file'`, `'other'` (e.g. a socket), or `None` if nothing
+    is there. Unlike `Path.is_dir()`/`is_file()`, which raise some
+    `OSError`s on one Python version and return `False` on another,
+    an error that doesn't mean "nothing is there" (e.g. a file-name
+    part longer than the file system allows, or a directory that may
+    not be searched) is always a `DavosProjectError`.
+
+    Raises
+    ------
+    davos.core.exceptions.DavosProjectError
+        If `path` can't be checked.
+    """
+    try:
+        mode = os.stat(path).st_mode
+    except OSError as e:
+        if (
+                e.errno in _NOT_THERE_ERRNOS or
+                getattr(e, 'winerror', None) in _NOT_THERE_WINERRORS
+        ):
+            return None
+        raise DavosProjectError(
+            f"Invalid project name: {project_name!r}. Can't check '{path}': "
+            f"{e.strerror or e}."
+        ) from e
+    except ValueError:
+        # e.g. a character the operating system can't take in a path
+        return None
+    if stat.S_ISDIR(mode):
+        return 'dir'
+    if stat.S_ISREG(mode):
+        return 'file'
+    return 'other'
+
+
 def _project_type_of(name):
     """`AbstractProject` for a notebook/script path that is no file, else `ConcreteProject`."""
-    if PATHSEP in name and not Path(name).is_file():
+    # (os.path.isfile: a name read from the disk that can't be checked
+    # is no file, whatever the Python version)
+    if PATHSEP in name and not os.path.isfile(name):
         return AbstractProject
     return ConcreteProject
 
@@ -1795,13 +1882,14 @@ def _get_project_name_type(project_name):
                 "notebook file. Notebook file names must contain at least one "
                 "character."
             )
-        if nb_path.is_dir():
+        nb_kind = _path_kind(nb_path, project_name)
+        if nb_kind == 'dir':
             raise DavosProjectError(
                 f"Invalid project name: {project_name!r}. Project names ending"
-                "in '.ipynb' must point to Jupyter notebook files. "
+                " in '.ipynb' must point to Jupyter notebook files. "
                 f"'{nb_path}' is a directory."
             )
-        if nb_path.is_file():
+        if nb_kind == 'file':
             # one Project per file, however its path is spelled
             nb_path = _on_disk_spelling(nb_path)
         else:
@@ -1820,13 +1908,14 @@ def _get_project_name_type(project_name):
                 "ending in '.py' must be a valid path to a Python script. "
                 "Script file names must contain at least one character."
             )
-        if script_path.is_dir():
+        script_kind = _path_kind(script_path, project_name)
+        if script_kind == 'dir':
             raise DavosProjectError(
                 f"Invalid project name: {project_name!r}. Project names ending"
                 f" in '.py' must point to Python script files. '{script_path}'"
                 " is a directory."
             )
-        if script_path.is_file():
+        if script_kind == 'file':
             script_path = _on_disk_spelling(script_path)
         else:
             project_type = AbstractProject

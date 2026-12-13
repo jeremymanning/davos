@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import secrets
 import signal
 import socket
@@ -20,7 +21,7 @@ import pytest
 
 from davos.core.notebook_path import LOOKUP_BUDGET, LOOKUP_TIMEOUT, notebook_from_sessions, running_servers
 
-from .helpers import _api, make_notebook, open_session, require_or_skip, run_in_kernel, run_in_session_kernel, start_jupyter_server
+from .helpers import _PortTaken, _api, _port_taken_message, _start_jupyter_server_once, make_notebook, open_session, require_or_skip, run_in_kernel, run_in_session_kernel, start_jupyter_server
 
 FAILED = "Failed to identify notebook path"
 
@@ -87,6 +88,31 @@ def test_lookup_path_with_spaces_and_unicode(tmp_path):
     assert not [w for w in res["warnings"] if FAILED in w], res["warnings"]
 
 
+# F3: server files whose "url" urllib can't parse (an unclosed IPv6 bracket raises in
+# urlsplit; a port over 65535 and a non-numeric port raise in `.port`), and one with no host
+_MALFORMED_URLS = {
+    "bad-ipv6": "http://[::1/",
+    "bad-port": "http://127.0.0.1:99999/",
+    "word-port": "http://localhost:eight/",
+    "no-host": "http:///lab",
+}
+
+
+def test_running_servers_skips_unparsable_urls(tmp_path):
+    """F3: one malformed server file is skipped; it doesn't abort the whole list."""
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    good = runtime / "jpserver-good.json"
+    good.write_text(json.dumps({"url": "http://127.0.0.1:8888/", "token": "", "root_dir": str(tmp_path)}),
+                    encoding="utf-8")
+    now = time.time()
+    os.utime(good, (now - 10, now - 10))
+    for stem, url in _MALFORMED_URLS.items():
+        bad = runtime / f"jpserver-{stem}.json"
+        bad.write_text(json.dumps({"url": url, "token": "", "root_dir": str(tmp_path)}), encoding="utf-8")
+    assert [s.url for s in running_servers(runtime)] == ["http://127.0.0.1:8888/"]
+
+
 def test_lookup_skips_dead_and_unauthorized_servers(tmp_path):
     """Review Focus 1: a stale file of a dead server and a password-only server are skipped within the budget."""
     _require_servers()
@@ -105,14 +131,18 @@ def test_lookup_skips_dead_and_unauthorized_servers(tmp_path):
         with pytest.raises(ProcessLookupError):
             os.kill(dead.pid, 0)
         # a random password, hashed into the server's PasswordIdentityProvider (empty token)
-        login = {"password": secrets.token_hex(16)}
-        with start_jupyter_server("server", tmp_path / "pw", env, **login) as pw:
+        with start_jupyter_server("server", tmp_path / "pw", env, password_only=True) as pw:
             assert pw.token == ""
             # newest first: the stale file, then the password-only server, then the owner
             now = time.time()
             os.utime(runtime / f"jpserver-{owner.pid}.json", (now - 20, now - 20))
             os.utime(runtime / f"jpserver-{pw.pid}.json", (now - 10, now - 10))
             os.utime(dead_file, (now, now))
+            # F3: files whose URL can't be parsed (no pid, so only the URL can rule them out), newest of all
+            for stem, url in _MALFORMED_URLS.items():
+                bad = runtime / f"jpserver-{stem}.json"
+                bad.write_text(json.dumps({"url": url, "token": "", "root_dir": str(tmp_path)}), encoding="utf-8")
+                os.utime(bad, (now + 10, now + 10))
 
             res = json.loads(run_in_session_kernel(owner, kid, LOOKUP_CELL))
             in_test_process = running_servers(runtime)
@@ -139,6 +169,37 @@ def test_lookup_skips_dead_and_unauthorized_servers(tmp_path):
     texts = [json.dumps(res), json.dumps(fail), repr(in_test_process)]
     for token in (owner.token, dead.token):
         assert token and not any(token in text for text in texts)
+
+
+@pytest.mark.parametrize("app", ["server", "lab", "notebook", "nbclassic"])
+def test_server_start_on_a_taken_port_is_told_apart(tmp_path, app):
+    """F13: the helper retries only when jupyter_server says *its* port is taken, not on any "is not available"."""
+    _require_servers()
+    module = {"server": "jupyter_server", "lab": "jupyterlab", "notebook": "notebook", "nbclassic": "nbclassic"}[app]
+    if importlib.util.find_spec(module) is None:
+        require_or_skip("jupyter-servers", f"{module} not importable")
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen()
+        port = holder.getsockname()[1]
+        with pytest.raises(_PortTaken, match=re.escape(_port_taken_message(port))):
+            with _start_jupyter_server_once(app, tmp_path / "taken" / "root", {"DAVOS_HOME": str(tmp_path / "h")},
+                                            port=port):
+                pass
+    # another start-up failure that says "... is not available": the server's
+    # Python stops at start-up (sitecustomize) with such a message
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    (site_dir / "sitecustomize.py").write_text(
+        "import os, sys\nsys.stderr.write(\"ERROR: kernel spec 'python3' is not available.\\n\")\n"
+        "sys.stderr.flush()\nos._exit(1)\n"
+    )
+    env = {"DAVOS_HOME": str(tmp_path / "h"), "PYTHONPATH": str(site_dir)}
+    with pytest.raises(RuntimeError, match="exited with 1") as excinfo:
+        with _start_jupyter_server_once(app, tmp_path / "other" / "root", env):
+            pass
+    assert "kernel spec 'python3' is not available" in str(excinfo.value)
+    assert not isinstance(excinfo.value, _PortTaken), excinfo.value
 
 
 def test_lookup_never_raises_without_servers(tmp_path):
@@ -368,8 +429,6 @@ print(json.dumps({'import_s': t1 - t0, 'refresh_s': t2 - t1, 'error': err, 'proj
         res = json.loads(run_in_kernel(cell, env, timeout=60))
     finally:
         trickling.close()
-    print(f"lookup times against {count} trickling servers: {res['import_s']:.3f} s (import), "
-          f"{res['refresh_s']:.3f} s (refresh)")
     assert res["project"] == "davos-fallback"
     assert res["error"].startswith("ProjectNotebookNotFoundError: ")
     # 2 s + 2 s + the last second of the budget: the 4th server is never asked
@@ -377,7 +436,6 @@ print(json.dumps({'import_s': t1 - t0, 'refresh_s': t2 - t1, 'error': err, 'proj
     for elapsed in (res["import_s"], res["refresh_s"]):
         assert LOOKUP_BUDGET - 0.5 < elapsed < LOOKUP_BUDGET + 0.5, res
     # review round 2: no request thread outlives the lookup, no socket is left unclosed
-    print(f"lookup threads ended {res['threads_end_s']:.3f} s after the lookup")
     assert res["alive"] == 0, res
     assert res["resource_warnings"] == [], res
 

@@ -180,6 +180,8 @@ class NotebookFile(pytest.File):
         super().__init__(*args, **kwargs)
         self._results: Optional[dict[str, tuple[str, str]]] = None
         self._error: Optional[str] = None
+        # the kernel process's own stderr (its log), shown with failures only
+        self._kernel_log = ""
 
     @staticmethod
     def process_decorators(decs_asts: list[ast.expr]) -> list[pytest.MarkDecorator]:
@@ -251,9 +253,14 @@ class NotebookFile(pytest.File):
                 )
 
             client.on_notebook_start = start_frontend
+        # pytest runs with --capture=no: the kernel's log (e.g. ipykernel's
+        # "running over TCP without encryption" warning) goes to a file
+        # instead of the test output (nbclient passes `stderr` on to the
+        # kernel's Popen); failures show it. Cell output arrives over iopub.
+        kernel_stderr = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
         try:
             with frontend:
-                client.execute()
+                client.execute(stderr=kernel_stderr)
         except CellExecutionError as exc:
             self._error = "notebook execution stopped at a failing cell:\n" + _ANSI_REGEX.sub("", str(exc))
         except Exception as exc:  # DeadKernelError, CellTimeoutError, ...
@@ -268,15 +275,24 @@ class NotebookFile(pytest.File):
                 shutil.rmtree(runtime_dir, ignore_errors=True)
             # results of cells that did run are kept; the run is never repeated
             self._results = parse_results(nb)
+            kernel_stderr.seek(0)
+            self._kernel_log = kernel_stderr.read().strip()
+            kernel_stderr.close()
+
+    def _with_kernel_log(self, detail: str) -> str:
+        if not self._kernel_log:
+            return detail
+        return f"{detail}\n\nkernel log (stderr of the kernel process):\n{self._kernel_log}"
 
     def result_for(self, name: str) -> tuple[str, str]:
         self.execute()
         assert self._results is not None
         if name in self._results:
-            return self._results[name]
+            status, detail = self._results[name]
+            return (status, self._with_kernel_log(detail) if status == "FAILED" else detail)
         if self._error is not None:
-            return ("FAILED", f"no result for {name}; {self._error}")
-        return ("FAILED", f"no result for {name}: run_tests() did not report it")
+            return ("FAILED", self._with_kernel_log(f"no result for {name}; {self._error}"))
+        return ("FAILED", self._with_kernel_log(f"no result for {name}: run_tests() did not report it"))
 
 
 class NotebookTest(pytest.Item):

@@ -79,32 +79,69 @@ def require_or_skip(tool: str, reason: str) -> NoReturn:
     pytest.skip(f"{tool} is not installed: {reason}")
 
 
+class KernelStderr:
+    """A kernel process's own stderr (its log) in a temporary file: off the terminal, attached to errors.
+
+    pytest runs with `--capture=no`, so a kernel started with the test
+    process's stderr would print its log (e.g. ipykernel's "Kernel is running
+    over TCP without encryption" warning, debugpy's frozen-modules note) into
+    the test output. Pass `file` as `stderr=` to `start_new_kernel` (forwarded
+    to `Popen` by jupyter_client's provisioner, and kept for restarts); cell
+    output is unaffected (it arrives over the kernel's iopub channel). Use
+    `attached()` around the code that talks to the kernel: an exception
+    leaving it gets the log as a note.
+    """
+
+    NOTE_HEADER = "kernel log (stderr of the kernel process):\n"
+
+    def __init__(self) -> None:
+        self.file = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
+
+    def text(self) -> str:
+        """Everything the kernel process wrote to its stderr so far."""
+        self.file.flush()
+        self.file.seek(0)
+        return self.file.read().strip()
+
+    def attach_to(self, error: BaseException) -> None:
+        text = self.text()
+        if text:
+            error.add_note(self.NOTE_HEADER + text)
+
+    @contextlib.contextmanager
+    def attached(self) -> Iterator[None]:
+        try:
+            yield
+        except Exception as e:
+            self.attach_to(e)
+            raise
+
+    def close(self) -> None:
+        self.file.close()
+
+
 @contextlib.contextmanager
 def _started_kernel(kernel_name: str, env: Mapping[str, str], cwd: Path | None = None) -> Iterator[tuple[Any, Any]]:
     """Start a real kernel (`start_new_kernel`); yield (manager, client); shut it down after.
 
-    The kernel process's own stderr (its log, e.g. ipykernel's "Kernel is
-    running over TCP without encryption" warning at startup) goes to a
-    temporary file instead of the terminal (pytest runs with
-    `--capture=no`); if the body raises, that log is added to the
-    exception as a note. Cell output is unaffected: it arrives over the
-    kernel's iopub channel.
+    The kernel process's stderr goes to a `KernelStderr`; if the kernel
+    doesn't start or the body raises, that log is added to the exception as
+    a note.
     """
-    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
-        manager, client = start_new_kernel(
-            kernel_name=kernel_name, env=dict(env), stderr=log, **({} if cwd is None else {"cwd": str(cwd)})
-        )
-        try:
-            yield manager, client
-        except Exception as e:
-            log.seek(0)
-            kernel_log = log.read().strip()
-            if kernel_log:
-                e.add_note(f"kernel log (stderr of the kernel process):\n{kernel_log}")
-            raise
-        finally:
-            client.stop_channels()
-            manager.shutdown_kernel(now=True)
+    stderr = KernelStderr()
+    try:
+        with stderr.attached():
+            manager, client = start_new_kernel(
+                kernel_name=kernel_name, env=dict(env), stderr=stderr.file,
+                **({} if cwd is None else {"cwd": str(cwd)}),
+            )
+            try:
+                yield manager, client
+            finally:
+                client.stop_channels()
+                manager.shutdown_kernel(now=True)
+    finally:
+        stderr.close()
 
 
 def run_in_kernel(
@@ -402,6 +439,9 @@ def _api(server: ServerHandle, method: str, path: str, body: object = None, time
 
 # Jupyter's own environment variables that would point a test server at the
 # user's Jupyter setup; they are removed from the server's environment.
+# the environment variables davos's IDE detection reads (`davos.core.restart.ide_name`):
+# tests drop them from the inherited environment and set them when they want an IDE
+IDE_ENV_VARS = ("PYCHARM_HOSTED", "TERMINAL_EMULATOR")
 _USER_JUPYTER_VARS = ("JUPYTER_PATH", "JUPYTER_CONFIG_PATH", "JUPYTER_TOKEN", "JPY_SESSION_NAME")
 
 
@@ -412,10 +452,7 @@ def start_jupyter_server(
     env: Mapping[str, str],
     *,
     token: str | None = "<random>",
-    # the name and its annotation are on separate lines because the
-    # pre-commit secrets check matches the name followed by ":" or "="
-    password
-    : str | None = None,
+    password_only: bool = False,
     base_url: str = "/",
 ) -> Iterator[ServerHandle]:
     """Run a real Jupyter server (`<app>` with this interpreter) serving `root`; stop it (and its kernels) on exit.
@@ -427,8 +464,9 @@ def start_jupyter_server(
     `sys.executable -m <its module>`, so the dev environment's server and
     kernel run whatever PATH says. `token` "<random>" (default) means a
     fresh random token; `None` or "" means no token (authentication off
-    unless a password is given). A `password` (keyword) is hashed into the
-    `PasswordIdentityProvider` and the token is empty: a password-only server.
+    unless `password_only`). With `password_only` (keyword), a fresh random
+    password is hashed into the `PasswordIdentityProvider` and the token is
+    empty: a server that only a password opens, which no test knows.
     The server counts as ready when `GET <base_url>api/status` gets any HTTP
     reply (an unauthenticated request gets 403). `base_url` (keyword; starts
     and ends with "/") is the server's `ServerApp.base_url`, as JupyterHub
@@ -437,7 +475,7 @@ def start_jupyter_server(
     with contextlib.ExitStack() as stack:
         for attempt in range(5):
             try:
-                server = stack.enter_context(_start_jupyter_server_once(app, root, env, token=token, password=password,
+                server = stack.enter_context(_start_jupyter_server_once(app, root, env, token=token, password_only=password_only,
                                                                          base_url=base_url))
                 break
             except _PortTaken:
@@ -450,6 +488,15 @@ class _PortTaken(RuntimeError):
     """The free port found for a server was taken by another process before the server bound it."""
 
 
+def _port_taken_message(port: int) -> str:
+    """What jupyter_server logs (critical) when it can't bind `port` with `port_retries=0`, then exits.
+
+    jupyter_server/serverapp.py (`ServerApp._bind_http_server_tcp`, 2.x).
+    Its own port is in it, so no other start-up failure reads as this one.
+    """
+    return f"ERROR: the Jupyter server could not be started because port {port} is not available."
+
+
 @contextlib.contextmanager
 def _start_jupyter_server_once(
     app: Literal["server", "lab", "notebook", "nbclassic"],
@@ -457,23 +504,25 @@ def _start_jupyter_server_once(
     env: Mapping[str, str],
     *,
     token: str | None = "<random>",
-    # the name and its annotation are on separate lines because the
-    # pre-commit secrets check matches the name followed by ":" or "="
-    password
-    : str | None = None,
+    password_only: bool = False,
     base_url: str = "/",
+    port: int | None = None,
 ) -> Iterator[ServerHandle]:
-    """One start attempt of `start_jupyter_server`; raises `_PortTaken` when the chosen port was taken first."""
+    """One start attempt of `start_jupyter_server`; raises `_PortTaken` when the chosen port was taken first.
+
+    `port` (keyword): the port to use (default: one that is free now).
+    """
     from jupyter_server.auth import passwd
 
     root.mkdir(parents=True, exist_ok=True)
     base = root.parent
     runtime_dir = base / "runtime"
-    if password is not None or token is None:
+    if password_only or token is None:
         token = ""
     elif token == "<random>":
         token = secrets.token_hex(24)
-    port = _free_port()
+    if port is None:
+        port = _free_port()
     module = {"server": "jupyter_server", "lab": "jupyterlab", "notebook": "notebook", "nbclassic": "nbclassic"}[app]
     cmd = [
         sys.executable, "-m", module, "--no-browser", f"--port={port}", "--ServerApp.port_retries=0",
@@ -483,8 +532,8 @@ def _start_jupyter_server_once(
         raise ValueError(f"base_url must start and end with '/': {base_url!r}")
     if base_url != "/":
         cmd.append(f"--ServerApp.base_url={base_url}")
-    if password is not None:
-        cmd += ["--PasswordIdentityProvider.hashed_password", passwd(password)]
+    if password_only:
+        cmd += ["--PasswordIdentityProvider.hashed_password", passwd(secrets.token_hex(16))]
     full_env = {k: v for k, v in os.environ.items() if k not in _USER_JUPYTER_VARS}
     full_env |= dict(env)
     full_env |= {
@@ -508,7 +557,7 @@ def _start_jupyter_server_once(
         while True:
             if proc.poll() is not None:
                 text = log_tail()
-                if "is not available" in text:
+                if _port_taken_message(port) in text:
                     raise _PortTaken(f"jupyter {app}: port {port} was taken:\n{text}")
                 raise RuntimeError(f"jupyter {app} exited with {proc.returncode}:\n{text}")
             if time.monotonic() > deadline:

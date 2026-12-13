@@ -45,7 +45,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Install davos and test dependencies
         # The CI runner's own Python is the throwaway kernel environment, so
         # install into it directly (--system) rather than into a virtualenv.
@@ -59,7 +59,7 @@ jobs:
           DAVOS_HOME="$(mktemp -d)" python -m mypy.stubtest davos
           --allowlist stubtest-allowlist.txt
       - name: Lint the workflows
-        run: uvx --from actionlint-py actionlint .github/workflows/ci-tests.yml
+        run: uvx --from actionlint-py actionlint .github/workflows/ci-tests.yml .github/workflows/colab-hosted.yml
 
   tests:
     if: github.event_name != 'schedule'
@@ -88,7 +88,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           allow-prereleases: true
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Choose the IPython requirement
         run: |
           case "$IPYTHON_VERSION" in
@@ -118,7 +118,7 @@ jobs:
         shell: bash -el {0}
     steps:
       - uses: actions/checkout@v7
-      - uses: conda-incubator/setup-miniconda@v4.1.0
+      - uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
         with:
           miniforge-version: latest
           python-version: "3.13"
@@ -164,7 +164,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Install davos, the test dependencies and the Jupyter front-ends
         # The CI runner's own Python is the throwaway environment (--system).
         run: |
@@ -219,7 +219,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ steps.runtime.outputs.python }}
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Install the Colab-like environment and davos
         # The runner's Python is the throwaway Colab-like environment, so
         # install into it directly (--system). anywidget, pillow and

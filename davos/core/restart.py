@@ -142,17 +142,35 @@ def restart_can_help(conflicts: tuple[PlannedChange, ...]) -> bool:
 
 def ide_name() -> str | None:
     """
-    The IDE running this notebook: `"VS Code"` (its kernels define
-    `__vsc_ipynb_file__` in the user namespace; `VSCODE_PID` is set in
-    its processes), `"PyCharm"` (`PYCHARM_HOSTED=1`), or `None`.
+    The IDE whose notebook runs this kernel: `"VS Code"`, `"PyCharm"`,
+    or `None` (also without a kernel: an IDE's notebook runs one).
+
+    An environment variable is inherited by every process started
+    under the one it was set for, so a variable is no proof that this
+    kernel's notebook is in an IDE: `jupyter lab` started in an IDE's
+    terminal passes it to the kernels of notebooks open in a browser.
+
+    - VS Code: its Jupyter extension defines `__vsc_ipynb_file__` in
+      the kernel's user namespace (as the notebook lookup relies on).
+      `VSCODE_PID` is not read: VS Code sets it in every process it
+      starts, its terminals included.
+    - PyCharm: `PYCHARM_HOSTED=1`, unless the process tree passed
+      through a JetBrains terminal (`TERMINAL_EMULATOR=
+      JetBrains-JediTerm`), whose kernels are started by a server the
+      user ran there.
     """
     from davos import config
 
     shell = config.ipython_shell
+    if getattr(shell, "kernel", None) is None:
+        return None
     user_ns = getattr(shell, "user_ns", None) or {}
-    if "__vsc_ipynb_file__" in user_ns or "VSCODE_PID" in os.environ:
+    if "__vsc_ipynb_file__" in user_ns:
         return "VS Code"
-    if os.environ.get("PYCHARM_HOSTED") == "1":
+    if (
+        os.environ.get("PYCHARM_HOSTED") == "1"
+        and os.environ.get("TERMINAL_EMULATOR") != "JetBrains-JediTerm"
+    ):
         return "PyCharm"
     return None
 

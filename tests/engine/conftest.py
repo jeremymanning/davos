@@ -16,7 +16,7 @@ import pytest
 
 from davos.core.installers.base import InstallTarget
 
-from .helpers import REPO, create_conda_env, installer_command, make_notebook, require_or_skip
+from .helpers import IDE_ENV_VARS, REPO, create_conda_env, installer_command, make_notebook, require_or_skip
 
 if TYPE_CHECKING:
     from davos.core.project import ConcreteProject
@@ -246,10 +246,10 @@ def nb_env(tmp_path: Path) -> dict[str, str]:
 
     `JPY_SESSION_NAME` names the notebook (as jupyter_server sets it), so
     `import davos` activates that notebook's Project. The IDE markers
-    `VSCODE_PID` and `PYCHARM_HOSTED` are dropped from the inherited
+    davos reads (`IDE_ENV_VARS`) are dropped from the inherited
     environment: a test sets them itself when it wants an IDE.
     """
-    env = {k: v for k, v in os.environ.items() if k not in ("VSCODE_PID", "PYCHARM_HOSTED")}
+    env = {k: v for k, v in os.environ.items() if k not in IDE_ENV_VARS}
     env["DAVOS_HOME"] = str(tmp_path / "home")
     env["JPY_SESSION_NAME"] = str(make_notebook(tmp_path / "nb.ipynb"))
     return env

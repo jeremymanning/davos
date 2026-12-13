@@ -1,6 +1,8 @@
 """The headless notebook runner (tests/conftest.py): real pytest, real notebook, real kernel."""
 
+import io
 import os
+import sys
 from pathlib import Path
 
 import nbformat
@@ -9,6 +11,19 @@ import pytest
 from .helpers import REPO, run_in_kernel
 
 TESTS_DIR = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture(autouse=True)
+def _inner_runs_off_the_terminal(monkeypatch):
+    """pytester also writes each inner run's report (deliberate failures included) to `sys.stdout`/`sys.stderr`.
+
+    Those copies go to buffers here, not the terminal (the suite runs with
+    `--capture=no`, where capture fixtures pass output through). Each test
+    has the same text in its `RunResult` (`result.stdout`/`stderr`), which
+    its assertions match against and show when they fail.
+    """
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    monkeypatch.setattr(sys, "stderr", io.StringIO())
 
 
 @pytest.fixture(autouse=True)
@@ -54,6 +69,36 @@ def test_runner_round_trips_html_special_characters_in_failures(pytester):
     result.assert_outcomes(failed=1)
     result.stdout.fnmatch_lines(["*assert '</div>' == '&amp;', 'got </div> & <b>x</b>'*",
                                  "*AssertionError: got </div> & <b>x</b>*"])
+
+
+@pytest.mark.parametrize("ending", ["failed-test", "dead-kernel"])
+def test_runner_keeps_kernel_stderr_off_the_terminal_and_attaches_it_to_failures(pytester, ending):
+    """F10: the notebook kernel's own log (fd 2 of its process) is no test output; failures carry it.
+
+    The inner pytest runs as the suite does (`--capture=no`) in a subprocess,
+    so whatever reaches its terminal is in `result.stdout`/`result.stderr`.
+    """
+    pytester.makeconftest((TESTS_DIR / "conftest.py").read_text())
+    (pytester.path / "utils.py").write_text((TESTS_DIR / "utils.py").read_text())
+    last = "run_tests()" if ending == "failed-test" else "os._exit(1)"
+    _write_nb(pytester, "test_kernel_log.ipynb", [
+        NB_TYPE,
+        "import os, sys\nfrom utils import run_tests\nsys.__stderr__.write('kernel-process-stderr\\n')\nsys.__stderr__.flush()",
+        "def test_ok():\n    pass",
+        "def test_bad():\n    assert False, 'deliberate'",
+        last])
+    result = pytester.runpytest_subprocess("test_kernel_log.ipynb", "-p", "no:cacheprovider", "--capture=no")
+    out, err = result.stdout.str(), result.stderr.str()
+    assert "kernel-process-stderr" not in err and "IPKernelApp" not in err, err
+    if ending == "failed-test":
+        result.assert_outcomes(passed=1, failed=1)
+        expected = 1
+    else:
+        result.assert_outcomes(failed=2)
+        expected = 2
+    # in each failure's report, after the failure itself
+    assert out.count("kernel log (stderr of the kernel process):") == expected, out
+    assert out.count("kernel-process-stderr") == expected, out
 
 
 def test_runner_reports_dead_kernel_once_for_every_test(pytester, monkeypatch):
@@ -164,6 +209,28 @@ def test_workflow_required_tools_are_known():
     text = (REPO / ".github" / "workflows" / "ci-tests.yml").read_text()
     for value in re.findall(r"DAVOS_REQUIRE_TOOLS:\s*(\S+)", text):
         assert set(value.split(",")) <= set(KNOWN_TOOLS), value
+
+
+def test_workflows_pin_third_party_actions_by_commit():
+    """F11: an action outside GitHub's own `actions/` is pinned to a full commit SHA, its tag in a comment."""
+    import re
+
+    for workflow in sorted((REPO / ".github" / "workflows").glob("*.yml")):
+        for line in workflow.read_text().splitlines():
+            m = re.match(r"\s*-?\s*uses:\s*([^@\s]+)@(\S+)(.*)$", line)
+            if m is None or m[1].startswith("actions/"):
+                continue
+            assert re.fullmatch(r"[0-9a-f]{40}", m[2]) and re.fullmatch(r"\s+# v\d+(\.\d+)*", m[3]), (workflow.name, line)
+
+
+def test_ci_lints_every_workflow():
+    """F11: the lint job runs actionlint on every workflow file (the credential workflow included)."""
+    import re
+
+    text = (REPO / ".github" / "workflows" / "ci-tests.yml").read_text()
+    (command,) = re.findall(r"run: uvx --from actionlint-py actionlint (.*)", text)
+    files = sorted(f".github/workflows/{p.name}" for p in (REPO / ".github" / "workflows").glob("*.yml"))
+    assert sorted(command.split()) == files, command
 
 
 def test_runner_colab_mode(pytester, monkeypatch):
