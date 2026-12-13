@@ -3,6 +3,7 @@
 import functools
 import html
 import inspect
+import json
 import math
 import os
 import re
@@ -467,7 +468,25 @@ class raises:
         return True
 
 
+#: `run_tests()` also prints its results as one line of JSON when this
+#: environment variable is "1" (the hosted-Colab runner, tests/colab/hosted.py,
+#: reads it from the kernel's output)
+RESULTS_STDOUT_VAR = 'DAVOS_TEST_RESULTS_STDOUT'
+#: start of that line; the rest is `{test name: [status, detail]}`
+RESULTS_PREFIX = 'DAVOS-RESULTS '
+
+
 def run_tests() -> None:
+    """
+    Run every `test_*` function defined in the calling notebook.
+
+    Each result is displayed as a `<div id='<name>_result'>` (read by
+    tests/conftest.py). When `DAVOS_TEST_RESULTS_STDOUT=1`, the results
+    are also printed as one line, `DAVOS-RESULTS <json>`, mapping each
+    test's name to `[status, detail]`: status is PASSED, SKIPPED (detail:
+    the reason) or FAILED (detail: the traceback); detail is "" for
+    PASSED.
+    """
     caller_globals = inspect.currentframe().f_back.f_globals
     tests: List[Tuple[str, types.FunctionType]] = []
     for name, obj in caller_globals.items():
@@ -476,6 +495,7 @@ def run_tests() -> None:
 
     longest_name_len = len(max((t[0] for t in tests), key=len))
     print(f"collected {len(tests)} items\n")
+    results: Dict[str, Tuple[str, str]] = {}
     for test_name, test_func in tests:
         # need at least 1 space between test name and result for parsing
         whitespace = ' ' * (longest_name_len - len(test_name) + 1)
@@ -483,6 +503,7 @@ def run_tests() -> None:
         if skip_reason is not None:
             reason_esc: str = f"({html.escape(skip_reason)})"
             status = f'SKIPPED{whitespace}{reason_esc}'
+            results[test_name] = ('SKIPPED', skip_reason)
         else:
             try:
                 with open(os.devnull, 'w') as devnull, redirect_stdout(devnull):
@@ -490,10 +511,16 @@ def run_tests() -> None:
             except Exception as e:
                 tb = format_traceback(e)
                 status = f'FAILED\n{tb}\n{"-" * 75}'
+                results[test_name] = ('FAILED', html.unescape(tb))
             else:
                 status = 'PASSED'
+                results[test_name] = ('PASSED', '')
 
         html_ = (f"<div id='{test_name}_result' style=\"white-space:pre\">"
                  f"{test_name}{whitespace}{status}</div>")
         # noinspection PyTypeChecker
         display_html(html_, raw=True)
+
+    if os.environ.get(RESULTS_STDOUT_VAR) == '1':
+        # one line: json.dumps escapes the newlines in tracebacks
+        print(RESULTS_PREFIX + json.dumps(results), flush=True)
