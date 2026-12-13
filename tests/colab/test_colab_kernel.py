@@ -32,7 +32,9 @@ from engine.test_notebook_path import _TricklingServer
 HERE = Path(__file__).resolve().parent
 KERNEL = "colab"
 COLAB_MIME = "application/vnd.colab-display-data+json"
-RESTART_NOTE = "Restart the kernel, then run the cells again."
+RESTART_NOTE = "Restart the session (Runtime > Restart session), then run the cells again."
+# the note in a plain Jupyter kernel (the python3 variants of the tests below)
+JUPYTER_RESTART_NOTE = "Restart the kernel, then run the cells again."
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -80,9 +82,8 @@ def test_colab_name_from_server_session(tmp_path):
         out = run_in_session_kernel(
             s,
             kernel_id,
-            # jupyter_server sets JPY_SESSION_NAME; Colab's CLI sessions don't (E9), browser Colab does,
-            # and davos ignores it in Colab (G7), so the popped variable changes nothing here (F6)
-            "import os, time\nos.environ.pop('JPY_SESSION_NAME', None)\n"
+            # davos ignores JPY_SESSION_NAME in Colab (G7)
+            "import time\n"
             "t = time.monotonic()\nimport davos\ndt = time.monotonic() - t\n"
             "print(davos.config.environment, '|', davos.config.project.name, '|', round(dt, 2))",
         )
@@ -94,8 +95,8 @@ def test_colab_name_from_server_session(tmp_path):
 
 def test_colab_name_with_space_from_server_session(tmp_path):
     """G6: Colab URL-quotes the session's notebook name (check 1b: 'davos%20manual%20check%20100%25.ipynb'
-    for "davos manual check 100%.ipynb"); davos unquotes it, as commit 53f8379 (2023) did. Here
-    without JPY_SESSION_NAME (a kernel Colab's server didn't start, E9)."""
+    for "davos manual check 100%.ipynb"); davos unquotes it, as commit 53f8379 (2023) did.
+    davos ignores JPY_SESSION_NAME in Colab (G7)."""
     spec_dir = _colab_spec_dir()
     env = {"DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_PATH": str(spec_dir.parents[1])}
     with start_jupyter_server("server", tmp_path / "root", env) as s:
@@ -103,7 +104,7 @@ def test_colab_name_with_space_from_server_session(tmp_path):
         out = run_in_session_kernel(
             s,
             kernel_id,
-            "import os, json\nos.environ.pop('JPY_SESSION_NAME', None)\nimport davos\n"
+            "import json\nimport davos\n"
             "from davos.core.notebook_path import colab_notebook_name\n"
             "print(json.dumps([davos.config.project.name, colab_notebook_name()]))",
         )
@@ -113,6 +114,7 @@ def test_colab_name_with_space_from_server_session(tmp_path):
 # Recorded in hosted Colab, 2026-12-13 (colab-browser-check-1.md, check 1b (b)): the server session of
 # a Drive notebook named "davos manual check 100%.ipynb". `path` holds the Drive file id; `name` is the
 # URL-quoted notebook name.
+# The id below is made up (same length and alphabet as the recorded one); the session name is as recorded.
 DRIVE_FILE_ID = "1aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW"
 DRIVE_SESSION_PATH = f"fileId={DRIVE_FILE_ID}"
 DRIVE_SESSION_NAME = "davos%20manual%20check%20100%25.ipynb"
@@ -247,12 +249,12 @@ def test_colab_conflict_shows_restart_button_and_note(tmp_path):  # Task 6 revie
             elif kind == "status" and content["execution_state"] == "idle":
                 break
     res = json.loads("".join(stdout).splitlines()[-1])
-    assert res["notes"] == ["Restart the kernel, then run the cells again."], res
+    assert res["notes"] == [RESTART_NOTE], res
     # the note carries the restart advice, so the message doesn't repeat it (R1)
     message = res["msg"].splitlines()[0]
     assert message == (
         "termcolor 2.4.0 is already imported; smuggling termcolor would change it to 2.3.0 "
-        "(smuggling it before importing termcolor avoids this)."
+        "(running this smuggle before termcolor is imported avoids this)."
     ), res
     assert "Restart the interpreter" not in res["msg"], res
     assert res["elapsed"] < 10, res
@@ -349,11 +351,12 @@ def test_conflict_traceback_shows_the_restart_note_once(tmp_path, kernel):
     shown = _rendered(res["error"])
     # the note carries the restart advice, so the message only names the alternative (R1)
     assert ("ImportedPackageConflictError: termcolor 2.4.0 is already imported; smuggling termcolor would change "
-            "it to 2.3.0 (smuggling it before importing termcolor avoids this).") in shown, shown
+            "it to 2.3.0 (running this smuggle before termcolor is imported avoids this).") in shown, shown
     assert "Restart the interpreter" not in shown, shown
-    assert shown.count(RESTART_NOTE) == 1, shown
+    expected = RESTART_NOTE if kernel == KERNEL else JUPYTER_RESTART_NOTE
+    assert shown.count(expected) == 1, shown
     # the note stays an exception note in every environment
-    assert notes.strip() == repr([RESTART_NOTE]), notes
+    assert notes.strip() == repr([expected]), notes
 
 
 def test_colab_traceback_shows_the_pins_note(tmp_path):

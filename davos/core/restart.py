@@ -83,6 +83,8 @@ _MARKER_GLOB: Final = ".davos-restart-*.json"
 _MARKER_MAX_AGE: Final = 24 * 60 * 60.0
 _KERNEL_ID_RE: Final = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
+# Colab calls it a session (its button and menu say "Restart session")
+_COLAB_NOTE: Final = "Restart the session (Runtime > Restart session), then run the cells again."
 _LOOP_NOTE: Final = (
     "Restarting the kernel did not resolve this conflict: a cell above imports the old "
     "version again. Change that cell, then restart the kernel and run the cells again."
@@ -386,11 +388,12 @@ def _restart_note(error: ImportedPackageConflictError) -> str | None:
     dists = sorted({dist for dist, _ in keys})
     if config.environment == "Colaboratory":
         implementations.prompt_restart_rerun_buttons(dists)
-        return _manual_note(None)
+        return _COLAB_NOTE
     if getattr(config.ipython_shell, "kernel", None) is None:
         # an IPython shell without a kernel (terminal, embedded): no
-        # front-end can show a button or restart it
-        return _manual_note(None)
+        # front-end can show a button or restart it, and there are no cells
+        # to run again, so no note: the message keeps its own advice
+        return None
     if config.auto_rerun and config.project is not None:
         marker = _write_marker(keys)
         if marker is not None:
@@ -424,13 +427,15 @@ def handle_conflict(error: ImportedPackageConflictError) -> None:
     davos -> nothing. VS Code / PyCharm -> a note on restarting by hand.
     The same conflicts again after a restart davos asked for -> a note
     that restarting didn't resolve them (for the rest of that cell too).
-    Colab -> Colab's restart button and a note. An IPython shell without a kernel -> a note. Jupyter
+    Colab -> Colab's restart button and a note. An IPython shell without a
+    kernel -> nothing (the message keeps its own restart advice). Jupyter
     with `auto_rerun` and a Project -> write the restart marker, ask the
     notebook to restart the kernel and rerun the cells, wait up to
     `restart_timeout` seconds; if this returns, delete the marker and
     add a note. Otherwise -> a restart button (nothing waits for it) and
-    a note. Never raises: if something fails, a warning names it and no
-    note is added.
+    a note. When a note is added, the message's own restart advice is
+    dropped (`defer_restart_advice`), since the note gives it. Never raises:
+    if something fails, a warning names it and no note is added.
     """
     try:
         note = _restart_note(error)

@@ -66,7 +66,14 @@ def ide_note(ide: str) -> str:
 # restart advice, so the message only names the alternative (R1)
 DEFERRED_MESSAGE = (
     "termcolor 2.4.0 is already imported; smuggling termcolor would change it to 2.3.0 "
-    "(smuggling it before importing termcolor avoids this)."
+    "(running this smuggle before termcolor is imported avoids this)."
+)
+
+
+# the same conflict where no note is added (an IPython shell without a kernel): the message keeps its own advice
+UNDEFERRED_MESSAGE = (
+    "termcolor 2.4.0 is already imported; smuggling termcolor would change it to 2.3.0. "
+    "Restart the interpreter, or smuggle this before importing termcolor."
 )
 
 
@@ -642,16 +649,18 @@ def test_browser_notebook_of_a_server_started_in_an_ide_terminal_is_no_ide(tmp_p
     assert_restart_advice_once(res, timeout_note(2) if auto_rerun else MANUAL_NOTE)
 
 
-def test_ipython_shell_with_ide_variables_gets_plain_manual_note(run_script):
+def test_ipython_shell_with_ide_variables_gets_no_note(run_script):
     """F5: an IPython shell without a kernel (e.g. in an IDE's terminal or run window) runs no IDE notebook."""
     epilogue = (
         "sh.run_cell('try:\\n    smuggle termcolor  # pip: termcolor==2.3.0\\n'\n"
         "            'except davos.core.exceptions.ImportedPackageConflictError as e:\\n'\n"
-        "            '    print(\"NOTES\", e.__notes__)')\n"
+        "            '    print(\"NOTES\", getattr(e, \"__notes__\", []))\\n    print(\"MSG\", str(e))')\n"
     )
     r = run_script(ipython_script(SMUGGLE_240, epilogue=epilogue), env={"VSCODE_PID": "4242", "PYCHARM_HOSTED": "1"})
     assert r.returncode == 0, r.stderr
-    assert f"NOTES {[MANUAL_NOTE]!r}" in r.stdout, r.stdout
+    # T2: no kernel, so no note (there is no kernel to restart and there are no cells): the message keeps its advice
+    assert "NOTES []" in r.stdout, r.stdout
+    assert f"MSG {UNDEFERRED_MESSAGE}" in r.stdout, r.stdout
 
 
 def test_conflict_without_auto_rerun_gets_manual_note(nb_env):
@@ -732,7 +741,7 @@ def test_plain_python_conflict_gets_no_restart_note(run_script):
 
 
 @pytest.mark.parametrize("auto_rerun", [False, True])
-def test_ipython_shell_without_kernel_gets_manual_note_only(run_script, auto_rerun):  # review M2
+def test_ipython_shell_without_kernel_gets_no_note(run_script, auto_rerun):  # review M2
     """An IPython shell without a kernel (terminal, embedded): no button, no restart request, no wait."""
     epilogue = (
         "import time\n"
@@ -741,12 +750,14 @@ def test_ipython_shell_without_kernel_gets_manual_note_only(run_script, auto_rer
         "t = time.monotonic()\n"
         "sh.run_cell('try:\\n    smuggle termcolor  # pip: termcolor==2.3.0\\n'\n"
         "            'except davos.core.exceptions.ImportedPackageConflictError as e:\\n'\n"
-        "            '    print(\"NOTES\", e.__notes__)')\n"
+        "            '    print(\"NOTES\", getattr(e, \"__notes__\", []))\\n    print(\"MSG\", str(e))')\n"
         "print('ELAPSED', time.monotonic() - t)\n"
     )
     r = run_script(ipython_script(SMUGGLE_240, epilogue=epilogue))
     assert r.returncode == 0, r.stderr
-    assert f"NOTES {[MANUAL_NOTE]!r}" in r.stdout, r.stdout
+    # T2: no kernel, so no note (there is no kernel to restart and there are no cells): the message keeps its advice
+    assert "NOTES []" in r.stdout, r.stdout
+    assert f"MSG {UNDEFERRED_MESSAGE}" in r.stdout, r.stdout
     assert "Javascript" not in r.stdout and WAITING not in r.stdout, r.stdout
     elapsed = float(r.stdout.split("ELAPSED")[-1])
     assert elapsed < NO_WAIT, r.stdout

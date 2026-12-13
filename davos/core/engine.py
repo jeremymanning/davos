@@ -376,7 +376,7 @@ def _restart_advice(dist: str) -> str:
 
 def _advice_before_note(dist: str) -> str:
     """The same advice as `_restart_advice` for when a note follows, which says to restart."""
-    return f"(smuggling it before importing {dist} avoids this)."
+    return f"(running this smuggle before {dist} is imported avoids this)."
 
 
 def defer_restart_advice(error: ImportedPackageConflictError) -> None:
@@ -385,8 +385,8 @@ def defer_restart_advice(error: ImportedPackageConflictError) -> None:
 
     A note that follows the message carries the restart advice (in the
     user's front-end's words), so the message keeps only the alternative:
-    `... would change it to 24.0 (smuggling it before importing six avoids
-    this).` A line that has no such advice (a package imported before
+    `... would change it to 24.0 (running this smuggle before six is
+    imported avoids this).` A line that has no such advice (a package imported before
     davos was) is left as it is.
     """
     message = str(error.args[0])

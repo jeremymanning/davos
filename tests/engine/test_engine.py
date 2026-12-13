@@ -728,6 +728,27 @@ def test_conflict_message_names_the_package_imported_before_davos(run_script):
     )
 
 
+def test_deferred_advice_names_the_smuggled_package_apart_from_the_imported_one(run_script):
+    """T1: yaspin's smuggle would change the imported termcolor: the advice that stays when a note follows
+    must not read as 'smuggle termcolor before importing termcolor'."""
+    r = run_script(
+        "import davos\n"
+        "from davos.core.engine import _conflict_error, defer_restart_advice\n"
+        "from davos.core.installers.base import PlannedChange\n"
+        "e = _conflict_error('yaspin', (PlannedChange('termcolor', '3.3.0', '2.3.0'),))\n"
+        "print(str(e))\n"
+        "defer_restart_advice(e)\n"
+        "print(str(e))"
+    )
+    assert r.returncode == 0, r.stderr
+    before, after = r.stdout.strip().splitlines()[-2:]
+    assert before.endswith("Restart the interpreter, or smuggle this before importing termcolor."), before
+    assert after == (
+        "termcolor 3.3.0 is already imported; smuggling yaspin would change it to 2.3.0 "
+        "(running this smuggle before termcolor is imported avoids this)."
+    ), after
+
+
 # ---------------------------------------------------------------------------
 # uv and the parent environment's imported packages (final review)
 # ---------------------------------------------------------------------------

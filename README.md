@@ -847,14 +847,15 @@ the namespace causes them to throw `NameError`.
     away, without waiting for a click).
   - **Colaboratory**: `auto_rerun` cannot be set to `True`. `davos` displays Colab's own warning that the package was
     previously imported, with Colab's restart button (labelled by Colab), and the error's last line reads `Restart the
-    kernel, then run the cells again.` After the restart, rerunning the cells loads the smuggled version from the
-    Project.
+    session (Runtime > Restart session), then run the cells again.` After the restart, rerunning the cells loads the
+    smuggled version from the Project.
   - **VS Code and PyCharm**: `davos` cannot restart these notebooks' kernels, and neither shows a button nor waits.
     The error's note reads `Restart the kernel, then run the cells again (in VS Code: the notebook toolbar's Restart
     button).` (or `in PyCharm`).
 
-  If the rerun cells cause the same conflict again (e.g., a cell above imports the old version of the package), `davos`
-  does not ask for another restart. Its note reads `Restarting the kernel did not resolve this conflict: a cell above
+  If `davos` asked the notebook for the restart (`auto_rerun = True`) and the rerun cells cause the same conflict again
+  (e.g., a cell above imports the old version of the package), `davos` does not ask for another
+  restart. Its note reads `Restarting the kernel did not resolve this conflict: a cell above
   imports the old version again. Change that cell, then restart the kernel and run the cells again.`
 
 - <a name="notes-from-reload"></a>**_`from` ... `import` ..._ statements and reloading modules**
