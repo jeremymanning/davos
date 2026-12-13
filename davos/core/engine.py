@@ -17,6 +17,7 @@ import importlib.util
 import json
 import re
 import site
+import subprocess
 import sys
 import warnings
 from collections.abc import Iterable
@@ -265,6 +266,47 @@ def _davos_dependencies() -> frozenset[str]:
     return frozenset(found)
 
 
+# run by `_colab_kernel_modules()` in a fresh interpreter
+_COLAB_KERNEL_MODULES_CODE = (
+    "import json, sys\nimport google.colab._kernel\nprint(json.dumps(sorted(sys.modules)))\n"
+)
+# seconds `_colab_kernel_modules()` waits for that interpreter
+_COLAB_KERNEL_MODULES_TIMEOUT = 60.0
+
+
+@functools.cache
+def _colab_kernel_modules() -> frozenset[str]:
+    """
+    The modules Colab's kernel imports when it starts, before any cell
+    runs (and again after every restart), e.g. numpy: those importing its
+    kernel class (`google.colab._kernel`) imports, found once in a fresh
+    interpreter (`-P`: without the working directory on `sys.path`).
+    Empty if that fails, so nothing is then said about Colab's startup.
+    """
+    try:
+        result = subprocess.run(
+            [sys.executable, "-P", "-c", _COLAB_KERNEL_MODULES_CODE],
+            capture_output=True, text=True, check=True, timeout=_COLAB_KERNEL_MODULES_TIMEOUT,
+        )
+        document: object = json.loads(result.stdout.strip().splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return frozenset()
+    if not isinstance(document, list):
+        return frozenset()
+    names: list[object] = document
+    return frozenset(name for name in names if isinstance(name, str))
+
+
+def _imported_by_colab_kernel(canonical: str, by_dist: dict[str, set[str]]) -> bool:
+    """Whether davos runs in Colab, whose kernel imports a module of `canonical` when it starts."""
+    from davos import config
+
+    if config.environment != "Colaboratory":
+        return False
+    kernel_modules = _colab_kernel_modules()
+    return any(module in kernel_modules for module in _dist_modules(canonical, by_dist))
+
+
 def _conflict_error(
     name: str, conflicts: tuple[PlannedChange, ...]
 ) -> ImportedPackageConflictError:
@@ -283,7 +325,23 @@ def _conflict_error(
             f"{c.name} {old} is already imported; smuggling {name} would change it to "
             f"{c.new_version or 'a version known only after the install'}. "
         )
-        if _imported_at_startup(c.name, by_dist):
+        if _imported_at_startup(c.name, by_dist) and _imported_by_colab_kernel(c.name, by_dist):
+            # a restart imports it again before the first cell, so neither a
+            # restart nor an earlier `import davos` can help (G8, E10)
+            line += (
+                f"Colab's kernel imports {c.name} when it starts, before any cell runs, and again "
+                f"after every restart, so neither a restart nor importing davos earlier can change "
+                f"{c.name} in this session. "
+            )
+            if name.partition(".")[0] in _dist_modules(c.name, by_dist):
+                line += f"Use {c.name} {old}, "
+            else:
+                line += f"Smuggle a version of {name} that works with {c.name} {old}, "
+            line += (
+                f"or change {c.name} in Colab's own environment (%pip install it, then "
+                "Runtime > Restart session)."
+            )
+        elif _imported_at_startup(c.name, by_dist):
             line += (
                 f"{c.name} was imported before davos was (by davos itself, IPython, or code "
                 f"that ran first), so it can't be smuggled before importing {c.name}: change "

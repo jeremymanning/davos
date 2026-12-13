@@ -58,6 +58,8 @@ ASSUMED_ABSENT = frozenset({
     Assumption("tinydb", None, "test_core.ipynb", "test_smuggle_github_ref"),
     Assumption("duecredit", None, "test_core.ipynb", "test_smuggle_github_editable"),
     Assumption("flit_core", None, "test_core.ipynb", "test_smuggle_github_subdirectory"),
+    Assumption("tabulate", "0.8.10", "test_core.ipynb", "test_smuggled_version_wins_over_the_environments"),
+    Assumption("termcolor", "2.3.0", "test_core.ipynb", "test_smuggled_dependency_wins_over_the_environments"),
     Assumption("nameparser", "1.1.3", "test_project.ipynb", "test_used_project_dirs_persist_shutdown"),
     Assumption("toolz", "1.2.0", "test_project.ipynb", "test_used_project_dirs_persist_shutdown"),
 })

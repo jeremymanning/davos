@@ -224,13 +224,15 @@ jobs:
         # The runner's Python is the throwaway Colab-like environment, so
         # install into it directly (--system). anywidget, pillow and
         # httplib2 are imported by google.colab without being declared;
-        # google is in Colab's freeze (a notebook test reads its version).
+        # google is in Colab's freeze (a notebook test reads its version);
+        # tabulate and termcolor are in Colab's freeze, and the G8 tests
+        # check that a smuggled version wins over the one Colab ships.
         env:
           COLABTOOLS_SHA: ${{ steps.runtime.outputs.colabtools_sha }}
         run: >
           uv pip install --system
           "google-colab @ git+https://github.com/googlecolab/colabtools@${COLABTOOLS_SHA}"
-          anywidget pillow httplib2 google -e ".[tests]"
+          anywidget pillow httplib2 google tabulate termcolor -e ".[tests]"
           -c tests/colab/colab-pins.txt
       - name: Install the kernel requirements
         # A Colab pin that tests/kernel-requirements.txt pins differently

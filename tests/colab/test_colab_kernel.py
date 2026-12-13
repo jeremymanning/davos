@@ -375,6 +375,120 @@ def test_colab_traceback_shows_the_pins_note(tmp_path):
     assert "No solution found" in shown and shown.rstrip().endswith(note), shown
 
 
+def _colab_pin(dist: str) -> str:
+    """The version of `dist` in Colab's published freeze (colab-pins.txt), which the Colab-like env installs."""
+    (version,) = [line.split("==", 1)[1].strip() for line in (HERE / "colab-pins.txt").read_text().splitlines()
+                  if line.lower().startswith(f"{dist}==")]
+    return version
+
+
+# where the smuggled package was loaded from, and where the Project sits on sys.path (G8)
+_WHERE = (
+    "import importlib.metadata, json, site, sys\n"
+    "_p = davos.config.project\n"
+    "_parents = (_p.site_packages_dir / '_davos_parent.pth').read_text().split()\n"
+    "print(json.dumps({{\n"
+    "    'version': importlib.metadata.version({dist!r}),\n"
+    "    'file': sys.modules[{module!r}].__file__,\n"
+    "    'site': str(_p.site_packages_dir),\n"
+    "    'environment': [d for d in site.getsitepackages() if d in sys.path],\n"
+    "    'parents': [d for d in _parents if d in sys.path],\n"
+    "    'path': sys.path,\n"
+    "}}))"
+)
+
+
+def _loaded_from_project(res: dict[str, Any], version: str) -> dict[str, Any]:
+    """The `_WHERE` output of a cell that must not have raised; checks it is `version`, from the Project."""
+    assert res["error"] is None, _rendered(res["error"])
+    where = json.loads(res["stdout"].splitlines()[-1])
+    assert where["version"] == version, where
+    assert Path(where["file"]).is_relative_to(where["site"]), where
+    # the Project's site-packages comes before the environment's, and before every parent directory
+    # `_davos_parent.pth` links to (which are already on sys.path, so it adds none of them again)
+    first = where["path"].index(where["site"])
+    assert where["environment"] and all(first < where["path"].index(d) for d in where["environment"]), where
+    assert where["parents"] and all(first < where["path"].index(d) for d in where["parents"]), where
+    assert where["path"].count(where["site"]) == 1, where
+    return where
+
+
+def test_colab_smuggled_version_wins_over_colabs(tmp_path):
+    """G8 (1): Colab ships tabulate (colab-pins.txt), not imported at startup. The smuggled version is the
+    one imported, from the Project, in the cell that smuggles it, in a later cell, and after a restart."""
+    _colab_spec_dir()
+    colab = _colab_pin("tabulate")
+    assert colab != "0.8.10"
+    env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
+    where = _WHERE.format(dist="tabulate", module="tabulate")
+    smuggle = "smuggle tabulate  # pip: tabulate==0.8.10\n"
+    with _started_kernel(KERNEL, env) as (manager, client):
+        shipped = _execute(client, "import importlib.metadata, sys\n"
+                                   "print(importlib.metadata.version('tabulate'), 'tabulate' in sys.modules)")
+        _run_cells(client, ["import davos"], 120)
+        same_cell = _execute(client, smuggle + where)
+        later_cell = _execute(client, "import tabulate\n" + where)
+        manager.restart_kernel(now=True)
+        client.wait_for_ready(timeout=120)
+        _run_cells(client, ["import davos"], 120)
+        restarted = _execute(client, smuggle + where)
+    assert shipped["stdout"].split() == [colab, "False"], shipped
+    _loaded_from_project(same_cell, "0.8.10")
+    _loaded_from_project(later_cell, "0.8.10")
+    _loaded_from_project(restarted, "0.8.10")
+
+
+def test_colab_smuggled_dependency_wins_over_colabs(tmp_path):
+    """G8 (2): yaspin 3.1.0 needs termcolor<2.4.0; Colab ships termcolor 3.3.0 (colab-pins.txt). The
+    termcolor yaspin imports is the Project's 2.3.0, not Colab's."""
+    _colab_spec_dir()
+    colab = _colab_pin("termcolor")
+    assert not colab.startswith("2."), colab
+    env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
+    with _started_kernel(KERNEL, env) as (_, client):
+        shipped = _execute(client, "import importlib.metadata, sys\n"
+                                   "print(importlib.metadata.version('termcolor'), 'termcolor' in sys.modules)")
+        _run_cells(client, ["import davos"], 120)
+        smuggled = _execute(client, "smuggle yaspin  # pip: yaspin==3.1.0\n"
+                                    + _WHERE.format(dist="termcolor", module="termcolor"))
+        later_cell = _execute(client, "import termcolor\n" + _WHERE.format(dist="termcolor", module="termcolor"))
+    assert shipped["stdout"].split() == [colab, "False"], shipped
+    # yaspin imported termcolor: the cell only reads sys.modules
+    _loaded_from_project(smuggled, "2.3.0")
+    _loaded_from_project(later_cell, "2.3.0")
+
+
+def test_colab_conflict_with_a_package_colab_imports_at_startup(tmp_path):
+    """G8 (3), E10: Colab's kernel imports numpy when it starts, before the first cell, and again after a
+    restart, so no restart (and no earlier `import davos`) can change it. davos says so, and offers no
+    restart: no restart button, no restart note."""
+    _colab_spec_dir()
+    env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
+    first_cell = "import sys\nprint('numpy' in sys.modules, sys.modules['numpy'].__version__)"
+    with _started_kernel(KERNEL, env) as (manager, client):
+        before = _execute(client, first_cell)
+        _run_cells(client, ["import davos"], 120)
+        res = _execute(client, "smuggle numpy as np  # pip: numpy<2.4")
+        manager.restart_kernel(now=True)
+        client.wait_for_ready(timeout=120)
+        after_restart = _execute(client, first_cell)
+    imported, version = before["stdout"].split()
+    assert imported == "True" and int(version.split(".")[0]) == 2 and int(version.split(".")[1]) >= 4, before
+    assert after_restart["stdout"] == before["stdout"], (before, after_restart)
+    assert res["error"] is not None and res["error"]["ename"] == "ImportedPackageConflictError", res
+    shown = _rendered(res["error"])
+    assert (f"ImportedPackageConflictError: numpy {version} is already imported; smuggling numpy would change "
+            "it to ") in shown, shown
+    assert ("Colab's kernel imports numpy when it starts, before any cell runs, and again after every restart, "
+            "so neither a restart nor importing davos earlier can change numpy in this session") in shown, shown
+    assert (f"Use numpy {version}, or change numpy in Colab's own environment (%pip install it, then "
+            "Runtime > Restart session).") in shown, shown
+    # nothing suggests a restart that would import numpy again
+    assert RESTART_NOTE not in shown and "import davos first" not in shown, shown
+    assert _colab_outputs(res["displays"]) == [], res["displays"]
+    assert not list((tmp_path / "projects").rglob(".davos-restart*.json"))
+
+
 def _manual_check_cells() -> tuple[str, list[str], list[str]]:
     """tests/colab/manual_check.ipynb: the (c) instructions, the code cell of (a), the code cells of (c)."""
     import nbformat

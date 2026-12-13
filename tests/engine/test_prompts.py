@@ -127,14 +127,16 @@ def test_prompt_input_interrupt_invalid(env, kernel):
     assert prompts == []  # `interrupt` is validated before the prompt is shown
 
 
+# whether termcolor 2.4.0 (the version the tests smuggle) is the termcolor
+# found: the kernel's environment may ship another termcolor (the Colab-like
+# one has Colab's termcolor 3.3.0, G8), never this one
 _INSTALLED = (
     "import importlib.metadata\n"
     "def _installed():\n"
     "    try:\n"
-    "        importlib.metadata.version('termcolor')\n"
+    "        return importlib.metadata.version('termcolor') == '2.4.0'\n"
     "    except importlib.metadata.PackageNotFoundError:\n"
     "        return False\n"
-    "    return True\n"
 )
 
 
