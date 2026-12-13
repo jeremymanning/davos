@@ -5,11 +5,13 @@ from google.colab._shell import Shell    # type: ignore
 from IPython.core.interactiveshell import InteractiveShell
 from davos.core.project import AbstractProject, ConcreteProject
 
-__all__ = list[Literal['DavosConfig']]
+__all__ = [
+    'DavosConfig',
+]
 
 _Environment = Literal['Colaboratory', 'IPython>=7.0', 'Python']
 _DC = TypeVar('_DC', bound=DavosConfig)
-IpythonShell = InteractiveShell | Shell
+_IpythonShell = InteractiveShell | Shell
 
 class _IpyShowSyntaxErrorPre7(Protocol):
     def __call__(self, filename: str | None = ...) -> None: ...
@@ -31,7 +33,7 @@ class DavosConfig(metaclass=SingletonConfig):
     _default_pip_executable: str | None
     _environment: _Environment
     _ipy_showsyntaxerror_orig: _IpyShowSyntaxErrorPre7 | _IpyShowSyntaxErrorPost7 | None
-    _ipython_shell: IpythonShell | None
+    _ipython_shell: _IpythonShell | None
     _noninteractive: bool
     _pip_executable: str | None
     _pip_executable_explicit: bool
@@ -68,7 +70,7 @@ class DavosConfig(metaclass=SingletonConfig):
     @environment.setter
     def environment(self, _: object) -> NoReturn: ...
     @property
-    def ipython_shell(self) -> IpythonShell | None: ...
+    def ipython_shell(self) -> _IpythonShell | None: ...
     @ipython_shell.setter
     def ipython_shell(self, _: object) -> NoReturn: ...
     @property

@@ -1,11 +1,24 @@
 from argparse import Action, ArgumentParser, Namespace
-from collections.abc import Mapping, Sequence
-from typing import Final, Literal, NoReturn
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any, Final, Literal, NoReturn, TypeVar, overload
 
 from davos.core.onion import InstallerName
 
-__all__ = list[Literal['conda_parser', 'EditableAction', 'get_parser', 'mamba_parser', 'OnionParser', 'pip_parser',
-                       'PINNED_VERSIONS', 'RESERVED_OPTIONS', 'ReservedAction', 'SubtractAction', 'uv_parser']]
+__all__ = [
+    'conda_parser',
+    'EditableAction',
+    'get_parser',
+    'mamba_parser',
+    'OnionParser',
+    'pip_parser',
+    'PINNED_VERSIONS',
+    'RESERVED_OPTIONS',
+    'ReservedAction',
+    'SubtractAction',
+    'uv_parser',
+]
+
+_N = TypeVar('_N')
 
 class OnionParser(ArgumentParser):
     _args: str | None
@@ -14,20 +27,25 @@ class OnionParser(ArgumentParser):
     dropped: frozenset[str]
     def long_option_strings(self) -> frozenset[str]: ...
     def option_tokens(self, options: Mapping[str, object]) -> tuple[tuple[str, str | None], ...]: ...
-    def parse_args(self, args: Sequence[str], namespace: Namespace | None = ...) -> Namespace: ...
+    @overload
+    def parse_args(self, args: Iterable[str] | None = ..., namespace: None = ...) -> Namespace: ...
+    @overload
+    def parse_args(self, args: Iterable[str] | None, namespace: _N) -> _N: ...
+    @overload
+    def parse_args(self, *, namespace: _N) -> _N: ...
     def _reject_dash_values(self, ns: Namespace) -> None: ...
     def error(self, message: str) -> NoReturn: ...
 
 class EditableAction(Action):
     def __init__(self, option_strings: Sequence[str], dest: Literal['editable'], default: bool | None = ...,
                  metavar: str | tuple[str, ...] | None = ..., help: str | None = ...) -> None: ...
-    def __call__(self, parser: ArgumentParser, namespace: Namespace, values: str,
-                 option_string: Literal['-e', '--editable'] | None = ...) -> None: ...
+    def __call__(self, parser: ArgumentParser, namespace: Namespace, values: str | Sequence[Any] | None,
+                 option_string: str | None = ...) -> None: ...
 
 class SubtractAction(Action):
     def __init__(self, option_strings: Sequence[str], dest: str, default: object | None = ..., required: bool = ...,
                  help: str | None = ...) -> None: ...
-    def __call__(self, parser: ArgumentParser, namespace: Namespace, values: None,
+    def __call__(self, parser: ArgumentParser, namespace: Namespace, values: str | Sequence[Any] | None,
                  option_string: str | None = ...) -> None: ...
 
 class ReservedAction(Action):

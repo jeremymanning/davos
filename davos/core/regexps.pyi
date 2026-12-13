@@ -1,18 +1,14 @@
 from re import Pattern
-from typing import Final, final, Literal, TypedDict
+from typing import Final, Literal
 
-__all__ = list[Literal['onion_regex', 'smuggle_statement_regex']]
+__all__ = [
+    'onion_regex',
+    'smuggle_statement_regex',
+]
 
 _name_re: Final[Literal[r'[a-zA-Z_]\w*']]
 
-# noinspection PyPep8Naming
-@final
-class _smuggle_subexprs(TypedDict):
-    as_re: Literal[r' +as +[a-zA-Z_]\w*']
-    comment_re: Literal[r'(?m:\#+.*$)']
-    name_re: Literal[r'[a-zA-Z_]\w*']
-    onion_re: Literal[r'\# *(?:pip|uv|conda|mamba) *: *[^#\n ].*?(?= +\#| *\n| *$)']
-    qualname_re: Literal[r'[a-zA-Z_]\w*(?: *\. *[a-zA-Z_]\w*)*']
+_smuggle_subexprs: Final[dict[str, str]]
 
 onion_regex: Final[Pattern[str]]
 smuggle_statement_regex: Final[Pattern[str]]

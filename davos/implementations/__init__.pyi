@@ -2,24 +2,29 @@ from collections.abc import Callable, Sequence
 from typing import Final, Literal, Protocol
 from davos.core.config import DavosConfig
 
-__all__ = list[Literal['auto_restart_rerun', 'full_parser', 'generate_parser_func', 'prompt_restart_rerun_buttons']]
+__all__ = [
+    'auto_restart_rerun',
+    'full_parser',
+    'generate_parser_func',
+    'prompt_restart_rerun_buttons',
+]
 
-class SmuggleFunc(Protocol):
+class _SmuggleFunc(Protocol):
     def __call__(self, name: str, onion: str | None = ..., *, top_level: bool = ...) -> object: ...
 
-class IPyPost7FullParserFunc(Protocol):
+class _IPyPost7FullParserFunc(Protocol):
     has_side_effects: Literal[True]
     def __call__(self, lines: list[str]) -> list[str]: ...
 
-LineParserFunc = Callable[[str], str]
-FullParserFunc = LineParserFunc | IPyPost7FullParserFunc
+_LineParserFunc = Callable[[str], str]
+_FullParserFunc = _LineParserFunc | _IPyPost7FullParserFunc
 
-_activate_helper: Callable[[SmuggleFunc, FullParserFunc], None]
-_deactivate_helper: Callable[[SmuggleFunc, FullParserFunc], None]
+_activate_helper: Callable[[_SmuggleFunc, _FullParserFunc], None]
+_deactivate_helper: Callable[[_SmuggleFunc, _FullParserFunc], None]
 _set_custom_showsyntaxerror: Callable[[], None]
 auto_restart_rerun: Callable[[Sequence[str], float], None]
-full_parser: FullParserFunc
-generate_parser_func: Callable[[LineParserFunc], FullParserFunc]
+full_parser: _FullParserFunc
+generate_parser_func: Callable[[_LineParserFunc], _FullParserFunc]
 import_environment: Final[Literal['Colaboratory', 'IPython>=7.0', 'Python']]
 prompt_restart_rerun_buttons: Callable[[Sequence[str]], None]
 

@@ -127,15 +127,16 @@ class OnionParser(ArgumentParser):
         return tuple(tokens)
 
     # pylint: disable=signature-differs
-    def parse_args(self, args, namespace=None):
+    def parse_args(self, args=None, namespace=None):
         """
         Parse installer options as command line arguments.
 
         Parameters
         ----------
-        args : list of str
+        args : iterable of str, optional
             Command line arguments for the installer program specified
-            in an Onion comment, split into a list of strings.
+            in an Onion comment, split into a list of strings. If `None`
+            (default), uses `sys.argv[1:]`, like `argparse`.
         namespace : object, optional
             An object whose namespace should be populated with the
             parsed arguments. If `None` (default), creates a new, empty
@@ -147,6 +148,9 @@ class OnionParser(ArgumentParser):
             The populated object passed as `namespace`
         """
         # pylint: disable=attribute-defined-outside-init
+        if args is None:
+            args = sys.argv[1:]
+        args = list(args)
         self._args = ' '.join(args)
         try:
             ns, extras = super().parse_known_args(args=args,

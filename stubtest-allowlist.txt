@@ -1,0 +1,4 @@
+# mypy.stubtest allowlist. Only names that exist conditionally at runtime may
+# be listed, each preceded by a `#` line giving the reason. Real drift is fixed
+# in the stub (or the code), never listed here. Currently empty: stubtest
+# passes on the whole package with no exceptions.

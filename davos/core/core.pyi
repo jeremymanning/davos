@@ -1,7 +1,11 @@
 from re import Match, Pattern
 from typing import Final, Literal
 
-__all__ = list[Literal['import_name', 'parse_line', 'prompt_input']]
+__all__ = [
+    'import_name',
+    'parse_line',
+    'prompt_input',
+]
 
 _ASSIGN_RE: Final[Pattern[str]]
 _AS_RE: Final[Pattern[str]]
