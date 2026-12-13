@@ -14,6 +14,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -78,6 +79,34 @@ def require_or_skip(tool: str, reason: str) -> NoReturn:
     pytest.skip(f"{tool} is not installed: {reason}")
 
 
+@contextlib.contextmanager
+def _started_kernel(kernel_name: str, env: Mapping[str, str], cwd: Path | None = None) -> Iterator[tuple[Any, Any]]:
+    """Start a real kernel (`start_new_kernel`); yield (manager, client); shut it down after.
+
+    The kernel process's own stderr (its log, e.g. ipykernel's "Kernel is
+    running over TCP without encryption" warning at startup) goes to a
+    temporary file instead of the terminal (pytest runs with
+    `--capture=no`); if the body raises, that log is added to the
+    exception as a note. Cell output is unaffected: it arrives over the
+    kernel's iopub channel.
+    """
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
+        manager, client = start_new_kernel(
+            kernel_name=kernel_name, env=dict(env), stderr=log, **({} if cwd is None else {"cwd": str(cwd)})
+        )
+        try:
+            yield manager, client
+        except Exception as e:
+            log.seek(0)
+            kernel_log = log.read().strip()
+            if kernel_log:
+                e.add_note(f"kernel log (stderr of the kernel process):\n{kernel_log}")
+            raise
+        finally:
+            client.stop_channels()
+            manager.shutdown_kernel(now=True)
+
+
 def run_in_kernel(
     code: str | Sequence[str],
     env: Mapping[str, str],
@@ -100,14 +129,8 @@ def run_in_kernel(
     xfail on it), otherwise as `RuntimeError`. Stderr alone (warnings) is not
     an error.
     """
-    manager, client = start_new_kernel(
-        kernel_name=kernel_name, env=dict(env), **({} if cwd is None else {"cwd": str(cwd)})
-    )
-    try:
+    with _started_kernel(kernel_name, env, cwd) as (_, client):
         return _run_cells(client, [code] if isinstance(code, str) else code, timeout)
-    finally:
-        client.stop_channels()
-        manager.shutdown_kernel(now=True)
 
 
 def _run_cells(
@@ -179,33 +202,33 @@ def run_in_kernel_with_input(
     the text of each request, in order. A request with no answer left raises
     `RuntimeError` here; errors in the code are raised as in `run_in_kernel`.
     """
-    manager, client = start_new_kernel(kernel_name=kernel_name, env=dict(env))
     prompts: list[str] = []
     pending = list(answers)
-
-    def serve_stdin() -> None:
-        try:
-            msg = client.get_stdin_msg(timeout=0.05)
-        except queue.Empty:
-            return
-        if msg["msg_type"] != "input_request":
-            return
-        prompts.append(msg["content"]["prompt"])
-        if not pending:
-            manager.interrupt_kernel()
-            raise RuntimeError(f"the kernel asked for input with no answer left: {prompts!r}")
-        answer = pending.pop(0)
-        if answer is KeyboardInterrupt:
-            manager.interrupt_kernel()
-        else:
-            client.input(answer)
-
-    try:
-        out = _run_cells(client, [code] if isinstance(code, str) else code, timeout, on_idle=serve_stdin)
-    finally:
-        client.stop_channels()
-        manager.shutdown_kernel(now=True)
+    with _started_kernel(kernel_name, env) as (manager, client):
+        out = _run_cells(
+            client, [code] if isinstance(code, str) else code, timeout,
+            on_idle=lambda: _serve_stdin(manager, client, prompts, pending),
+        )
     return out, prompts
+
+
+def _serve_stdin(manager: Any, client: Any, prompts: list[str], pending: list[str | type[KeyboardInterrupt]]) -> None:
+    """Answer one pending `input_request` of `client`'s kernel with the next of `pending` (see `run_in_kernel_with_input`)."""
+    try:
+        msg = client.get_stdin_msg(timeout=0.05)
+    except queue.Empty:
+        return
+    if msg["msg_type"] != "input_request":
+        return
+    prompts.append(msg["content"]["prompt"])
+    if not pending:
+        manager.interrupt_kernel()
+        raise RuntimeError(f"the kernel asked for input with no answer left: {prompts!r}")
+    answer = pending.pop(0)
+    if answer is KeyboardInterrupt:
+        manager.interrupt_kernel()
+    else:
+        client.input(answer)
 
 
 def ipython_script(cell: str, epilogue: str = "") -> str:

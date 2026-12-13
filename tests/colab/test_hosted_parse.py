@@ -5,8 +5,14 @@ The hosted-Colab runner's reading of notebook output (tests/colab/hosted.py; Tas
 tests/test_regexps.ipynb on hosted Colab (the runner's first run,
 2026-12-13, davos 19807fe), saved unchanged; `hosted-output/test_config.out`
 is that of tests/test_config.ipynb in a later run (2026-12-13, davos
-6883361), with skipped tests and one failed test. The other tests run
-`run_tests()` and the runner's script in real local kernels.
+6883361), with skipped tests and one failed test. That failure
+(`test_suppress_stdout`: tabulate 0.9.0 ships with hosted Colab) predates
+Behavior changes C8, which fixed it; the file is kept as the one real
+hosted output of the FAILED path, not as current behavior. Each fixture is
+checked only against itself (the results line against the results the
+same output rendered), so tests added to the notebooks later don't affect
+these tests. The other tests run `run_tests()`, the runner's script and
+real processes locally.
 """
 
 from __future__ import annotations
@@ -14,24 +20,33 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 
 from engine.helpers import make_notebook, run_in_kernel
 
-from .hosted import RESULTS_PREFIX, ResultsLineError, judge, notebook_script, parse_results, report, template_values
+from .hosted import (
+    RESULTS_PREFIX, TERMINATE_GRACE, ResultsLineError, judge, notebook_script, parse_results, report, stop_process,
+    template_values,
+)
 
 HERE = Path(__file__).resolve().parent
 TESTS_DIR = HERE.parent
 HOSTED_OUTPUT = (HERE / "hosted-output" / "test_regexps.out").read_text(encoding="utf-8")
 
 
-def _notebook_tests(notebook: Path) -> list[str]:
-    """Names of the `test_*` functions defined in `notebook`'s code cells, in order."""
-    cells = json.loads(notebook.read_text(encoding="utf-8"))["cells"]
-    source = "\n".join("".join(c["source"]) for c in cells if c["cell_type"] == "code")
-    return re.findall(r"^def (test_\w+)\(", source, re.M)
+TEST_CONFIG_OUTPUT = (HERE / "hosted-output" / "test_config.out").read_text(encoding="utf-8")
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def _rendered_results(output: str) -> dict[str, str]:
+    """Test name -> status, from the result lines `run_tests()` rendered in `output` (`<name> <STATUS> ...`)."""
+    lines = (_ANSI.sub("", line) for line in output.splitlines())
+    return dict(m.groups() for m in map(re.compile(r"(test_\w+) +(PASSED|FAILED|SKIPPED)\b").match, lines) if m)
 
 
 def _without_results_line(output: str) -> str:
@@ -43,11 +58,12 @@ def _results_line(output: str) -> str:
     return line
 
 
-def test_hosted_output_gives_every_test_of_the_notebook():
+def test_hosted_output_gives_every_rendered_result():
     results = parse_results(HOSTED_OUTPUT)
-    expected = _notebook_tests(TESTS_DIR / "test_regexps.ipynb")
+    rendered = _rendered_results(HOSTED_OUTPUT)
+    assert len(rendered) == 38
     assert results is not None
-    assert list(results) == expected
+    assert list(results) == list(rendered)
     assert set(results.values()) == {("PASSED", "")}
 
 
@@ -62,10 +78,11 @@ def test_hosted_output_is_a_passed_notebook():
 
 
 def test_hosted_output_with_a_failed_test_is_a_failed_notebook():
-    output = (HERE / "hosted-output" / "test_config.out").read_text(encoding="utf-8")
+    output = TEST_CONFIG_OUTPUT
     results = parse_results(output)
     assert results is not None
-    assert list(results) == _notebook_tests(TESTS_DIR / "test_config.ipynb")
+    assert {name: status for name, (status, _) in results.items()} == _rendered_results(output)
+    assert len(results) == 21
     skipped = {name: detail for name, (status, detail) in results.items() if status == "SKIPPED"}
     assert skipped == dict.fromkeys(
         ["test_confirm_install_disabled_noninteractive", "test_noninteractive_warns_if_confirm_install",
@@ -179,7 +196,7 @@ def test_every_template_value_of_every_notebook_is_filled_in():
     assert values["$PYTHON_VERSION$"] == "3.13"
     assert values["$IPYTHON_VERSION$"] == "7.34.0"
     notebooks = sorted(TESTS_DIR.glob("test_*.ipynb"))
-    assert len(notebooks) == 8
+    assert notebooks
     for notebook in notebooks:
         script = notebook_script(notebook, values)
         assert re.findall(r"\$[A-Z_]+\$", script) == [], notebook.name
@@ -202,3 +219,30 @@ def test_script_runs_cells_in_order_and_stops_at_the_first_failing_one(tmp_path)
     assert "cell 2 fails" in message
     assert "DAVOS-HOSTED code cell 2 of nb.ipynb failed; the remaining cells were not run" in message
     assert "cell 3 ran" not in message
+
+
+def test_report_names_the_notebooks_not_run():
+    run = judge("test_regexps.ipynb", HOSTED_OUTPUT, 0, 44.0)
+    table = report([run], ["test_core.ipynb", "test_project.ipynb"])
+    assert table.splitlines()[1].split() == ["test_regexps.ipynb", "ok", "38", "0", "0", "44"]
+    assert "\nnot run (count as failed): test_core.ipynb, test_project.ipynb" in table
+    assert "not run" not in report([run])
+
+
+@pytest.mark.parametrize("ignores_sigterm", [False, True])
+def test_stop_process_ends_a_running_process_promptly(ignores_sigterm):
+    """What hosted.py does to `colab exec` on SIGTERM/Ctrl-C, on a real process that would run for 10 minutes."""
+    code = "import signal, sys, time\n"
+    if ignores_sigterm:
+        code += "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    code += "print('ready', flush=True)\ntime.sleep(600)\n"
+    with subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True) as proc:
+        assert proc.stdout is not None
+        assert proc.stdout.readline() == "ready\n"
+        start = time.monotonic()
+        stop_process(proc)
+        elapsed = time.monotonic() - start
+    assert proc.returncode == (-9 if ignores_sigterm else -15)
+    assert elapsed < TERMINATE_GRACE + 2
+    if ignores_sigterm:
+        assert elapsed >= TERMINATE_GRACE - 0.5

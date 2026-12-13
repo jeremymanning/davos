@@ -1,11 +1,12 @@
 """The headless notebook runner (tests/conftest.py): real pytest, real notebook, real kernel."""
 
+import os
 from pathlib import Path
 
 import nbformat
 import pytest
 
-from .helpers import REPO
+from .helpers import REPO, run_in_kernel
 
 TESTS_DIR = Path(__file__).resolve().parent.parent
 
@@ -184,3 +185,27 @@ def test_runner_colab_mode(pytester, monkeypatch):
     result = pytester.runpytest("test_colabmode.ipynb", "-p", "no:cacheprovider", "-rs")
     result.assert_outcomes(passed=2, skipped=1)
     result.stdout.fnmatch_lines(["*Test requires Jupyter notebooks*"])
+
+
+_KERNEL_FD_STDERR = "import sys\nprint('cell output')\nsys.__stderr__.write('kernel-process-stderr\\n')\nsys.__stderr__.flush()\n"
+
+
+def test_kernel_process_stderr_stays_off_the_terminal(capfd, tmp_path):
+    """The kernel's own log (fd 2 of the kernel process, e.g. ipykernel's TCP warning) never reaches the test output."""
+
+    env = {**os.environ, "DAVOS_HOME": str(tmp_path)}
+    assert run_in_kernel(_KERNEL_FD_STDERR, env) == "cell output\n"
+    captured = capfd.readouterr()
+    assert "kernel-process-stderr" not in captured.err + captured.out
+    assert "IPKernelApp" not in captured.err + captured.out
+
+
+def test_kernel_process_stderr_is_attached_to_errors(capfd, tmp_path):
+
+    env = {**os.environ, "DAVOS_HOME": str(tmp_path)}
+    with pytest.raises(ValueError, match="deliberate") as excinfo:
+        run_in_kernel([_KERNEL_FD_STDERR, "raise ValueError('deliberate')"], env)
+    (note,) = excinfo.value.__notes__
+    assert note.startswith("kernel log (stderr of the kernel process):\n")
+    assert "kernel-process-stderr" in note
+    assert "kernel-process-stderr" not in capfd.readouterr().err

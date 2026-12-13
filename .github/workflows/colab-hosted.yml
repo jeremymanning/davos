@@ -35,6 +35,9 @@ jobs:
       SESSION: ci-${{ github.run_id }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # the job holds the Colab credential; no token is left in .git/config
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"

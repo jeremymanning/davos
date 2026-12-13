@@ -30,13 +30,19 @@ notebooks sit in the working directory of a local run; the kernel gets
 has no browser front-end, so every notebook's Project is the fallback
 Project (E9); with one davos home per notebook, notebooks don't see each
 other's Projects, as locally, where each notebook has its own Project.
+So the hosted run never exercises Colab's notebook lookup through the
+browser front-end (the Colab-like job and Maintainer action 2 cover it),
+and the kernel requirements replace some of Colab's own versions (tqdm
+4.41.1 instead of Colab's tqdm), as in the Colab-like job.
 
 The kernel runs with `DAVOS_TEST_RESULTS_STDOUT=1`, so `run_tests()`
 prints one `DAVOS-RESULTS <json>` line (tests/utils.py); a notebook whose
 output has no such line, or whose `colab exec` fails, counts as failed.
 The session is always stopped (`colab stop -s NAME`), also after an
-error or SIGTERM. Prints a table of the notebooks; exit status 1 if any
-test or notebook failed.
+error or SIGTERM (a running `colab exec` is terminated first, so the stop
+isn't held up). Then, in every case, prints a table of the notebooks run,
+names the notebooks not run, and lists failed and skipped tests; exit
+status 1 if any test or notebook failed or wasn't run.
 
 `--auth` is passed to the Colab CLI (`colab --auth adc ...` uses
 Application Default Credentials, e.g. `GOOGLE_APPLICATION_CREDENTIALS`);
@@ -211,6 +217,20 @@ def notebook_script(notebook: Path, values: dict[str, str]) -> str:
     return _SCRIPT.replace("{name!r}", repr(notebook.name)).replace("{cells!r}", repr(json.dumps(cells)))
 
 
+#: seconds a terminated `colab exec` gets to exit before it is killed
+TERMINATE_GRACE = 5
+
+
+def stop_process(proc: "subprocess.Popen[str]") -> None:
+    """Terminate `proc`; kill it if it hasn't exited after `TERMINATE_GRACE` seconds."""
+    proc.terminate()
+    try:
+        proc.wait(timeout=TERMINATE_GRACE)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
 class Colab:
     """The Colab CLI for one session."""
 
@@ -241,10 +261,17 @@ class Colab:
             text=True, encoding="utf-8", errors="replace",
         ) as proc:
             assert proc.stdout is not None
-            for line in proc.stdout:
-                sys.stdout.write(line)
-                sys.stdout.flush()
-                lines.append(line)
+            try:
+                for line in proc.stdout:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+                    lines.append(line)
+            except BaseException:
+                # SIGTERM (SystemExit), Ctrl-C, ...: end `colab exec` now, so
+                # that `Popen.__exit__` (which waits for it) can't hold up
+                # `colab stop`
+                stop_process(proc)
+                raise
         return "".join(lines), proc.returncode
 
     def stop(self) -> int:
@@ -286,8 +313,8 @@ def run_notebooks(
             runs.append(judge(notebook.name, output, returncode, seconds))
 
 
-def report(runs: Sequence[NotebookRun]) -> str:
-    """The per-notebook table, then each failed test's detail."""
+def report(runs: Sequence[NotebookRun], not_run: Sequence[str] = ()) -> str:
+    """The per-notebook table, the notebooks in `not_run`, then each failed test's detail and each skip."""
     rows = [("notebook", "result", "passed", "failed", "skipped", "seconds")]
     for run in runs:
         rows.append((
@@ -296,6 +323,8 @@ def report(runs: Sequence[NotebookRun]) -> str:
         ))
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     lines = ["  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in rows]
+    if not_run:
+        lines.append(f"\nnot run (count as failed): {', '.join(not_run)}")
     for run in runs:
         if run.problem:
             lines.append(f"\n{run.name}: {run.problem}")
@@ -334,15 +363,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_notebooks(colab, args.notebooks, values, args.log_dir, runs)
     except subprocess.CalledProcessError as e:
         # a failed `colab new`/`install`/`upload`/`restart-kernel`: the
-        # notebooks not run count as failed (their number is short)
+        # notebooks not run count as failed
         print(f"\nstopping early: {' '.join(e.cmd[1:])} exited with status {e.returncode}", file=sys.stderr)
     finally:
+        # also when another error or a signal ends the run: the session is
+        # stopped and the notebooks run so far are reported; a second
+        # SIGTERM can't interrupt the stop
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         stopped = colab.stop()
-    print(f"\nhosted Colab: {len(runs)} of {len(args.notebooks)} notebooks in {time.monotonic() - started:.0f} s")
-    print(report(runs))
-    if stopped != 0:
-        print(f"colab stop -s {args.session} exited with status {stopped}", file=sys.stderr)
-    return 1 if len(runs) < len(args.notebooks) or any(run.failed for run in runs) or stopped != 0 else 0
+        not_run = [notebook.name for notebook in args.notebooks[len(runs):]]
+        print(f"\nhosted Colab: {len(runs)} of {len(args.notebooks)} notebooks in {time.monotonic() - started:.0f} s")
+        print(report(runs, not_run), flush=True)
+        if stopped != 0:
+            print(f"colab stop -s {args.session} exited with status {stopped}", file=sys.stderr)
+    return 1 if not_run or any(run.failed for run in runs) or stopped != 0 else 0
 
 
 if __name__ == "__main__":
