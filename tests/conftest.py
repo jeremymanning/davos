@@ -14,8 +14,9 @@ Environment variables:
   ``python3``; ``colab`` is the Colab-like kernel of tests/colab).
 - ``DAVOS_TEST_NOTEBOOK_TYPE``: ``$NOTEBOOK_TYPE$`` (default ``jupyter``).
   With ``colab``, ``JPY_SESSION_NAME`` is not set for the kernel (hosted
-  Colab doesn't set it), ``colab``-marked tests run and ``jupyter``-marked
-  tests are skipped.
+  Colab doesn't set it), so davos uses the fallback Project; each notebook
+  gets its own ``DAVOS_HOME`` (as in the hosted run); ``colab``-marked
+  tests run and ``jupyter``-marked tests are skipped.
 - ``DAVOS_TEST_KERNEL_PYTHON`` is set for the kernel to the selected
   kernelspec's interpreter.
 ``$DAVOS_SOURCE$`` is always ``checkout``: davos comes from this checkout,
@@ -219,7 +220,7 @@ class NotebookFile(pytest.File):
             return
         nb = nbformat.read(str(self.path), as_version=4)
         substitute_template_vars(nb)
-        names = ("JPY_SESSION_NAME", "DAVOS_TEST_KERNEL_PYTHON", "GITHUB_WORKSPACE", "JUPYTER_RUNTIME_DIR")
+        names = ("JPY_SESSION_NAME", "DAVOS_TEST_KERNEL_PYTHON", "GITHUB_WORKSPACE", "JUPYTER_RUNTIME_DIR", "DAVOS_HOME")
         saved = {k: os.environ.get(k) for k in names}
         runtime_dir = None
         if notebook_type() == "colab":
@@ -228,6 +229,12 @@ class NotebookFile(pytest.File):
             # session, so davos uses the fallback Project (a browser
             # session's name is covered by tests/colab/test_colab_kernel.py)
             os.environ.pop("JPY_SESSION_NAME", None)
+            # every notebook would share that one Project: each gets its own
+            # davos home, as in the hosted run (tests/colab/hosted.py), so
+            # notebooks don't see each other's Projects, as in Jupyter mode
+            home = Path(os.environ["DAVOS_HOME"]) / "colab-notebooks" / self.path.stem
+            home.mkdir(parents=True, exist_ok=True)
+            os.environ["DAVOS_HOME"] = str(home)
             # the kernel's notebook lookup asks the servers in its runtime
             # dir: a fresh one, so the user's own servers are never asked
             runtime_dir = tempfile.mkdtemp(prefix="davos-test-runtime-")

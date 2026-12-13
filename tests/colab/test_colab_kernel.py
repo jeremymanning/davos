@@ -414,28 +414,32 @@ def _loaded_from_project(res: dict[str, Any], version: str) -> dict[str, Any]:
 
 
 def test_colab_smuggled_version_wins_over_colabs(tmp_path):
-    """G8 (1): Colab ships tabulate (colab-pins.txt), not imported at startup. The smuggled version is the
-    one imported, from the Project, in the cell that smuggles it, in a later cell, and after a restart."""
+    """G8 (1): Colab ships termcolor (colab-pins.txt), not imported at startup. The smuggled version is the
+    one imported, from the Project, in the cell that smuggles it, in a later cell, and after a restart.
+
+    termcolor, not the brief's tabulate: the whole suite runs in the Colab-like env in CI, and the engine
+    tests smuggle tabulate 0.9.0 assuming the running environment lacks it (the hosted notebook test,
+    test_core.ipynb::test_smuggled_version_wins_over_the_environments, uses Colab's own tabulate 0.9.0)."""
     _colab_spec_dir()
-    colab = _colab_pin("tabulate")
-    assert colab != "0.8.10"
+    colab = _colab_pin("termcolor")
+    assert colab != "2.4.0"
     env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
-    where = _WHERE.format(dist="tabulate", module="tabulate")
-    smuggle = "smuggle tabulate  # pip: tabulate==0.8.10\n"
+    where = _WHERE.format(dist="termcolor", module="termcolor")
+    smuggle = "smuggle termcolor  # pip: termcolor==2.4.0\n"
     with _started_kernel(KERNEL, env) as (manager, client):
         shipped = _execute(client, "import importlib.metadata, sys\n"
-                                   "print(importlib.metadata.version('tabulate'), 'tabulate' in sys.modules)")
+                                   "print(importlib.metadata.version('termcolor'), 'termcolor' in sys.modules)")
         _run_cells(client, ["import davos"], 120)
         same_cell = _execute(client, smuggle + where)
-        later_cell = _execute(client, "import tabulate\n" + where)
+        later_cell = _execute(client, "import termcolor\n" + where)
         manager.restart_kernel(now=True)
         client.wait_for_ready(timeout=120)
         _run_cells(client, ["import davos"], 120)
         restarted = _execute(client, smuggle + where)
     assert shipped["stdout"].split() == [colab, "False"], shipped
-    _loaded_from_project(same_cell, "0.8.10")
-    _loaded_from_project(later_cell, "0.8.10")
-    _loaded_from_project(restarted, "0.8.10")
+    _loaded_from_project(same_cell, "2.4.0")
+    _loaded_from_project(later_cell, "2.4.0")
+    _loaded_from_project(restarted, "2.4.0")
 
 
 def test_colab_smuggled_dependency_wins_over_colabs(tmp_path):
