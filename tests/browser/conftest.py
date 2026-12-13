@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from jupyter_client import BlockingKernelClient
 
 from engine.helpers import ServerHandle, _api, make_notebook, require_or_skip, start_jupyter_server
 
@@ -52,6 +53,8 @@ class PageInfo:
     console: list[str] = field(default_factory=list)
     # "<METHOD> <path> <status>" of every request to a kernel's restart endpoint
     restarts: list[str] = field(default_factory=list)
+    # the parent msg_id of every IOPub status message the page's kernel websockets received
+    iopub_status_parents: set[str] = field(default_factory=set)
 
 
 _PAGES: weakref.WeakKeyDictionary[Any, PageInfo] = weakref.WeakKeyDictionary()
@@ -74,6 +77,46 @@ def console_lines(page: Any) -> list[str]:
     """The page's console messages so far, as "<type>: <text>" (kept across reloads)."""
     page.wait_for_timeout(1)
     return list(info(page).console)
+
+
+def _iopub_status_parent(payload: str | bytes) -> str | None:
+    """The parent msg_id of a kernel websocket frame that is an IOPub status message, else `None`.
+
+    A frame is JSON text (the default protocol) or, with the `v1.kernel.websocket.jupyter.org`
+    protocol (JupyterLab 4 / Notebook 7 with jupyter_server 2), binary: an 8-byte little-endian
+    count n, n 8-byte offsets, then the channel, header, parent header, metadata, content and
+    buffers (jupyter_server's `serialize_msg_to_ws_v1`).
+    """
+    try:
+        if isinstance(payload, bytes):
+            n = int.from_bytes(payload[:8], "little")
+            if not 4 <= n <= 64:
+                return None
+            offsets = [int.from_bytes(payload[8 * (k + 1):8 * (k + 2)], "little") for k in range(n)]
+            channel = payload[offsets[0]:offsets[1]].decode()
+            header = json.loads(payload[offsets[1]:offsets[2]])
+            parent = json.loads(payload[offsets[2]:offsets[3]])
+        else:
+            msg = json.loads(payload)
+            channel, header, parent = msg.get("channel"), msg.get("header"), msg.get("parent_header")
+    except (ValueError, AttributeError):
+        return None
+    if channel != "iopub" or not isinstance(header, dict) or header.get("msg_type") != "status":
+        return None
+    return str(parent["msg_id"]) if isinstance(parent, dict) and parent.get("msg_id") else None
+
+
+def _watch_kernel_websocket(page_info: PageInfo, ws: Any) -> None:
+    """Record the IOPub status messages a kernel websocket (`.../api/kernels/<id>/channels`) delivers to the page."""
+    if not re.search(r"/api/kernels/[^/?]+/channels", ws.url):
+        return
+
+    def received(payload: str | bytes) -> None:
+        parent = _iopub_status_parent(payload)
+        if parent is not None:
+            page_info.iopub_status_parents.add(parent)
+
+    ws.on("framereceived", received)
 
 
 def page_log(page: Any) -> str:
@@ -261,6 +304,7 @@ def notebook_page(browser: Any, tmp_path: Path) -> Iterator[Callable[..., Any]]:
         page_info = PageInfo(app=app, server=server, root=root)
         _PAGES[page] = page_info
         page.on("console", lambda m: page_info.console.append(f"{m.type}: {m.text}"[:500]))
+        page.on("websocket", lambda ws: _watch_kernel_websocket(page_info, ws))
         page.on("dialog", lambda d: d.accept())  # e.g. "leave page?" on reload
         page.on(
             "response",
@@ -443,5 +487,44 @@ def assert_no_dialog(page: Any, seconds: float) -> None:
 
 
 def wait_idle(page: Any, notebook: str = "nb.ipynb", timeout: float = 120) -> None:
-    """Wait until the notebook's kernel is idle (server's view)."""
+    """Wait until the notebook's kernel is idle (server's view).
+
+    Not a sign that a restart the page didn't make has finished: through such a restart the server
+    reports the old kernel's last status (see `wait_kernel_reaches_page`).
+    """
     wait_for(lambda: kernel_state(info(page).server, notebook) == "idle", timeout, message=lambda: page_log(page))
+
+
+def wait_kernel_reaches_page(page: Any, notebook: str = "nb.ipynb", timeout: float = 120) -> None:
+    """After a kernel restart the page didn't make (davos's REST restart), wait until the kernel's IOPub reaches the page.
+
+    Call it once the restart request has its response (the old kernel has stopped by then). The page
+    keeps its kernel websocket, and the server reconnects that websocket's ZMQ sockets to the new
+    kernel. The new kernel runs a request queued for it as soon as it starts; if that is before the
+    server's IOPub subscription to it is made, its IOPub messages are dropped (ZMQ PUB/SUB): the cell
+    gets its execute_reply but neither its output nor its idle status, and JupyterLab shows it
+    running ("[*]") for good (its future is done only with both). `wait_idle` doesn't wait for this:
+    all through the restart the server reports the old kernel's last status, "idle".
+
+    The condition jupyter_server's own `nudge` waits for on a new websocket: send kernel_info_requests
+    to the kernel (a `BlockingKernelClient` on its connection file, so the replies don't go to the
+    page) until the page receives the IOPub status the kernel publishes for one of them.
+    """
+    page_info = info(page)
+    connection_file = page_info.server.runtime_dir / f"kernel-{kernel_id(page, notebook)}.json"
+    client = BlockingKernelClient()
+    client.load_connection_file(str(connection_file))
+    client.start_channels(shell=True, iopub=False, stdin=False, hb=False, control=False)
+    sent: set[str] = set()
+
+    def reached() -> bool:
+        page.wait_for_timeout(1)  # Playwright delivers the page's websocket events during a Playwright call
+        if sent & page_info.iopub_status_parents:
+            return True
+        sent.add(client.kernel_info())
+        return False
+
+    try:
+        wait_for(reached, timeout, message=lambda: f"{len(sent)} kernel_info_requests sent\n{page_log(page)}")
+    finally:
+        client.stop_channels()

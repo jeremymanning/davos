@@ -42,6 +42,7 @@ from .conftest import (
     select_cell,
     wait_for,
     wait_idle,
+    wait_kernel_reaches_page,
 )
 
 c0 = "import os, davos\ndavos.auto_rerun = True\nprint('PID', os.getpid())"
@@ -137,7 +138,7 @@ def test_registry_missing_falls_back_to_rest_restart(notebook_page, app):  # Rev
     assert restart_requests(page) == [f"POST /jh/user/api/kernels/{kid}/restart 200"], page_log(page)
     assert_no_dialog(page, 5)
     wait_for(lambda: RERUN_YOURSELF in cell_outputs(page)[1], 30, message=lambda: str(cell_outputs(page)))
-    wait_idle(page)
+    wait_kernel_reaches_page(page)
     time.sleep(3)
     outs = cell_outputs(page)
     assert outs[0] == pid1 and "C2 RAN" not in outs[2], outs  # nothing reran by itself
@@ -179,7 +180,7 @@ def test_reload_while_kernel_busy_does_not_restart_again(notebook_page, tmp_path
         kid = kernel_id(page)
         wait_for(lambda: restart_requests(page), 30, message=lambda: page_log(page))
         wait_for(lambda: RERUN_YOURSELF in cell_outputs(page)[1], 30, message=lambda: str(cell_outputs(page)))
-        wait_idle(page)
+        wait_kernel_reaches_page(page)
         pid2 = rerun_pid(page)
         saved = save(page, contains=RERUN_YOURSELF)
         # the kernel was restarted before it could replace the JavaScript: the saved notebook keeps it
@@ -249,7 +250,7 @@ def test_restart_without_tab_activation_uses_rest_for_this_kernel(notebook_page)
         page_log(page)
     wait_for(lambda: RERUN_YOURSELF in cell_outputs(page, "a.ipynb")[1], 30,
              message=lambda: str(cell_outputs(page, "a.ipynb")))
-    wait_idle(page, "a.ipynb")
+    wait_kernel_reaches_page(page, "a.ipynb")
     assert rerun_pid(page, "b.ipynb", "Control+Enter") == b_pid  # b's kernel was not restarted
     page.locator(".lm-TabBar-tab", has_text="a.ipynb").first.click()
     assert rerun_pid(page, "a.ipynb", "Control+Enter") != pid1  # a's kernel was
