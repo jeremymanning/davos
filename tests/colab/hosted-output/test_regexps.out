@@ -1,0 +1,61 @@
+Collecting davos
+  Cloning https://github.com/jeremymanning/davos.git (to revision 19807fe99c38a70439533f30772d6e4b22cb49d7) to /tmp/pip-install-25hiz8ax/davos_1ccc41d75a804fb0b8b49a4bf8f259d3
+  Running command git clone --filter=blob:none --quiet https://github.com/jeremymanning/davos.git /tmp/pip-install-25hiz8ax/davos_1ccc41d75a804fb0b8b49a4bf8f259d3
+  Running command git rev-parse -q --verify '19807fe99c38a70439533f30772d6e4b22cb49d7^{commit}'
+  19807fe99c38a70439533f30772d6e4b22cb49d7
+  Running command git checkout -q 19807fe99c38a70439533f30772d6e4b22cb49d7
+  Resolved https://github.com/jeremymanning/davos.git to commit 19807fe99c38a70439533f30772d6e4b22cb49d7
+  Running command git submodule update --init --recursive -q
+  Installing build dependencies ... [?25l[?25hdone
+  Getting requirements to build wheel ... [?25l[?25hdone
+  Preparing metadata (pyproject.toml) ... [?25l[?25hdone
+Requirement already satisfied: packaging in /usr/local/lib/python3.13/dist-packages (from davos) (26.4)
+Building wheels for collected packages: davos
+  Building wheel for davos (pyproject.toml) ... [?25l[?25hdone
+  Created wheel for davos: filename=davos-0.3.0.dev0-py3-none-any.whl size=166954 sha256=13a57ee96f10378a17bf396e1851f52726666a13993b1df9ab6e90c1464d5466
+  Stored in directory: /root/.cache/pip/wheels/59/b6/ac/dc66b6e3060439fcfef3496f50e45415e0d6df0fc43e3c402e
+Successfully built davos
+Installing collected packages: davos
+Successfully installed davos-0.3.0.dev0
+collected 38 items
+
+UserWarning: Failed to identify notebook path (ProjectNotebookNotFoundError: Could not find the notebook for this kernel. Tried: JPY_SESSION_NAME (not set); sessions of the Jupyter servers in /root/.local/share/jupyter/runtime (asked http://172.28.0.12:9000/: no session for kernel 2cbd5969-2ab6-4c53-a123-0f8e85de669e found); the Colab front-end (get_ipynb: no reply within 1 s)). Falling back to generic default project
+test_smuggle_regex_ignores_none PASSED                                          
+test_smuggle_regex_ignores_decoy PASSED                                         
+test_smuggle_regex_ignores_comment PASSED                                       
+test_smuggle_regex_ignores_non_leading PASSED                                   
+test_smuggle_regex_basic PASSED                                                 
+test_smuggle_regex_alias PASSED                                                 
+test_smuggle_regex_basic_onion PASSED                                           
+test_smuggle_regex_alias_onion PASSED                                           
+test_smuggle_regex_conda_onion PASSED                                           
+test_smuggle_regex_alias_ignores_non_onion PASSED                               
+test_smuggle_regex_alias_ignores_decoy_onion PASSED                             
+test_smuggle_regex_qualname PASSED                                              
+test_smuggle_regex_indented PASSED                                              
+test_smuggle_regex_multiple_pkgs PASSED                                         
+test_smuggle_regex_multiple_pkgs_onion PASSED                                   
+test_smuggle_regex_multiline_explicit PASSED                                    
+test_smuggle_regex_whitespace_insensitive PASSED                                
+test_smuggle_regex_from PASSED                                                  
+test_smuggle_regex_from_alias PASSED                                            
+test_smuggle_regex_from_onion PASSED                                            
+test_smuggle_regex_from_alias_onion PASSED                                      
+test_smuggle_regex_from_qualname PASSED                                         
+test_smuggle_regex_from_multiple_names_onion PASSED                             
+test_smuggle_from_parentheses PASSED                                            
+test_smuggle_from_multiline_explicit PASSED                                     
+test_smuggle_from_multiline_implicit_1_onion_1 PASSED                           
+test_smuggle_from_multiline_implicit_1_onion_2 PASSED                           
+test_smuggle_from_multiline_implicit_1_onion_3 PASSED                           
+test_smuggle_from_multiline_implicit_1_onion_4 PASSED                           
+test_smuggle_from_multiline_implicit_1_onion_5 PASSED                           
+test_smuggle_from_multiline_implicit_2_onion_1 PASSED                           
+test_smuggle_from_multiline_implicit_2_onion_2 PASSED                           
+test_smuggle_from_multiline_implicit_2_onion_3 PASSED                           
+test_smuggle_from_multiline_implicit_2_onion_4 PASSED                           
+test_smuggle_from_multiline_implicit_2_onion_5 PASSED                           
+test_smuggle_multi_semicolon PASSED                                             
+test_smuggle_from_multi_semicolon PASSED                                        
+test_smuggle_from_regex_underscores PASSED                                      
+DAVOS-RESULTS {"test_smuggle_regex_ignores_none": ["PASSED", ""], "test_smuggle_regex_ignores_decoy": ["PASSED", ""], "test_smuggle_regex_ignores_comment": ["PASSED", ""], "test_smuggle_regex_ignores_non_leading": ["PASSED", ""], "test_smuggle_regex_basic": ["PASSED", ""], "test_smuggle_regex_alias": ["PASSED", ""], "test_smuggle_regex_basic_onion": ["PASSED", ""], "test_smuggle_regex_alias_onion": ["PASSED", ""], "test_smuggle_regex_conda_onion": ["PASSED", ""], "test_smuggle_regex_alias_ignores_non_onion": ["PASSED", ""], "test_smuggle_regex_alias_ignores_decoy_onion": ["PASSED", ""], "test_smuggle_regex_qualname": ["PASSED", ""], "test_smuggle_regex_indented": ["PASSED", ""], "test_smuggle_regex_multiple_pkgs": ["PASSED", ""], "test_smuggle_regex_multiple_pkgs_onion": ["PASSED", ""], "test_smuggle_regex_multiline_explicit": ["PASSED", ""], "test_smuggle_regex_whitespace_insensitive": ["PASSED", ""], "test_smuggle_regex_from": ["PASSED", ""], "test_smuggle_regex_from_alias": ["PASSED", ""], "test_smuggle_regex_from_onion": ["PASSED", ""], "test_smuggle_regex_from_alias_onion": ["PASSED", ""], "test_smuggle_regex_from_qualname": ["PASSED", ""], "test_smuggle_regex_from_multiple_names_onion": ["PASSED", ""], "test_smuggle_from_parentheses": ["PASSED", ""], "test_smuggle_from_multiline_explicit": ["PASSED", ""], "test_smuggle_from_multiline_implicit_1_onion_1": ["PASSED", ""], "test_smuggle_from_multiline_implicit_1_onion_2": ["PASSED", ""], "test_smuggle_from_multiline_implicit_1_onion_3": ["PASSED", ""], "test_smuggle_from_multiline_implicit_1_onion_4": ["PASSED", ""], "test_smuggle_from_multiline_implicit_1_onion_5": ["PASSED", ""], "test_smuggle_from_multiline_implicit_2_onion_1": ["PASSED", ""], "test_smuggle_from_multiline_implicit_2_onion_2": ["PASSED", ""], "test_smuggle_from_multiline_implicit_2_onion_3": ["PASSED", ""], "test_smuggle_from_multiline_implicit_2_onion_4": ["PASSED", ""], "test_smuggle_from_multiline_implicit_2_onion_5": ["PASSED", ""], "test_smuggle_multi_semicolon": ["PASSED", ""], "test_smuggle_from_multi_semicolon": ["PASSED", ""], "test_smuggle_from_regex_underscores": ["PASSED", ""]}
