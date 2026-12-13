@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 import urllib.request
-from collections.abc import Callable
+from urllib.parse import quote
 from pathlib import Path
 from typing import Any
 
@@ -24,11 +24,10 @@ import pytest
 from jupyter_client.kernelspec import find_kernel_specs
 
 from davos.core.notebook_path import LOOKUP_BUDGET
-from engine.helpers import IDE_ENV_VARS, _run_cells, _started_kernel, open_session, require_or_skip, run_in_kernel, run_in_session_kernel, start_jupyter_server
+from engine.helpers import IDE_ENV_VARS, _api, _run_cells, _started_kernel, open_session, require_or_skip, run_in_kernel, run_in_session_kernel, start_jupyter_server
 from engine.test_engine import _local_project
 from engine.test_notebook_path import _TricklingServer
 
-from .frontend import ColabFrontend
 
 HERE = Path(__file__).resolve().parent
 KERNEL = "colab"
@@ -93,11 +92,13 @@ def test_colab_name_from_server_session(tmp_path):
 
 
 def test_colab_name_with_space_from_server_session(tmp_path):
-    """The session's notebook name is used as the server returns it (no URL-unquoting; U1)."""
+    """G6: Colab URL-quotes the session's notebook name (check 1b: 'davos%20manual%20check%20100%25.ipynb'
+    for "davos manual check 100%.ipynb"); davos unquotes it, as commit 53f8379 (2023) did. Here
+    without JPY_SESSION_NAME (a kernel Colab's server didn't start, E9)."""
     spec_dir = _colab_spec_dir()
     env = {"DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_PATH": str(spec_dir.parents[1])}
     with start_jupyter_server("server", tmp_path / "root", env) as s:
-        kernel_id = open_session(s, "my notebook 100%25.ipynb", kernel_name=KERNEL)
+        kernel_id = open_session(s, "my%20notebook%20100%25.ipynb", kernel_name=KERNEL)
         out = run_in_session_kernel(
             s,
             kernel_id,
@@ -105,7 +106,53 @@ def test_colab_name_with_space_from_server_session(tmp_path):
             "from davos.core.notebook_path import colab_notebook_name\n"
             "print(json.dumps([davos.config.project.name, colab_notebook_name()]))",
         )
-    assert json.loads(out) == ["my notebook 100%25.ipynb", "my notebook 100%25.ipynb"], out
+    assert json.loads(out) == ["my notebook 100%.ipynb", "my notebook 100%.ipynb"], out
+
+
+# Recorded in hosted Colab, 2026-12-13 (colab-browser-check-1.md, check 1b (b)): the server session of
+# a Drive notebook named "davos manual check 100%.ipynb". `path` holds the Drive file id; `name` is the
+# URL-quoted notebook name.
+DRIVE_FILE_ID = "1TqjroJz5wzlBx0RrKhQVGLOAlftq8lNJ"
+DRIVE_SESSION_PATH = f"fileId={DRIVE_FILE_ID}"
+DRIVE_SESSION_NAME = "davos%20manual%20check%20100%25.ipynb"
+DRIVE_NOTEBOOK_NAME = "davos manual check 100%.ipynb"
+
+
+def _session_record(s: Any, kernel_id: str) -> dict[str, Any]:
+    (session,) = [x for x in _api(s, "GET", "api/sessions") if x["kernel"]["id"] == kernel_id]
+    return session
+
+
+@pytest.mark.parametrize("started_as", ["name", "file-id"])
+def test_colab_drive_notebook_is_named_by_its_unquoted_session_name(tmp_path, started_as):
+    """G6, G7 (check 1b): a Drive notebook's Project and `colab_notebook_name()` are both the notebook's
+    name, unquoted, from the server session (recorded record).
+
+    The kernel keeps JPY_SESSION_NAME as jupyter_server sets it: `<kernel cwd>/<the session's name when
+    the kernel started>`. In real Colab that gave the Project '/content/<Drive file id>' (check 1b), so
+    the kernel there was started under the file id; "file-id" starts the session that way and then
+    renames it to the recorded name (PATCH, as a rename does), "name" starts it under the recorded name.
+    """
+    spec_dir = _colab_spec_dir()
+    env = {"DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_PATH": str(spec_dir.parents[1])}
+    with start_jupyter_server("server", tmp_path / "root", env) as s:
+        first = DRIVE_SESSION_NAME if started_as == "name" else DRIVE_FILE_ID
+        kernel_id = open_session(s, DRIVE_SESSION_PATH, kernel_name=KERNEL, name=first)
+        if started_as == "file-id":
+            _api(s, "PATCH", f"api/sessions/{_session_record(s, kernel_id)['id']}", {"name": DRIVE_SESSION_NAME})
+        session = _session_record(s, kernel_id)
+        assert (session["path"], session["name"]) == (DRIVE_SESSION_PATH, DRIVE_SESSION_NAME), session
+        out = run_in_session_kernel(
+            s,
+            kernel_id,
+            "import os, json\nimport davos\n"
+            "from davos.core.notebook_path import colab_notebook_name\n"
+            "print(json.dumps([os.environ.get('JPY_SESSION_NAME'), davos.config.project.name,"
+            " type(davos.config.project).__name__, colab_notebook_name()]))",
+        )
+    session_env, project, kind, name = json.loads(out)
+    assert session_env is not None and session_env.endswith(first), out
+    assert (project, kind, name) == (DRIVE_NOTEBOOK_NAME, "ConcreteProject", DRIVE_NOTEBOOK_NAME), out
 
 
 # Recorded in hosted Colab, 2026-12-13 (colab-browser-check-1.md (b)): the server session of a
@@ -116,9 +163,9 @@ GITHUB_SESSION_NAME = "manual_check.ipynb"
 
 
 def test_colab_github_notebook_is_named_by_its_server_session(tmp_path):
-    """G3, the main path in real Colab (check 1: step 1 found the name in 0.00 s): a notebook opened
-    from GitHub. Its server session (recorded shape) names the Project; the front-end, which answers
-    with the recorded GitHub reply (no name), is never asked."""
+    """G7, the main path in real Colab (check 1: the server session gave the name in 0.00 s): a
+    notebook opened from GitHub. Its server session (recorded shape) names the Project, not
+    JPY_SESSION_NAME's `<kernel cwd>/manual_check.ipynb`."""
     spec_dir = _colab_spec_dir()
     env = {"DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_PATH": str(spec_dir.parents[1])}
     with start_jupyter_server("server", tmp_path / "root", env) as s:
@@ -126,38 +173,20 @@ def test_colab_github_notebook_is_named_by_its_server_session(tmp_path):
         with urllib.request.urlopen(s.url + f"api/sessions?token={s.token}", timeout=10) as r:
             (session,) = json.loads(r.read())
         assert (session["path"], session["name"]) == (GITHUB_SESSION_PATH, GITHUB_SESSION_NAME), session
-        connection_file = str(s.runtime_dir / f"kernel-{kernel_id}.json")
-        with ColabFrontend.github_notebook(connection_file, EMPTY_NOTEBOOK) as frontend:
-            out = run_in_session_kernel(
-                s,
-                kernel_id,
-                "import os, json, time\nos.environ.pop('JPY_SESSION_NAME', None)\n"
-                "t = time.monotonic()\nimport davos\ndt = time.monotonic() - t\n"
-                "from davos.core.notebook_path import colab_notebook_name\n"
-                "print(json.dumps([davos.config.project.name, colab_notebook_name(), dt]))",
-            )
-            requests = frontend.requests
+        out = run_in_session_kernel(
+            s,
+            kernel_id,
+            # JPY_SESSION_NAME as jupyter_server sets it (in real Colab it gave the
+            # Project '/content/manual_check.ipynb', check 1b)
+            "import os, json, time\n"
+            "t = time.monotonic()\nimport davos\ndt = time.monotonic() - t\n"
+            "from davos.core.notebook_path import colab_notebook_name\n"
+            "print(json.dumps([davos.config.project.name, colab_notebook_name(), dt]))",
+        )
     project, name, dt = json.loads(out)
     assert (project, name) == (GITHUB_SESSION_NAME, GITHUB_SESSION_NAME), out
-    assert requests == [], requests
     assert dt < 3.0, out
 
-
-def _run_answering_colab_requests(
-    code: str, env: dict[str, str], frontend_for: Callable[[str], ColabFrontend], timeout: float = 120
-) -> tuple[str, list[str]]:
-    """Run `code` in a `colab` kernel while `frontend_for(<connection file>)` answers its `get_ipynb` requests.
-
-    Returns stdout and the request types the front-end saw.
-    """
-    with _started_kernel(KERNEL, env) as (manager, client):
-        with frontend_for(manager.connection_file) as frontend:
-            out = _run_cells(client, [code], timeout)
-        return out, frontend.requests
-
-
-# a notebook's cells and format fields (the reply builders add the metadata)
-EMPTY_NOTEBOOK: dict[str, Any] = {"cells": [], "nbformat": 4, "nbformat_minor": 0}
 
 LOOKUP_CELL = (
     "import json, time, warnings\n"
@@ -169,26 +198,21 @@ LOOKUP_CELL = (
 )
 
 
-@pytest.mark.parametrize("name", ["From Frontend.ipynb", "Week 1: intro.ipynb"])
-def test_colab_name_from_frontend_get_ipynb(tmp_path, name):
-    """No server session for this kernel: the name comes from the front-end's `get_ipynb` reply
-    (a Drive notebook's reply: unrecorded, U1; see frontend.py `unrecorded_drive_metadata`).
-
-    The name is the Project's name as given, whatever characters it holds
-    (Colab allows ':'); other names are handled as in Jupyter (a simple name
-    is a concrete Project).
-    """
-    _colab_spec_dir()
+@pytest.mark.parametrize("name", ["From Session.ipynb", "Week 1: intro.ipynb"])
+def test_colab_name_from_server_session_any_characters(tmp_path, name):
+    """The session's name (URL-quoted, as Colab sends it) is the Project's name as given, whatever
+    characters it holds (Colab allows ':'); other names are handled as in Jupyter (a simple name is
+    a concrete Project)."""
+    spec_dir = _colab_spec_dir()
+    env = {"DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_PATH": str(spec_dir.parents[1])}
     cell = LOOKUP_CELL.replace(
         "'warnings':",
         "'type': type(davos.config.project).__name__,"
         " 'simple': type(davos.Project('simple-name')).__name__, 'warnings':",
     )
-    out, requests = _run_answering_colab_requests(
-        cell, _kernel_env(tmp_path), lambda cf: ColabFrontend.drive_notebook_unrecorded(cf, EMPTY_NOTEBOOK, name)
-    )
-    res = json.loads(out)
-    assert requests == ["get_ipynb"], requests
+    with start_jupyter_server("server", tmp_path / "root", env) as s:
+        kernel_id = open_session(s, f"fileId={DRIVE_FILE_ID}", kernel_name=KERNEL, name=quote(name))
+        res = json.loads(run_in_session_kernel(s, kernel_id, cell))
     assert (res["project"], res["type"], res["simple"]) == (name, "ConcreteProject", "ConcreteProject"), res
     assert not [m for m in res["warnings"] if "notebook path" in m], res
     assert res["dt"] < 3.0, res
@@ -416,37 +440,40 @@ def test_colab_jupyter_only_options_accept_false(tmp_path):
     assert out.split() == ["Colaboratory", "False", "False", "noninteractive", "auto_rerun"], out
 
 
-def test_colab_frontend_reply_without_name_falls_back(tmp_path):
-    """G3: the `get_ipynb` reply recorded for a notebook opened from GitHub has no name (no
-    `metadata.colab.name`): step 2 falls through to the fallback Project, one warning, nothing raised."""
+def test_colab_lookup_never_asks_the_frontend(tmp_path):
+    """G3 (checks 1 and 1b): Colab's `get_ipynb` reply carried no notebook name, for a GitHub and a
+    Drive notebook, so davos doesn't ask the front-end: no `colab_request` is published, and
+    without a session the lookup is quick (it used to wait 1 s for a reply)."""
     _colab_spec_dir()
-    out, requests = _run_answering_colab_requests(
-        LOOKUP_CELL, _kernel_env(tmp_path), lambda cf: ColabFrontend.github_notebook(cf, EMPTY_NOTEBOOK)
-    )
-    res = json.loads(out)
-    assert requests == ["get_ipynb"], requests
+    env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
+    with _started_kernel(KERNEL, env) as (_, client):
+        msg_id = client.execute(LOOKUP_CELL)
+        stdout, requests = [], []
+        deadline = time.monotonic() + 120
+        while True:
+            msg = client.get_iopub_msg(timeout=max(deadline - time.monotonic(), 0.01))
+            if msg["msg_type"] == "colab_request":
+                # google.colab sends it with the session's header only (no msg_id)
+                requests.append(msg["metadata"].get("colab_request_type"))
+            if msg["parent_header"].get("msg_id") != msg_id:
+                continue
+            if msg["msg_type"] == "stream" and msg["content"]["name"] == "stdout":
+                stdout.append(msg["content"]["text"])
+            elif msg["msg_type"] == "error":
+                raise AssertionError("\n".join(msg["content"]["traceback"]))
+            elif msg["msg_type"] == "status" and msg["content"]["execution_state"] == "idle":
+                break
+    res = json.loads("".join(stdout))
+    assert requests == [], requests
     assert res["project"] == "davos-fallback", res
     failed = [m for m in res["warnings"] if "notebook path" in m]
-    assert len(failed) == 1 and "get_ipynb: the reply has no notebook name" in failed[0], res
-    assert res["dt"] < 3.0, res
-
-
-def test_colab_frontend_reply_without_data_is_named_as_such(tmp_path):
-    """A `get_ipynb` reply without a `data` field (blocking_request returns None at once) isn't called "no reply"."""
-    _colab_spec_dir()
-    out, requests = _run_answering_colab_requests(LOOKUP_CELL, _kernel_env(tmp_path), ColabFrontend.without_data)
-    res = json.loads(out)
-    assert requests == ["get_ipynb"], requests
-    assert res["project"] == "davos-fallback", res
-    failed = [m for m in res["warnings"] if "notebook path" in m]
-    assert len(failed) == 1 and "the Colab front-end (get_ipynb: a reply without notebook data)" in failed[0], res
-    assert "no reply" not in failed[0], res
-    assert res["dt"] < 3.0, res
+    assert len(failed) == 1 and "get_ipynb" not in failed[0] and "front-end" not in failed[0], res
+    assert res["dt"] < 0.9, res
 
 
 def test_colab_e9_server_without_this_kernels_session(tmp_path):
     """Hosted Colab's E9 state: a real, tokenless Jupyter server in the runtime dir whose only
-    session is another kernel's, and no front-end: one warning naming both steps that ran, the
+    session is another kernel's, and no front-end: one warning naming the server asked, the
     fallback Project, under 3 s (Review Focus 5)."""
     spec_dir = _colab_spec_dir()
     env = {"DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_PATH": str(spec_dir.parents[1])}
@@ -461,13 +488,13 @@ def test_colab_e9_server_without_this_kernels_session(tmp_path):
     failed = [m for m in res["warnings"] if "notebook path" in m]
     assert len(failed) == 1, res
     assert f"localhost:{port}" in failed[0] and "no session for kernel" in failed[0], failed
-    assert "the Colab front-end (get_ipynb: no reply within 1 s)" in failed[0], failed
+    assert "get_ipynb" not in failed[0] and "front-end" not in failed[0], failed
     assert res["dt"] < 3.0, res
 
 
 def test_colab_failure_names_only_the_steps_that_ran(tmp_path):
-    """Review Minor 6: servers that use up the lookup budget leave no time for `get_ipynb`; it isn't
-    asked, and the warning doesn't say it was."""
+    """Review Minor 6: servers that use up the lookup budget: the warning says which weren't asked
+    (and names no front-end request, which davos doesn't make)."""
     _colab_spec_dir()
     env = _kernel_env(tmp_path)
     trickling = _TricklingServer(7)

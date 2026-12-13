@@ -25,7 +25,6 @@ substitutes ``github``.
 from __future__ import annotations
 
 import ast
-import contextlib
 import html
 import os
 import re
@@ -224,7 +223,10 @@ class NotebookFile(pytest.File):
         saved = {k: os.environ.get(k) for k in names}
         runtime_dir = None
         if notebook_type() == "colab":
-            # hosted Colab doesn't set it (E9)
+            # a kernel no Colab server session started, as in hosted Colab
+            # run through the Colab CLI (E9): no JPY_SESSION_NAME, no
+            # session, so davos uses the fallback Project (a browser
+            # session's name is covered by tests/colab/test_colab_kernel.py)
             os.environ.pop("JPY_SESSION_NAME", None)
             # the kernel's notebook lookup asks the servers in its runtime
             # dir: a fresh one, so the user's own servers are never asked
@@ -240,29 +242,13 @@ class NotebookFile(pytest.File):
             timeout=int(os.environ.get("DAVOS_TEST_CELL_TIMEOUT", "900")),
             resources={"metadata": {"path": str(TESTS_DIR)}},
         )
-        frontend = contextlib.ExitStack()
-        if notebook_type() == "colab":
-            # in Colab, the browser front-end knows the notebook's name;
-            # here a stand-in answers google.colab's `get_ipynb` request
-            # (with a Drive notebook's reply: an unrecorded shape, see
-            # colab/frontend.py `unrecorded_drive_metadata`)
-            from colab.frontend import ColabFrontend
-
-            def start_frontend(notebook: nbformat.NotebookNode) -> None:
-                assert client.km is not None
-                frontend.enter_context(
-                    ColabFrontend.drive_notebook_unrecorded(client.km.connection_file, dict(notebook), self.path.name)
-                )
-
-            client.on_notebook_start = start_frontend
         # pytest runs with --capture=no: the kernel's log (e.g. ipykernel's
         # "running over TCP without encryption" warning) goes to a file
         # instead of the test output (nbclient passes `stderr` on to the
         # kernel's Popen); failures show it. Cell output arrives over iopub.
         kernel_stderr = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
         try:
-            with frontend:
-                client.execute(stderr=kernel_stderr)
+            client.execute(stderr=kernel_stderr)
         except CellExecutionError as exc:
             self._error = "notebook execution stopped at a failing cell:\n" + _ANSI_REGEX.sub("", str(exc))
         except Exception as exc:  # DeadKernelError, CellTimeoutError, ...
