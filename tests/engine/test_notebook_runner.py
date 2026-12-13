@@ -96,9 +96,11 @@ def test_runner_keeps_kernel_stderr_off_the_terminal_and_attaches_it_to_failures
     else:
         result.assert_outcomes(failed=2)
         expected = 2
-    # in each failure's report, after the failure itself
-    assert out.count("kernel log (stderr of the kernel process):") == expected, out
-    assert out.count("kernel-process-stderr") == expected, out
+    # once in each failure's report, after the failure itself (the short test
+    # summary repeats whole messages where pytest doesn't shorten them, e.g. with CI set)
+    reports = out.split("short test summary info")[0]
+    assert reports.count("kernel log (stderr of the kernel process):") == expected, out
+    assert reports.count("kernel-process-stderr") == expected, out
 
 
 def test_runner_reports_dead_kernel_once_for_every_test(pytester, monkeypatch):
