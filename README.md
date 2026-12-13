@@ -142,7 +142,19 @@ By default, each notebook's virtual environment is stored in a "projects" folder
 inside `davos`'s home directory, which is a hidden ".davos" folder inside the
 current user's home directory unless the `DAVOS_HOME` environment variable is
 set (i.e., `$DAVOS_HOME/projects`). The default environment name is computed to
-uniquely identify each notebook, according to its filename and path. These
+uniquely identify each notebook, according to its filename and path: the
+Project's folder is named `<file name>-<digest>`, where `<file name>` is the
+notebook's file name without `.ipynb` (with every character other than ASCII
+letters, digits, `.`, `_`, and `-` replaced by `_`, cut to 40 characters) and
+`<digest>` is the first 16 hexadecimal digits of the SHA-256 of the notebook's
+full path (e.g., `/Users/me/My Notebooks/analysis v2.ipynb` gets the folder
+`analysis_v2-935967f28d82c633`). Folder names are therefore at most 57 bytes,
+however long the path, and the Project's full name is stored in the
+`davos-project.json` file inside its folder. A Project with a simple name (e.g.,
+`davos.project = "my-project"`) is stored in a folder with that name. A
+notebook whose folder was created by `davos` 0.2 keeps using it: `davos` installs
+into an `env` folder inside it, and prints one notice that the packages `davos` 0.2
+installed in its `lib` folder are not used and can be deleted. These
 environments (called "Projects") are created the first time a package needs to
 be installed, not when `davos` is imported. `davos` installs smuggled packages
 only into the active Project; `davos` itself is the one package installed
@@ -375,6 +387,7 @@ smuggle_stmt    ::=  "smuggle" module ["as" identifier] ("," module ["as" identi
                      | "from" relative_module "smuggle" "(" identifier ["as" identifier]
                      ("," identifier ["as" identifier])* [","] ")"
                      | "from" module "smuggle" "*"
+                     | identifier "=" "smuggle" module
 module          ::=  (identifier ".")* identifier
 relative_module ::=  "."* module | "."+
 ```
@@ -390,6 +403,16 @@ relative_module ::=  "."* module | "."+
 
 
 In simpler terms, **any valid syntax for `import` is also valid for `smuggle`**.
+
+`smuggle` also accepts one form that `import` does not have: `name = smuggle module`. It smuggles one module and binds
+it to `name`, exactly as `import module as name` would (so `name = smuggle a.b` binds `name` to the submodule `a.b`,
+whereas `smuggle a.b` binds `a`). An onion comment goes in the same place as for any other `smuggle` statement:
+```python
+np = smuggle numpy        # pip: numpy==2.1.0
+p = smuggle os.path       # the same as `import os.path as p`
+```
+The target must be a single identifier, and only one module may be smuggled. `x = smuggle a, b`, `x = smuggle a as b`,
+`x.y = smuggle a`, and `a, b = smuggle a` are syntax errors.
 
 
 #### <a name="smuggle-statement-rules"></a>Rules
@@ -654,13 +677,14 @@ fields is available [below](#config-reference):
 | :---: | --- | :---: | :---: | :---: |
 | `active` | Whether or not the `davos` parser should be run on subsequent input (cells, in Jupyter/Colab notebooks). Setting to `True` activates the `davos` parser, enables the `smuggle` keyword, and injects the `smuggle()` function into the user namespace. Setting to `False` deactivates the `davos` parser, disables the `smuggle` keyword, and removes "`smuggle`" from the user namespace (if it holds a reference to the `smuggle()` function). See [How it Works](#how-it-works-the-davos-parser) for more info. | `bool` | `True` | ✅ |
 | `allow_outside_project` | If `True`, `davos` may install packages outside of a Project (i.e., into the runtime environment when `davos.project` is `None`) without asking for confirmation. Default is `True` if the environment variable `DAVOS_ALLOW_OUTSIDE_PROJECT` is `1`, `true`, or `yes` (case-insensitive) | `bool` | `False` | ✅ |
-| `auto_rerun` | If `True`, when smuggling a previously-imported package that cannot be reloaded (see [Smuggling packages with C-extensions](#notes-c-extensions)), `davos` will automatically restart the interpreter and rerun all code up to (and including) the current `smuggle` statement. Otherwise, issues a warning and prompts the user with buttons to either restart/rerun or continue running. | `bool` | `False` | ✅ (**Jupyter notebooks only**) |
+| `auto_rerun` | If `True`, when smuggling a previously-imported package that cannot be reloaded (see [Smuggling packages with C-extensions](#notes-c-extensions)) in a notebook with an active Project, `davos` asks the notebook to restart the kernel and rerun the cells up to (and including) the current one, and waits up to `restart_timeout` seconds. Otherwise, the `smuggle` statement raises an error with a note on restarting by hand, and the classic Notebook and Colab also show a restart button (no button is shown if the kernel was asked to restart and was not restarted in time). See [Restarting the kernel](#notes-restart) for the behavior in each environment. | `bool` | `False` | ✅ (**Jupyter notebooks only**) |
 | `conda_avail` | Whether `conda` or `mamba` is available | `bool` | N/A | ❌ |
 | `confirm_install` | Whether or not `davos` should require user confirmation (`[y/n]` input) before installing a smuggled package | `bool` | `False` | ✅ |
 | `environment` | A label describing the environment into which `davos` was running. Checked internally to determine which interchangeable implementation functions are used, whether certain config fields are writable, and various other behaviors | `Literal['Python', 'IPython>=7.0', 'Colaboratory']` | N/A | ❌ |
 | `ipython_shell` | The global IPython interactive shell instance | [`IPython.core`<br>`.interactiveshell`<br>`.InteractiveShell`](https://ipython.readthedocs.io/en/stable/api/generated/IPython.core.interactiveshell.html#IPython.core.interactiveshell.InteractiveShell) | N/A | ❌ |
 | `noninteractive` | Set to `True` to run `davos` in non-interactive mode (all user input and confirmation will be disabled). **NB**:<br>1. Setting to `True` disables `confirm_install` if previously enabled <br>2. If `auto_rerun` is `False` in non-interactive mode, `davos` will throw an error if a smuggled package cannot be reloaded | `bool` | `False` | ✅ (**Jupyter notebooks only**) |
 | `pip_executable` | The path to the `pip` executable used to install smuggled packages. Must be a path (`str` or [`pathlib.Path`](https://docs.python.org/3/library/pathlib.html#pathlib.Path)) to a real file. Default is programmatically determined from the Python environment, and is `None` if no executable can be found (`davos` then runs `sys.executable -m pip`, or falls back to `uv`). `davos` uses this field only if it has been assigned explicitly | `str` or `None` | `pip` exe path or `None` | ✅ |
+| `restart_timeout` | How many seconds `davos` waits for the notebook to restart the kernel after asking it to (see `auto_rerun`) before it raises an error with a note on restarting by hand. Must be a number greater than 0 | `int` or `float` | `30` | ✅ |
 | `smuggled` | A cache of packages smuggled during the current interpreter session. Formatted as a `dict` whose keys are package names and values are the (`.split()` and `';'.join()`ed) onion comments. Implemented this way so that any non-whitespace change to installer arguments  re-installation | `dict[str, str]` | `{}` | ❌ |
 | `suppress_stdout` | If `True`, suppress all unnecessary output issued by both `davos` and the installer program. Useful when smuggling packages that need to install many dependencies and therefore generate extensive output. If the installer program throws an error while output is suppressed, both stdout & stderr will be shown with the traceback | `bool` | `False` | ✅ |
 
@@ -798,8 +822,40 @@ the namespace causes them to throw `NameError`.
   restore the old package version _in memory_, while replacing it with the new package version _on disk_. This allows
   subsequent code that uses the non-reloadable module to still execute in most cases, while dependency checks for other
   packages run against the updated version. Then, depending on the value of `davos.config.auto_rerun`, `davos` will
-  either either automatically restart the interpreter to load the updated package, prompt you to do so, or raise an
+  either automatically restart the interpreter to load the updated package, prompt you to do so, or raise an
   exception.
+
+- <a name="notes-restart"></a>**Restarting the kernel**
+
+  When `davos` finds that a smuggled package cannot replace an already-imported one (see
+  [Smuggling packages with C-extensions](#notes-c-extensions)), the `smuggle` statement raises an error, and a restart
+  of the kernel followed by rerunning the cells resolves it. What `davos` does to help depends on where the notebook
+  runs:
+  - **JupyterLab 4 and Notebook 7**, with `davos.config.auto_rerun = True` (and an active Project): `davos` prints a note
+    and displays a JavaScript output that runs the notebook's "restart kernel and run up to selected cell" command;
+    JupyterLab asks for confirmation first. If `davos` cannot find that command, it restarts the kernel through the
+    Jupyter server's REST API instead, and the cells are _not_ rerun: the note `davos` printed says
+    `davos asked the notebook to restart the kernel and rerun the cells up to this one (needed for <packages>). If the kernel restarts but the cells don't run again, run them yourself.`
+    `davos` does not install anything into JupyterLab or the Jupyter server for this. The kernel waits for the restart
+    for `davos.config.restart_timeout` seconds (30 by default). If the kernel has not been restarted by then (e.g., the
+    confirmation was cancelled, or the front-end cannot run `davos`'s JavaScript), the error is raised with a note
+    saying that the kernel was not restarted in time and suggesting Kernel > Restart Kernel and Run up to Selected
+    Cell. Once the wait runs out, `davos` does not restart the kernel itself. Without `auto_rerun` (or without an active
+    Project), no button is shown and the error's note reads `Restart the kernel, then run the cells again.`
+  - **Classic Notebook**, with `auto_rerun = True`: `davos` restarts the kernel and reruns the cells up to and including
+    the current one. Without it (or without an active Project), a "Restart Kernel and Rerun Cells" button is displayed (the error is raised right
+    away, without waiting for a click).
+  - **Colaboratory**: `auto_rerun` cannot be set to `True`. `davos` displays Colab's own warning that the package was
+    previously imported, with Colab's restart button (labelled by Colab), and the error's last line reads `Restart the
+    kernel, then run the cells again.` After the restart, rerunning the cells loads the smuggled version from the
+    Project.
+  - **VS Code and PyCharm**: `davos` cannot restart these notebooks' kernels, and neither shows a button nor waits.
+    The error's note reads `Restart the kernel, then run the cells again (in VS Code: the notebook toolbar's Restart
+    button).` (or `in PyCharm`).
+
+  If the rerun cells cause the same conflict again (e.g., a cell above imports the old version of the package), `davos`
+  does not ask for another restart. Its note reads `Restarting the kernel did not resolve this conflict: a cell above
+  imports the old version again. Change that cell, then restart the kernel and run the cells again.`
 
 - <a name="notes-from-reload"></a>**_`from` ... `import` ..._ statements and reloading modules**
 
