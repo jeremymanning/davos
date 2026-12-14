@@ -41,7 +41,15 @@ from .helpers import (
 )
 
 MARKER_GLOB = ".davos-restart*.json"
-MANUAL_NOTE = "Restart the kernel, then run the cells again."
+
+
+def manual_note(ide: str | None = None, dist: str = "termcolor") -> str:
+    """The note for restarting by hand: run the smuggle first (10b), not "run the cells again"."""
+    where = f" (in {ide}: the notebook toolbar's Restart button)" if ide is not None else ""
+    return f"Restart the kernel{where}, then run this smuggle before any cell that imports {dist}."
+
+
+MANUAL_NOTE = manual_note()
 LOOP_NOTE = (
     "Restarting the kernel did not resolve this conflict: a cell above imports the old version again. "
     "Change that cell, then restart the kernel and run the cells again."
@@ -59,7 +67,7 @@ def timeout_note(timeout: float) -> str:
 
 
 def ide_note(ide: str) -> str:
-    return f"Restart the kernel, then run the cells again (in {ide}: the notebook toolbar's Restart button)."
+    return manual_note(ide)
 
 
 # the conflict cell's message when a note follows it: the note carries the
@@ -670,6 +678,56 @@ def test_conflict_without_auto_rerun_gets_manual_note(nb_env):
     assert res["notes"] == [MANUAL_NOTE], res
     assert_restart_advice_once(res, MANUAL_NOTE)
     assert markers(project_dir) == []
+
+
+def _parent_termcolor(nb_env: dict[str, str], tmp_path: Path) -> None:
+    """termcolor 2.4.0 in a folder on the kernel's PYTHONPATH: a package the environment ships (outside the dev venv)."""
+    uv = shutil.which("uv")
+    if uv is None:
+        require_or_skip("uv", "the parent copy of termcolor is installed with `uv pip install --target`")
+    parent = tmp_path / "parent"
+    # F8: the "parent" termcolor is outside the dev environment (pip-freeze gate)
+    subprocess.run(
+        [uv, "pip", "install", "--quiet", "--target", str(parent), "termcolor==2.4.0"],
+        check=True, capture_output=True, text=True,
+    )
+    nb_env["PYTHONPATH"] = os.pathsep.join(p for p in (str(parent), nb_env.get("PYTHONPATH", "")) if p)
+
+
+@pytest.mark.parametrize("path", ["Jupyter", "VS Code", "PyCharm"])
+def test_conflict_with_a_package_a_cell_imported_says_to_smuggle_it_first(nb_env, kernels, tmp_path, path):
+    """10b: the environment ships termcolor 2.4.0; a cell imports it after `import davos`, and a later cell smuggles
+    2.3.0. Nothing is installed (the conflict is found before installing), so rerunning the cells in the same order
+    would raise the same error again: the note says to restart the kernel and run the smuggle before the cell that
+    imports termcolor (with the IDE's Restart button in VS Code and PyCharm), not to run the cells again. "Jupyter":
+    without auto_rerun. Followed after a restart, the note's advice loads 2.3.0 from the Project, also in the cell
+    that imports termcolor after the smuggle."""
+    _parent_termcolor(nb_env, tmp_path)
+    setup = "davos.restart_timeout = 30\n"
+    ide = None
+    if path == "VS Code":
+        ide = path
+        setup = "davos.auto_rerun = True; " + setup + "get_ipython().user_ns['__vsc_ipynb_file__'] = davos.config.project.name\n"
+    elif path == "PyCharm":
+        ide = path
+        setup = "davos.auto_rerun = True; " + setup
+        nb_env["PYCHARM_HOSTED"] = "1"
+    kernels.append(k := Kernel(nb_env))
+    project_dir = Path(k.run([first_cell(setup)]).splitlines()[-1])
+    k.run(["import termcolor\nprint(termcolor.__file__)"])
+    res = last_json(k.run([conflict_cell()]))
+    assert res["elapsed"] < NO_WAIT, res
+    assert_restart_advice_once(res, manual_note(ide))
+    assert "run the cells again" not in str(res["notes"]), res
+    assert markers(project_dir) == []
+    # follow the note: restart, then the smuggle before the cell that imports termcolor
+    k.restart()
+    k.run([first_cell(setup), "smuggle termcolor  # pip: termcolor==2.3.0"])
+    out = k.run(["import importlib.metadata, termcolor\n"
+                 "print(importlib.metadata.version('termcolor'), termcolor.__file__)"])
+    version, where = out.split()
+    assert version == "2.3.0", out
+    assert Path(where).is_relative_to(project_dir), (out, project_dir)
 
 
 def test_startup_import_does_not_offer_restart(nb_env, tmp_path):

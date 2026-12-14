@@ -313,7 +313,7 @@ def test_classic_button_restarts_and_reruns(notebook_page):
     # the cell ended right after showing the button: nothing waited for a click (a wait would
     # last restart_timeout, 30 s)
     assert time.monotonic() - t < 10
-    wait_for(lambda: "Restart the kernel, then run the cells again." in cell_outputs(page)[1], 30,
+    wait_for(lambda: "Restart the kernel, then run this smuggle before any cell that imports termcolor." in cell_outputs(page)[1], 30,
              message=lambda: str(cell_outputs(page)))
     assert button.inner_text() == "Restart Kernel and Rerun Cells"
     button.click()

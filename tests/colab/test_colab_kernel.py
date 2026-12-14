@@ -42,7 +42,7 @@ def colab_restart_note(dist: str) -> str:
 
 
 # the note in a plain Jupyter kernel (the python3 variants of the tests below)
-JUPYTER_RESTART_NOTE = "Restart the kernel, then run the cells again."
+JUPYTER_RESTART_NOTE = "Restart the kernel, then run this smuggle before any cell that imports termcolor."
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 

@@ -842,7 +842,9 @@ the namespace causes them to throw `NameError`.
     confirmation was cancelled, or the front-end cannot run `davos`'s JavaScript), the error is raised with a note
     saying that the kernel was not restarted in time and suggesting Kernel > Restart Kernel and Run up to Selected
     Cell. Once the wait runs out, `davos` does not restart the kernel itself. Without `auto_rerun` (or without an active
-    Project), no button is shown and the error's note reads `Restart the kernel, then run the cells again.`
+    Project), no button is shown and the error's note reads `Restart the kernel, then run this smuggle before any cell
+    that imports <package>.` Nothing is installed before the restart, so if a cell above the `smuggle` imports the
+    package, rerunning the cells in order raises the same error again.
   - **Classic Notebook**, with `auto_rerun = True`: `davos` restarts the kernel and reruns the cells up to and including
     the current one. Without it (or without an active Project), a "Restart Kernel and Rerun Cells" button is displayed
     (the error is raised right away, without waiting for a click).
@@ -854,8 +856,9 @@ the namespace causes them to throw `NameError`.
     loads the smuggled version from the Project (installing it first if needed), and the cells that import the package
     after it get that version too.
   - **VS Code and PyCharm**: `davos` cannot restart these notebooks' kernels, and neither shows a button nor waits.
-    The error's note reads `Restart the kernel, then run the cells again (in VS Code: the notebook toolbar's Restart
-    button).` (or `in PyCharm`).
+    The error's note reads `Restart the kernel (in VS Code: the notebook toolbar's Restart button), then run this
+    smuggle before any cell that imports <package>.` (or `in PyCharm`). As in Jupyter, rerunning the cells in order
+    raises the same error again if a cell above the `smuggle` imports the package.
 
   If `davos` asked the notebook for the restart (`auto_rerun = True`) and the rerun cells cause the same conflict again
   (e.g., a cell above imports the old version of the package), `davos` does not ask for another restart. Its note
