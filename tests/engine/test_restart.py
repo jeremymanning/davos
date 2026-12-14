@@ -228,10 +228,36 @@ class Kernel:
                 return "".join(out)
 
     def restart(self) -> None:
-        """Restart the kernel the way Jupyter's Restart does (a shutdown request, same kernel id)."""
+        """Restart the kernel the way Jupyter's Restart does (a shutdown request, same kernel id); return once the
+        client receives the new kernel's IOPub messages."""
         with self.stderr.attached():
             self.manager.restart_kernel(now=False)
             self.client.wait_for_ready(timeout=120)
+            self._wait_for_iopub(timeout=120)
+
+    def _wait_for_iopub(self, timeout: float) -> None:
+        """
+        `wait_for_ready` takes any IOPub message as proof that IOPub is
+        connected, and a message the old kernel published as it shut down
+        can be that message. The client's IOPub socket can then reconnect to
+        the new kernel only after a fast cell has finished, whose output and
+        idle status are lost (seen on Linux CI after a second restart: the
+        next cell timed out with nothing received but `iopub_welcome`). Send
+        kernel_info requests until IOPub carries the status of one: then it
+        is connected to the new kernel, as a front-end makes sure of.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            msg_id = self.client.kernel_info()
+            probe_end = min(deadline, time.monotonic() + 1)
+            while (left := probe_end - time.monotonic()) > 0:
+                try:
+                    msg = self.client.get_iopub_msg(timeout=left)
+                except queue.Empty:
+                    break
+                if msg["msg_type"] == "status" and msg["parent_header"].get("msg_id") == msg_id:
+                    return
+        raise RuntimeError(f"IOPub carried no message of the restarted kernel within {timeout} s")
 
 
 @pytest.fixture
