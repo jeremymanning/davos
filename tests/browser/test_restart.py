@@ -321,6 +321,42 @@ def test_classic_button_restarts_and_reruns(notebook_page):
     assert_restarted_and_reran(page, pid1)
 
 
+def test_classic_button_rerun_that_recreates_conflict_does_not_loop(notebook_page, tmp_path):  # 10c
+    """Without auto_rerun, a cell above imports the old termcolor: a click on the classic Notebook's button restarts
+    the kernel and reruns the cells, which recreates the conflict; davos then gives the loop note and shows no
+    second button."""
+    uv = shutil.which("uv")
+    if uv is None:
+        require_or_skip("uv", "the parent copy of termcolor is installed with `uv pip install --target`")
+    parent = tmp_path / "parent"
+    # F8: the "parent" termcolor is outside the dev environment (pip-freeze gate)
+    subprocess.run([uv, "pip", "install", "--quiet", "--target", str(parent), "termcolor==2.4.0"],
+                   check=True, capture_output=True, text=True)
+    pythonpath = os.pathsep.join(p for p in (str(parent), os.environ.get("PYTHONPATH", "")) if p)
+    cells = [c0.replace("davos.auto_rerun = True", "davos.auto_rerun = False"),
+             "import termcolor\nprint('IMPORTED', termcolor.__file__)", c1_new, c2]
+    page = notebook_page("nbclassic", cells, env={"PYTHONPATH": pythonpath})
+    run_cell(page, 0)
+    pid1 = wait_output(page, 0, "PID ")
+    run_cell(page, 1)
+    wait_output(page, 1, str(parent))
+    run_cell(page, 2, wait=False)
+    button = page.locator("#notebook-container > .cell").nth(2).locator("button.davos.prompt-button")
+    button.wait_for(state="visible", timeout=180_000)
+    wait_for(lambda: "Restart the kernel, then run this smuggle before any cell that imports termcolor."
+             in cell_outputs(page)[2], 30, message=lambda: str(cell_outputs(page)))
+    button.click()
+    assert_no_dialog(page, 3)
+    wait_for(lambda: "did not resolve" in cell_outputs(page)[2], 180,
+             message=lambda: f"{prompts(page)} {cell_outputs(page)}\n{page_log(page)}")
+    assert cell_outputs(page)[0] != pid1
+    # the rerun cell's conflict: no second button
+    wait_for(lambda: re.search(r"\[\d+\]", prompts(page)[2]), 30, message=lambda: str(prompts(page)))
+    assert page.locator("#notebook-container > .cell").nth(2).locator("button.davos.prompt-button").count() == 0
+    assert "Restart the kernel, then run this smuggle" not in cell_outputs(page)[2], cell_outputs(page)
+    assert "C2 RAN" not in cell_outputs(page)[3]
+
+
 def test_rerun_that_recreates_conflict_does_not_loop(notebook_page, tmp_path):  # Review Focus 4
     """A cell above imports the old termcolor again: one restart, then the note that it didn't help, and no second dialog."""
     uv = shutil.which("uv")

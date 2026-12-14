@@ -24,16 +24,19 @@ adds a note to the error saying what happened or what to do:
   tell a cancelled restart from a front-end that can't run davos's
   JavaScript, and a restart the kernel requests leaves the running cell
   unfinished in the front-end.
-- Other notebooks: a restart button is displayed (nothing waits for it),
-  and restart by hand.
+- Other notebooks (Jupyter without `auto_rerun`): with a Project, the
+  restart marker is written as for `auto_rerun` and a restart button is
+  displayed (the classic Notebook's "Restart Kernel and Rerun Cells";
+  nothing waits for it), and restart by hand; without a Project or a
+  marker, no button.
 
 A note that says to restart by hand (or Colab's) says to run the smuggle
 before any cell that imports the package, not to run the cells again: a
 cell imported it after davos, and in the same order it would import the
 old version again before the smuggle.
 
-Loop guard: before asking for a restart, davos writes the conflicts it
-asks the restart for (distribution, new version) to a restart marker in
+Loop guard: before asking for a restart (or offering the button), davos
+writes the conflicts it asks the restart for (distribution, new version) to a restart marker in
 the active Project's folder, one per kernel (`.davos-restart-<kernel
 id>.json`; a Jupyter restart keeps the kernel id), or `RESTART_MARKER`
 where there is no kernel id. The next kernel session reads (and deletes)
@@ -118,11 +121,14 @@ def _smuggle_first(dists: list[str]) -> str:
     import the old version again before the smuggle: the note doesn't
     say to run the cells again.
     """
+    return f"run this smuggle before any cell that imports {_names(dists)}."
+
+
+def _names(dists: list[str]) -> str:
+    """`dists` in a sentence: "a", "a or b", "a, b or c"."""
     if len(dists) == 1:
-        names = dists[0]
-    else:
-        names = f"{', '.join(dists[:-1])} or {dists[-1]}"
-    return f"run this smuggle before any cell that imports {names}."
+        return dists[0]
+    return f"{', '.join(dists[:-1])} or {dists[-1]}"
 
 
 def _manual_note(ide: str | None, dists: list[str]) -> str:
@@ -142,12 +148,21 @@ def _colab_note(dists: list[str]) -> str:
     return f"Restart the session (Runtime > Restart session), then {_smuggle_first(dists)}"
 
 
-def _timeout_note(timeout: float) -> str:
+def _timeout_note(timeout: float, dists: list[str]) -> str:
+    """
+    The note when the restart davos asked for didn't happen in time.
+
+    It says to restart by hand and run the smuggle first (see
+    `_smuggle_first`); the menu item that reruns the cells does that
+    only if no cell above imports the package.
+    """
+    names = _names(dists)
     return (
         "davos asked the notebook to restart the kernel and rerun the cells up to this one, "
         f"but the kernel was not restarted within {timeout:g} s (the restart was cancelled, "
-        "or this front-end can't run davos's JavaScript). Restart it yourself, e.g. Kernel > "
-        "Restart Kernel and Run up to Selected Cell."
+        "or this front-end can't run davos's JavaScript). Restart it yourself, then run this "
+        f"smuggle before any cell that imports {names} (Kernel > Restart Kernel and Run up to "
+        f"Selected Cell does that if no cell above imports {names})."
     )
 
 
@@ -447,9 +462,19 @@ def _restart_note(error: ImportedPackageConflictError) -> str | None:
                 _remove(marker)
                 raise
             _remove(marker)
-            return _timeout_note(timeout)
+            return _timeout_note(timeout, dists)
         # no marker, no loop guard: don't ask for a restart
-    implementations.prompt_restart_rerun_buttons(dists)
+        return _manual_note(None, dists)
+    # The classic Notebook's "Restart Kernel and Rerun Cells" button (the
+    # other front-ends show none) is a rerun davos asks for, so it gets
+    # the same marker and loop guard: if the rerun cells recreate the
+    # conflict (a cell above imports the package), the loop note follows
+    # and no second button. Without a Project (or a marker that can't be
+    # written) there is no loop guard: no button, as `auto_rerun` then
+    # asks for no restart. The marker stays until the next kernel session
+    # reads it (a later read in this process drops it).
+    if config.project is not None and _write_marker(keys) is not None:
+        implementations.prompt_restart_rerun_buttons(dists)
     return _manual_note(None, dists)
 
 
@@ -467,8 +492,9 @@ def handle_conflict(error: ImportedPackageConflictError) -> None:
     with `auto_rerun` and a Project -> write the restart marker, ask the
     notebook to restart the kernel and rerun the cells, wait up to
     `restart_timeout` seconds; if this returns, delete the marker and
-    add a note. Otherwise -> a restart button (nothing waits for it) and
-    a note. When a note is added, the message's own restart advice is
+    add a note. Otherwise -> with a Project, write the restart marker
+    (the loop guard for the button's rerun) and display a restart button
+    (nothing waits for it); a note. When a note is added, the message's own restart advice is
     dropped (`defer_restart_advice`), since the note gives it. Never raises:
     if something fails, a warning names it and no note is added.
     """

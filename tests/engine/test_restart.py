@@ -58,11 +58,14 @@ LOOP_NOTE = (
 WAITING = "davos asked the notebook to restart the kernel and rerun the cells"
 
 
-def timeout_note(timeout: float) -> str:
+def timeout_note(timeout: float, dist: str = "termcolor") -> str:
+    """10c: the timeout note says to run the smuggle first; the menu item that reruns the cells does that only if no
+    cell above imports the package."""
     return (
         f"davos asked the notebook to restart the kernel and rerun the cells up to this one, but the kernel was "
         f"not restarted within {timeout:g} s (the restart was cancelled, or this front-end can't run davos's "
-        "JavaScript). Restart it yourself, e.g. Kernel > Restart Kernel and Run up to Selected Cell."
+        f"JavaScript). Restart it yourself, then run this smuggle before any cell that imports {dist} (Kernel > "
+        f"Restart Kernel and Run up to Selected Cell does that if no cell above imports {dist})."
     )
 
 
@@ -672,12 +675,13 @@ def test_ipython_shell_with_ide_variables_gets_no_note(run_script):
 
 
 def test_conflict_without_auto_rerun_gets_manual_note(nb_env):
-    """Jupyter without auto_rerun: the restart prompt is displayed without waiting; the note says how to restart."""
+    """Jupyter without auto_rerun: the restart prompt is displayed without waiting; the note says how to restart.
+    10c: the restart marker is written for the button's rerun (the loop guard), as for auto_rerun."""
     project_dir, res = run_conflict(conflict_cells("davos.restart_timeout = 30"), nb_env)
     assert res["elapsed"] < NO_WAIT, res
     assert res["notes"] == [MANUAL_NOTE], res
     assert_restart_advice_once(res, MANUAL_NOTE)
-    assert markers(project_dir) == []
+    assert len(markers(project_dir)) == 1, markers(project_dir)
 
 
 def _parent_termcolor(nb_env: dict[str, str], tmp_path: Path) -> None:
@@ -719,15 +723,99 @@ def test_conflict_with_a_package_a_cell_imported_says_to_smuggle_it_first(nb_env
     assert res["elapsed"] < NO_WAIT, res
     assert_restart_advice_once(res, manual_note(ide))
     assert "run the cells again" not in str(res["notes"]), res
-    assert markers(project_dir) == []
+    # 10c: in Jupyter the restart marker is written for the classic Notebook's button (the loop guard); IDEs get none
+    assert markers(project_dir) == ([] if ide else [k.marker_name])
     # follow the note: restart, then the smuggle before the cell that imports termcolor
     k.restart()
     k.run([first_cell(setup), "smuggle termcolor  # pip: termcolor==2.3.0"])
+    # the restarted kernel read (and deleted) the marker; the smuggle had no conflict
+    assert markers(project_dir) == []
     out = k.run(["import importlib.metadata, termcolor\n"
                  "print(importlib.metadata.version('termcolor'), termcolor.__file__)"])
     version, where = out.split()
     assert version == "2.3.0", out
     assert Path(where).is_relative_to(project_dir), (out, project_dir)
+
+
+# what `prompt_restart_rerun_buttons` displays in Jupyter (the classic Notebook's button; a no-op elsewhere)
+BUTTON_JS = "displayButtonPrompt("
+
+
+def run_collecting_displays(k: Kernel, cell: str) -> tuple[str, list[str]]:
+    """Run `cell`; (its stdout, the JavaScript of each display_data it published)."""
+    msg_id = k.start(cell)
+    out: list[str] = []
+    shown: list[str] = []
+    deadline = time.monotonic() + 300
+    while True:
+        msg = k.client.get_iopub_msg(timeout=max(0.1, deadline - time.monotonic()))
+        if msg["parent_header"].get("msg_id") != msg_id:
+            continue
+        kind, content = msg["msg_type"], msg["content"]
+        if kind == "stream" and content["name"] == "stdout":
+            out.append(content["text"])
+        elif kind == "display_data":
+            shown.append(str(content["data"].get("application/javascript", "")))
+        elif kind == "error":
+            raise AssertionError("\n".join(content["traceback"]))
+        elif kind == "status" and content["execution_state"] == "idle":
+            return "".join(out), shown
+
+
+def test_button_rerun_that_recreates_conflict_gets_the_loop_note(nb_env, kernels, tmp_path):
+    """10c: Jupyter without auto_rerun displays the classic Notebook's "Restart Kernel and Rerun Cells" button, a
+    rerun davos asks for: it gets the same restart marker as auto_rerun. A cell above imports the shipped termcolor
+    2.4.0; the conflict cell displays the button and gives the manual note. The button restarts the kernel (same
+    kernel id) and reruns the cells up to the conflict cell (done here as the button's JavaScript does it): the same
+    conflict comes back, so davos displays no second button and gives the loop note."""
+    _parent_termcolor(nb_env, tmp_path)
+    kernels.append(k := Kernel(nb_env))
+    cells = [first_cell("davos.restart_timeout = 30"), "import termcolor\nprint(termcolor.__file__)"]
+    project_dir = Path(k.run(cells[:1]).splitlines()[-1])
+    k.run(cells[1:])
+    out, shown = run_collecting_displays(k, conflict_cell())
+    res = last_json(out)
+    assert res["elapsed"] < NO_WAIT, res
+    assert_restart_advice_once(res, MANUAL_NOTE)
+    assert sum(BUTTON_JS in js for js in shown) == 1, shown
+    assert markers(project_dir) == [k.marker_name]
+    # the button: restart, then rerun the cells up to and including the conflict cell
+    k.restart()
+    k.run(cells)
+    out, shown = run_collecting_displays(k, conflict_cell())
+    res = last_json(out)
+    assert_restart_advice_once(res, LOOP_NOTE)
+    assert not [js for js in shown if BUTTON_JS in js], shown
+    assert markers(project_dir) == []
+
+
+@pytest.mark.parametrize("project", ["none", "unwritable-folder"])
+def test_button_needs_the_restart_marker(nb_env, kernels, project):
+    """10c: without a Project, or when the marker can't be written in the Project's folder, there is no loop guard,
+    so davos displays no button (as auto_rerun then asks for no restart); the manual note is given."""
+    if project == "unwritable-folder" and hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root ignores directory permissions")
+    kernels.append(k := Kernel(nb_env))
+    project_dir = Path(k.run([first_cell("davos.restart_timeout = 30")]).splitlines()[-1])
+    k.run([SMUGGLE_240])
+    if project == "none":
+        # Projects off (installing outside a Project allowed, so the dry run finds the conflict)
+        k.run(["davos.config.allow_outside_project = True\ndavos.project = None"])
+    else:
+        project_dir.chmod(0o555)
+    try:
+        out, shown = run_collecting_displays(k, conflict_cell())
+    finally:
+        project_dir.chmod(0o755)
+    res = last_json(out)
+    assert res["notes"] == [MANUAL_NOTE], res
+    assert not [js for js in shown if BUTTON_JS in js], shown
+    assert markers(project_dir) == []
+    if project == "unwritable-folder":
+        assert len(res["warnings"]) == 1 and res["warnings"][0].endswith(
+            "so it did not ask the notebook to restart the kernel."), res
+    else:
+        assert res["warnings"] == [], res
 
 
 def test_startup_import_does_not_offer_restart(nb_env, tmp_path):

@@ -840,14 +840,17 @@ the namespace causes them to throw `NameError`.
     `davos` does not install anything into JupyterLab or the Jupyter server for this. The kernel waits for the restart
     for `davos.config.restart_timeout` seconds (30 by default). If the kernel has not been restarted by then (e.g., the
     confirmation was cancelled, or the front-end cannot run `davos`'s JavaScript), the error is raised with a note
-    saying that the kernel was not restarted in time and suggesting Kernel > Restart Kernel and Run up to Selected
-    Cell. Once the wait runs out, `davos` does not restart the kernel itself. Without `auto_rerun` (or without an active
+    saying that the kernel was not restarted in time, and to restart it and then run the `smuggle` before any cell that
+    imports the package (Kernel > Restart Kernel and Run up to Selected Cell does that if no cell above imports it).
+    Once the wait runs out, `davos` does not restart the kernel itself. Without `auto_rerun` (or without an active
     Project), no button is shown and the error's note reads `Restart the kernel, then run this smuggle before any cell
     that imports <package>.` Nothing is installed before the restart, so if a cell above the `smuggle` imports the
     package, rerunning the cells in order raises the same error again.
   - **Classic Notebook**, with `auto_rerun = True`: `davos` restarts the kernel and reruns the cells up to and including
-    the current one. Without it (or without an active Project), a "Restart Kernel and Rerun Cells" button is displayed
-    (the error is raised right away, without waiting for a click).
+    the current one. Without it, a "Restart Kernel and Rerun Cells" button is displayed (the error is raised right
+    away, without waiting for a click), and the error's note reads as in JupyterLab without `auto_rerun`. The button
+    restarts the kernel and reruns the cells up to and including the current one. Without an active Project (or if
+    `davos` cannot write its restart marker in the Project's folder, which it warns about), no button is displayed.
   - **Colaboratory**: `auto_rerun` cannot be set to `True`. `davos` displays Colab's own warning that the package was
     previously imported, with Colab's restart button (labelled by Colab), and the error's last line reads `Restart the
     session (Runtime > Restart session), then run this smuggle before any cell that imports <package>.` Nothing is
@@ -860,10 +863,11 @@ the namespace causes them to throw `NameError`.
     smuggle before any cell that imports <package>.` (or `in PyCharm`). As in Jupyter, rerunning the cells in order
     raises the same error again if a cell above the `smuggle` imports the package.
 
-  If `davos` asked the notebook for the restart (`auto_rerun = True`) and the rerun cells cause the same conflict again
-  (e.g., a cell above imports the old version of the package), `davos` does not ask for another restart. Its note
-  reads `Restarting the kernel did not resolve this conflict: a cell above imports the old version again. Change that
-  cell, then restart the kernel and run the cells again.`
+  In Jupyter with an active Project, when the kernel is restarted after the error (by `davos` with `auto_rerun = True`,
+  by the Classic Notebook's button, or by hand without `auto_rerun`) and the rerun cells cause the same conflict again
+  (e.g., a cell above imports the old version of the package), `davos` does not ask for another restart or display
+  another button. Its note reads `Restarting the kernel did not resolve this conflict: a cell above imports the old
+  version again. Change that cell, then restart the kernel and run the cells again.`
 
 - <a name="notes-from-reload"></a>**_`from` ... `import` ..._ statements and reloading modules**
 
