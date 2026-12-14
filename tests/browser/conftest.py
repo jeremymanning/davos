@@ -7,7 +7,8 @@ writes `nb.ipynb` (with a python3 `kernelspec`: without one JupyterLab
 opens a blocking "Select Kernel" dialog), signs it with `jupyter trust`
 using the server's isolated dirs (`trusted=True`), opens it in JupyterLab
 ("lab"), Notebook 7 ("notebook") or the classic Notebook ("nbclassic"),
-and waits until its kernel is idle.
+and waits until its kernel is idle; with `name=None`, JupyterLab opens on
+its Launcher instead (a test then makes its notebook as a user does).
 
 Helpers take the page (and, in JupyterLab, `notebook=<file name>` to pick
 one of several open notebooks); cell texts are read with `textContent`, so
@@ -55,6 +56,9 @@ class PageInfo:
     restarts: list[str] = field(default_factory=list)
     # the parent msg_id of every IOPub status message the page's kernel websockets received
     iopub_status_parents: set[str] = field(default_factory=set)
+    # (method, body) of every request the page makes to create or change a session (`POST /api/sessions`,
+    # `PATCH /api/sessions/<id>`), the body as JSON
+    session_requests: list[tuple[str, Any]] = field(default_factory=list)
 
 
 _PAGES: weakref.WeakKeyDictionary[Any, PageInfo] = weakref.WeakKeyDictionary()
@@ -71,6 +75,24 @@ def restart_requests(page: Any) -> list[str]:
     """
     page.wait_for_timeout(1)
     return list(info(page).restarts)
+
+
+def session_requests(page: Any) -> list[tuple[str, Any]]:
+    """The page's requests that create or change a session so far, as (method, JSON body).
+
+    Playwright delivers page events only during a Playwright call, so this makes one first.
+    """
+    page.wait_for_timeout(1)
+    return list(info(page).session_requests)
+
+
+def _record_session_request(page_info: PageInfo, request: Any) -> None:
+    if request.method in ("POST", "PATCH") and re.search(r"/api/sessions(/[^/?]+)?(\?|$)", request.url):
+        try:
+            body = json.loads(request.post_data or "null")
+        except ValueError:
+            body = request.post_data
+        page_info.session_requests.append((request.method, body))
 
 
 def console_lines(page: Any) -> list[str]:
@@ -263,6 +285,8 @@ def notebook_page(browser: Any, tmp_path: Path) -> Iterator[Callable[..., Any]]:
     """`notebook_page(app, cells, *, name="nb.ipynb", trusted=True, base_url="/", env=None, test_options=None,
     disabled_plugins=()) -> Page`.
 
+    `name=None` (JupyterLab only): no notebook is written or opened; the page shows JupyterLab's Launcher.
+
     `test_options` (a dict) is set as `window.__davos_test_options__` before
     the page's scripts run: davos's test-only switches (`{"skipRegistry":
     True}`: the restart JS skips JupyterLab's command registry and uses its
@@ -278,7 +302,7 @@ def notebook_page(browser: Any, tmp_path: Path) -> Iterator[Callable[..., Any]]:
         app: str,
         cells: Sequence[str],
         *,
-        name: str = "nb.ipynb",
+        name: str | None = "nb.ipynb",
         trusted: bool = True,
         base_url: str = "/",
         env: Mapping[str, str] | None = None,
@@ -288,9 +312,11 @@ def notebook_page(browser: Any, tmp_path: Path) -> Iterator[Callable[..., Any]]:
         assert app in APPS, app
         root = tmp_path / "root"
         root.mkdir(parents=True, exist_ok=True)
-        _write_notebook(root / name, cells)
-        if trusted:
-            _sign(root / name, root)
+        assert name is not None or app == "lab", "only JupyterLab opens on its Launcher"
+        if name is not None:
+            _write_notebook(root / name, cells)
+            if trusted:
+                _sign(root / name, root)
         _quiet_lab_settings(root)
         if disabled_plugins:
             _disable_lab_plugins(root, disabled_plugins)
@@ -306,11 +332,16 @@ def notebook_page(browser: Any, tmp_path: Path) -> Iterator[Callable[..., Any]]:
         page.on("console", lambda m: page_info.console.append(f"{m.type}: {m.text}"[:500]))
         page.on("websocket", lambda ws: _watch_kernel_websocket(page_info, ws))
         page.on("dialog", lambda d: d.accept())  # e.g. "leave page?" on reload
+        page.on("request", lambda r: _record_session_request(page_info, r))
         page.on(
             "response",
             lambda r: page_info.restarts.append(f"{r.request.method} {urlsplit(r.url).path} {r.status}")
             if re.search(r"/api/kernels/[^/]+/restart", r.url) else None,
         )
+        if name is None:
+            page.goto(f"{server.url}lab/workspaces/{uuid.uuid4().hex[:12]}?reset&token={server.token}")
+            page.wait_for_selector(".jp-Launcher", timeout=120_000)
+            return page
         path = {
             "lab": f"lab/workspaces/{uuid.uuid4().hex[:12]}/tree/{name}?reset&",
             "notebook": f"notebooks/{name}?",

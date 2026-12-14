@@ -737,35 +737,68 @@ def test_notebook_renamed_before_import_davos(tmp_path, another_untitled):
         assert _fallback_warnings(other) == [], other
 
 
+# What Jupytext writes into a new py:percent text notebook (Jupytext 1.19.8, the Launcher's "Python - Percent Format").
+TEXT_NOTEBOOK = """\
+# ---
+# jupyter:
+#   jupytext:
+#     formats: py:percent
+#     text_representation:
+#       extension: .py
+#       format_name: percent
+#       format_version: '1.3'
+#       jupytext_version: 1.19.8
+# ---
+
+"""
+
+
+def _open_text_notebook_session(server, name: str) -> tuple[str, str]:
+    """Open a session for text notebook `name` with the requests the front-end sends; return (kernel id, session id).
+
+    Captured from a real browser: JupyterLab 4.6.7 with Jupytext 1.19.8 (jupyterlab-jupytext 1.4.6) on
+    jupyter_server 2.21.2, a new text notebook from Jupytext's Launcher card (tests/browser/test_text_notebooks.py
+    drives that run): the session is created with a temporary path and type "file" (JupyterLab sets "notebook" only
+    for a `.ipynb` file, `@jupyterlab/docregistry` `Context`), then moved to the file's path, then named.
+    """
+    body = {"path": str(uuid.uuid4()), "type": "file", "name": name, "kernel": {"name": "python3"}}
+    session = _api(server, "POST", "api/sessions", body, timeout=120)
+    sid = str(session["id"])
+    _api(server, "PATCH", f"api/sessions/{sid}", {"path": name, "id": sid})
+    _api(server, "PATCH", f"api/sessions/{sid}", {"name": name, "id": sid})
+    return str(session["kernel"]["id"]), sid
+
+
 @pytest.mark.parametrize("another_untitled", [False, True], ids=["renamed", "renamed-then-new-untitled"])
 def test_text_notebook_renamed_before_import_davos(tmp_path, another_untitled):
-    """Z2: a text notebook (a `.py` file opened as a notebook, as Jupytext does: a session of type "notebook" whose
-    path is the `.py` file) is renamed from `untitled.py` to `model.py` before `import davos`. JPY_SESSION_NAME still
-    names `untitled.py`, which no longer exists; that is no console, so the servers are asked, and their session (type
-    "notebook", an existing file) names `model.py`. With `another_untitled`, a new `untitled.py` with its own kernel
-    exists again before that import: each notebook gets its own Project."""
+    """Z2, A1: a new text notebook (`Untitled.py`, a `.py` file opened as a notebook with Jupytext) is renamed to
+    `model.py` before `import davos`. The sessions are opened and moved with the requests JupyterLab sends (see
+    `_open_text_notebook_session`): type "file". JPY_SESSION_NAME still names `Untitled.py`, which no longer
+    exists; that is no console, so the servers are asked, and their session (type "file", an existing file) names
+    `model.py`. With `another_untitled`, a new `Untitled.py` with its own kernel exists again before that import:
+    each notebook gets its own Project. tests/browser/test_text_notebooks.py runs this in real JupyterLab."""
     _require_servers()
     root = tmp_path / "root"
     root.mkdir()
     other = None
     with start_jupyter_server("lab", root, env=_env(tmp_path)) as s:
-        assert _api(s, "POST", "api/contents", {"type": "file", "ext": ".py"})["path"] == "untitled.py"
-        kid = open_session(s, "untitled.py")
-        sid = _session_id(s, kid)
-        _api(s, "PATCH", "api/contents/untitled.py", {"path": "model.py"})
-        _api(s, "PATCH", f"api/sessions/{sid}", {"path": "model.py"})
-        _api(s, "PATCH", f"api/sessions/{sid}", {"name": "model.py"})
-        assert [(x["path"], x["type"]) for x in _api(s, "GET", "api/sessions")] == [("model.py", "notebook")]
+        (root / "Untitled.py").write_text(TEXT_NOTEBOOK)
+        kid, sid = _open_text_notebook_session(s, "Untitled.py")
+        # Rename (the file browser): the file, then the session's path and name, as JupyterLab sends them
+        _api(s, "PATCH", "api/contents/Untitled.py", {"path": "model.py"})
+        _api(s, "PATCH", f"api/sessions/{sid}", {"path": "model.py", "id": sid})
+        _api(s, "PATCH", f"api/sessions/{sid}", {"name": "model.py", "id": sid})
+        assert [(x["path"], x["type"]) for x in _api(s, "GET", "api/sessions")] == [("model.py", "file")]
         if another_untitled:
-            assert _api(s, "POST", "api/contents", {"type": "file", "ext": ".py"})["path"] == "untitled.py"
-            other = _last_json(run_in_session_kernel(s, open_session(s, "untitled.py"), IMPORT_CELL))
+            (root / "Untitled.py").write_text(TEXT_NOTEBOOK)
+            other = _last_json(run_in_session_kernel(s, _open_text_notebook_session(s, "Untitled.py")[0], IMPORT_CELL))
         res = _last_json(run_in_session_kernel(s, kid, IMPORT_CELL))
-    assert Path(str(res["jpy"])).name == "untitled.py", res  # the rename doesn't change it
+    assert Path(str(res["jpy"])).name == "Untitled.py", res  # the rename doesn't change it
     assert res["project"] == str((root / "model.py").resolve()), res
     assert _fallback_warnings(res) == [], res
     if another_untitled:
         assert other is not None
-        assert other["project"] == str((root / "untitled.py").resolve()), other
+        assert other["project"] == str((root / "Untitled.py").resolve()), other
         assert _fallback_warnings(other) == [], other
 
 
@@ -866,8 +899,8 @@ def test_kernels_own_server_whose_file_predates_its_process(tmp_path):
     file. Simulated here by setting the file's mtime back 600 s, after a notebook was renamed (so JPY_SESSION_NAME is
     stale and only the server knows the notebook).
 
-    Linux: the kernel's parent is exempt from the start-time comparison (it is alive by definition), so the server is
-    asked and the notebook gets its new name's Project. macOS: the start time is recorded when the process starts and
+    Linux: the kernel's parent is still used when it listens on the file's port (it is then the server that serves
+    that port; `_linux_listens_on`), so the server is asked and the notebook gets its new name's Project. macOS: the start time is recorded when the process starts and
     doesn't move with the clock, so such a file can only be one that outlived another process with that pid: it is
     skipped, as for any server, and the lookup's message says a file was skipped as stale, not "none running"."""
     _require_servers()
@@ -1098,3 +1131,75 @@ def test_token_is_never_sent_for_another_users_process(tmp_path):
     assert len(failed) == 1, res
     assert (f"Jupyter servers in {runtime} (none asked; skipped 1 server file as stale: its pid is not the process "
             "that wrote it)") in failed[0], res
+
+
+# Kernel code: import davos as a user's first cell does, recording every warning, then the lookup's message.
+IMPORT_AND_LOOKUP_CELL = """\
+import json, warnings
+with warnings.catch_warnings(record=True) as _rec:
+    warnings.simplefilter('always')
+    import davos
+from davos.core.notebook_path import get_notebook_path
+try:
+    _found = get_notebook_path()
+except Exception as e:
+    _found = type(e).__name__ + ': ' + str(e)
+print(json.dumps({'project': davos.config.project.name, 'warnings': [str(w.message) for w in _rec], 'found': _found}))
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stale-file checks are POSIX-only (Windows support is a later milestone)")
+@pytest.mark.parametrize("server", ["stale-file", "password-only"])
+def test_renamed_text_notebook_name_when_no_server_can_be_asked(tmp_path, server):
+    """A3: JPY_SESSION_NAME names a missing file with a suffix (`gone.py`: a text notebook renamed since its kernel
+    started, or a console), and no server can say which: davos can't tell, so it doesn't call the kernel a console's.
+    `import davos` uses davos-fallback with the lookup's usual warning, which says what was tried, and prints no
+    console line.
+
+    "stale-file": the only server file has a token and was written an hour ago (before a reboot); its pid now names a
+    process started just now, and its port a real HTTP listener that records every request. It is skipped as stale
+    (no request arrives), and the message counts it. "password-only": a real Jupyter server that only a password
+    opens (its file has no token): it is asked and refuses, so it has no session for the kernel."""
+    if server == "password-only":
+        _require_servers()
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    gone = str((cwd / "gone.py").resolve())
+    env = {k: v for k, v in os.environ.items() if k != "JPY_SESSION_NAME"}
+    env |= {"DAVOS_HOME": str(tmp_path / "home"), "JPY_SESSION_NAME": gone}
+    if server == "stale-file":
+        runtime = tmp_path / "runtime"
+        runtime.mkdir()
+        listener = _RecordingServer()
+        reused = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        try:
+            path = _write_server_file(runtime / "jpserver-old.json", url=listener.url, token=secrets.token_hex(16),
+                                      root_dir=str(cwd), pid=reused.pid)
+            back = time.time() - 3600
+            os.utime(path, (back, back))
+            out = run_in_kernel(IMPORT_AND_LOOKUP_CELL, env | {"JUPYTER_RUNTIME_DIR": str(runtime)}, cwd=cwd)
+        finally:
+            listener.close()
+            reused.kill()
+            reused.wait()
+        assert listener.requests == [], listener.requests
+        servers = (f"Jupyter servers in {runtime} (none asked; skipped 1 server file as stale: its pid is not the "
+                   "process that wrote it)")
+    else:
+        root = tmp_path / "root"
+        with start_jupyter_server("server", root, env=_env(tmp_path), password_only=True) as s:
+            out = run_in_kernel(IMPORT_AND_LOOKUP_CELL, env | {"JUPYTER_RUNTIME_DIR": str(s.runtime_dir)}, cwd=cwd)
+        servers = f"sessions of the Jupyter servers in {s.runtime_dir} (asked {s.url}: no session for kernel "
+    lines = out.strip().splitlines()
+    res = json.loads(lines[-1])
+    assert res["project"] == "davos-fallback", out
+    assert not [line for line in lines if line.startswith("davos: ")], out  # no console line
+    expected = (f"Could not find the notebook for this kernel. Tried: {servers}" if server == "stale-file"
+                else "Could not find the notebook for this kernel. Tried: ")
+    failed = [str(w) for w in res["warnings"] if FAILED in str(w)]
+    assert len(failed) == 1, out
+    assert f"(ProjectNotebookNotFoundError: {expected}" in failed[0], failed
+    assert servers in failed[0], failed
+    assert f"JPY_SESSION_NAME (names no file: {gone!r})" in failed[0], failed
+    assert "is not a notebook" not in res["found"], res
+    assert res["found"].startswith(f"ProjectNotebookNotFoundError: {expected}"), res

@@ -254,6 +254,43 @@ def test_kernel_import_never_raises_with_warnings_as_errors(tmp_path, notebook):
     assert expected in out, out
 
 
+@pytest.mark.parametrize("pid", [2**31, 2**63], ids=["pid-2**31", "pid-2**63"])
+@pytest.mark.parametrize("session", ["gone.py", "Untitled.ipynb"])
+def test_kernel_import_never_raises_with_an_out_of_range_server_pid(tmp_path, pid, session):
+    """A2: a malformed server file in the runtime dir whose pid no process can have (above the platform's range;
+    `os.kill` raised OverflowError for it), in a kernel whose JPY_SESSION_NAME names a missing file: `import davos`
+    (warnings as errors) gives davos-fallback with the usual warning and never raises. The file is skipped as
+    malformed. "gone.py" (a renamed text notebook or a console: the servers are asked first) raised before;
+    "Untitled.ipynb" is the control (the other way into the lookup, which already fell back)."""
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    (runtime / "jpserver-1.json").write_text(json.dumps(
+        {"url": "http://127.0.0.1:9/", "token": "abc", "root_dir": str(tmp_path), "pid": pid}
+    ))
+    missing = str((tmp_path / session).resolve())
+    env = {k: v for k, v in os.environ.items() if k != "JPY_SESSION_NAME"} | {
+        "DAVOS_HOME": str(tmp_path / "h"),
+        "PYTHONWARNINGS": ",".join(ERROR_BUT_DEPRECATION),
+        "JUPYTER_RUNTIME_DIR": str(runtime),
+        "JPY_SESSION_NAME": missing,
+    }
+    with _started_kernel("python3", env, tmp_path) as (_, client):
+        out = _run_cells(client, ["import davos\nprint('ok', davos.config.project.name)",
+                                  "from davos.core.notebook_path import running_servers\n"
+                                  f"print('servers', running_servers({str(runtime)!r}))"], 120, include_stderr=True)
+    lines = out.splitlines()
+    assert "ok davos-fallback" in lines, out
+    assert "servers []" in lines, out  # skipped as malformed
+    assert "OverflowError" not in out and "Traceback" not in out, out
+    if session == "gone.py":
+        # no server could be asked: the lookup's usual warning, saying what was tried
+        assert ("UserWarning: Failed to identify notebook path (ProjectNotebookNotFoundError: Could not find the "
+                f"notebook for this kernel. Tried: Jupyter servers in {runtime} (none running); JPY_SESSION_NAME "
+                f"(names no file: {missing!r})). Falling back to generic default project") in out, out
+    else:
+        assert f"UserWarning: The file for the default project {missing!r} does not exist." in out, out
+
+
 def test_found_path_with_a_dollar_sign_is_not_expanded(tmp_path):
     """Z3: a notebook (and a script) whose path holds `$HOME`, in a folder whose name holds it too, exist. The path
     davos finds for them is the file's real path, not one a user typed: `$HOME` in it is not expanded, so each gets

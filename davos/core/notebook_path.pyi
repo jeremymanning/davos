@@ -17,7 +17,7 @@ __all__ = [
 ]
 
 _Session = dict[str, object]
-_LookupResult = tuple[bool, str]
+_LookupResult = tuple[bool, str, bool]
 
 LOOKUP_TIMEOUT: Final[float]
 LOOKUP_BUDGET: Final[float]
@@ -27,6 +27,7 @@ _MAX_RESPONSE_BYTES: Final[int]
 _CACHE: dict[str, _LookupResult]
 _START_SLACK: Final[float]
 _KINFO_PROC_SIZE: Final[int]
+_MAX_PID: Final[int]
 
 @dataclass(frozen=True)
 class ServerInfo:
@@ -74,6 +75,6 @@ def _colab_name(
 ) -> str | None: ...
 def colab_notebook_name(timeout: float = ...) -> str | None: ...
 def _serves_cwd(server: ServerInfo) -> bool: ...
-def _ask_servers(kernel_id: str, deadline: float, tried: list[str]) -> str | None: ...
+def _ask_servers(kernel_id: str, deadline: float, tried: list[str]) -> tuple[str | None, bool]: ...
 def _lookup() -> _LookupResult: ...
 def get_notebook_path(*, refresh: bool = False) -> str: ...

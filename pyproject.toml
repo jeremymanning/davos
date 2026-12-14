@@ -66,6 +66,7 @@ notebook-tests = [
     "notebook>=7.6,<8",
     "nbclassic>=1.3",
     "playwright>=1.65",
+    "jupytext>=1.19",
 ]
 
 [tool.setuptools.packages.find]

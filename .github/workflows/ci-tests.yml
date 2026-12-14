@@ -158,7 +158,7 @@ jobs:
     name: browser (${{ matrix.jupyter }} JupyterLab/Notebook, py${{ matrix.python }})
     env:
       JUPYTER_LEG: ${{ matrix.jupyter }}
-      DAVOS_REQUIRE_TOOLS: uv,jupyter-servers,chromium
+      DAVOS_REQUIRE_TOOLS: uv,jupyter-servers,chromium,jupytext
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -167,10 +167,12 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Install davos, the test dependencies and the Jupyter front-ends
         # The CI runner's own Python is the throwaway environment (--system).
+        # Oldest leg: Jupytext 1.16 (the newest Jupytext's JupyterLab
+        # extension needs JupyterLab >= 4.4) for the text-notebook tests.
         run: |
           case "$JUPYTER_LEG" in
             oldest)
-              uv pip install --system -e ".[tests]" "jupyterlab==4.0.*" "notebook==7.0.*" nbclassic "playwright>=1.65" ;;
+              uv pip install --system -e ".[tests]" "jupyterlab==4.0.*" "notebook==7.0.*" nbclassic "playwright>=1.65" "jupytext==1.16.*" ;;
             newest)
               uv pip install --system -e ".[tests,notebook-tests]"
               uv pip install --system --upgrade jupyterlab notebook nbclassic ;;
@@ -179,7 +181,7 @@ jobs:
               uv pip install --system --prerelease=allow --upgrade-package jupyterlab --upgrade-package notebook --upgrade-package nbclassic jupyterlab notebook nbclassic ;;
           esac
       - name: Show the front-end versions
-        run: python -c 'import jupyterlab, notebook, nbclassic, jupyter_server, playwright.sync_api; from importlib.metadata import version; print("jupyterlab", jupyterlab.__version__, "notebook", notebook.__version__, "nbclassic", nbclassic.__version__, "jupyter_server", jupyter_server.__version__, "playwright", version("playwright"))'
+        run: python -c 'import jupyterlab, notebook, nbclassic, jupyter_server, playwright.sync_api; from importlib.metadata import version; print("jupyterlab", jupyterlab.__version__, "notebook", notebook.__version__, "nbclassic", nbclassic.__version__, "jupyter_server", jupyter_server.__version__, "playwright", version("playwright")); print("jupytext", version("jupytext"))'
       - name: Install Chromium for Playwright
         run: python -m playwright install --with-deps chromium
       - name: Run the browser tests

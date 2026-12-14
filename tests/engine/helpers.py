@@ -56,8 +56,9 @@ def create_conda_env(exe: Path, prefix: Path, specs: Sequence[str]) -> None:
 
 
 # The tool names `require_or_skip` and `DAVOS_REQUIRE_TOOLS` know.
-# "github-api": a GitHub token in GITHUB_TOKEN (tests that read GitHub's API)
-KNOWN_TOOLS = ("uv", "conda", "mamba", "jupyter-servers", "chromium", "colab-kernel", "github-api")
+# "github-api": a GitHub token in GITHUB_TOKEN (tests that read GitHub's API);
+# "jupytext": Jupytext with its JupyterLab extension (the text-notebook browser tests)
+KNOWN_TOOLS = ("uv", "conda", "mamba", "jupyter-servers", "chromium", "colab-kernel", "github-api", "jupytext")
 
 
 def require_or_skip(tool: str, reason: str) -> NoReturn:
