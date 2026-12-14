@@ -999,6 +999,74 @@ def test_token_is_never_sent_for_a_stale_server_file(tmp_path):
     assert "skipped 2 server files as stale: their pids are not the processes that wrote them)" in failed[0], res
 
 
+# A kernel's parent that is no Jupyter server (as nbclient, VS Code or a wrapping kernelspec): it writes a server file
+# with its own pid, as if a server with that pid had written it before a reboot, sets its mtime back past the slack,
+# then starts a kernel that imports davos and prints the result. argv: runtime dir, listener URL, token, DAVOS_HOME.
+_NON_SERVER_PARENT = """\
+import json, os, queue, sys, time
+from jupyter_client.manager import start_new_kernel
+runtime, url, token, home = sys.argv[1:]
+path = os.path.join(runtime, f'jpserver-{os.getpid()}.json')
+with open(path, 'w') as f:
+    json.dump({'url': url, 'token': token, 'root_dir': runtime, 'pid': os.getpid()}, f)
+back = time.time() - 600
+os.utime(path, (back, back))
+env = {k: v for k, v in os.environ.items() if k != 'JPY_SESSION_NAME'}
+env.update(JUPYTER_RUNTIME_DIR=runtime, DAVOS_HOME=home)
+km, kc = start_new_kernel(kernel_name='python3', env=env)
+try:
+    msg_id = kc.execute(sys.stdin.read())
+    out = []
+    deadline = time.monotonic() + 120
+    while True:
+        msg = kc.get_iopub_msg(timeout=max(deadline - time.monotonic(), 0.01))
+        if msg['parent_header'].get('msg_id') != msg_id:
+            continue
+        if msg['msg_type'] == 'stream' and msg['content']['name'] == 'stdout':
+            out.append(msg['content']['text'])
+        elif msg['msg_type'] == 'error':
+            raise RuntimeError('\\n'.join(msg['content']['traceback']))
+        elif msg['msg_type'] == 'status' and msg['content']['execution_state'] == 'idle':
+            break
+finally:
+    kc.stop_channels()
+    km.shutdown_kernel(now=True)
+print(json.dumps({'parent': os.getpid(), 'lines': ''.join(out).strip().splitlines()}))
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux-only check")
+def test_token_is_never_sent_for_a_non_server_parents_stale_file(tmp_path):
+    """Review 8 follow-up: on Linux, the start-time check is skipped for the kernel's parent only if the parent
+    listens on the file's port. Here the kernel's parent is no server (it starts the kernel as nbclient does) and
+    its pid matches a stale token file, left as if from before a reboot, whose port another process (a real HTTP
+    listener that records every request) listens on now. The parent doesn't listen on that port, so the file is
+    skipped as stale: no request may arrive, and the lookup falls back, counting the stale file."""
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    listener = _RecordingServer()
+    token = secrets.token_hex(16)
+    cell = ("import os\nprint(json.dumps({'ppid': os.getppid()}))\n"
+            + LOOKUP_CELL.replace("_path = get_notebook_path(refresh=True)", "_path = None"))
+    try:
+        r = subprocess.run([sys.executable, "-c", _NON_SERVER_PARENT, str(runtime), listener.url, token,
+                            str(tmp_path / "home")], input="import json\n" + cell, capture_output=True, text=True,
+                           timeout=300, check=False)
+    finally:
+        listener.close()
+    assert r.returncode == 0, r.stdout + r.stderr
+    res = json.loads(r.stdout.strip().splitlines()[-1])
+    # the premise: the kernel's parent is the process whose pid the file names
+    assert json.loads(res["lines"][0])["ppid"] == res["parent"], res
+    kernel = json.loads(res["lines"][-1])
+    assert listener.requests == [], listener.requests
+    assert kernel["project"] == "davos-fallback", res
+    failed = [str(w) for w in kernel["warnings"] if FAILED in str(w)]
+    assert len(failed) == 1, res
+    assert (f"Jupyter servers in {runtime} (none asked; skipped 1 server file as stale: its pid is not the process "
+            "that wrote it)") in failed[0], res
+
+
 @pytest.mark.skipif(os.name == "nt", reason="os.kill(pid, 0) is POSIX-only (Windows support is a later milestone)")
 @pytest.mark.skipif(getattr(os, "geteuid", lambda: -1)() == 0,
                     reason="run as root, os.kill(1, 0) succeeds: pid 1 is then this user's process, not another user's")

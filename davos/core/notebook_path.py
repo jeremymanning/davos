@@ -46,14 +46,19 @@ only sent to the URL in that server's own runtime-dir file, never
 through a proxy or a redirect, and only if the file's pid is a running
 process of this user's that (on Linux and macOS) isn't a zombie and
 started at most `_START_SLACK` seconds after the file was written (on
-Linux, not compared for the kernel's own server; see
-`running_servers()`). These checks can't tell apart a file whose pid
-was reused within `_START_SLACK` seconds of its writing, or a file
-written on another machine that shares this home folder, whose pid
-names an older process here; on Windows none of them is made. The
-token never appears in a repr, a warning or an exception message
-(which name server URLs only).
+Linux, a later start is accepted only for the kernel's parent when it
+listens on the file's port; see `running_servers()`). These checks
+can't tell apart a file whose pid was reused within `_START_SLACK`
+seconds of its writing, or a file written on another machine that
+shares this home folder, whose pid names an older process here; on
+Windows none of them is made. The token never appears in a repr, a
+warning or an exception message (which name server URLs only).
 """
+
+
+# pylint: disable=too-many-lines
+# (the lookup, the server-file checks and the HTTP client together
+# exceed pylint's 1000-line default)
 
 
 __all__ = [
@@ -232,7 +237,51 @@ def _process_start(pid):
     return None
 
 
-def _same_process(pid, written):
+def _linux_listens_on(pid, port):
+    """
+    Whether process `pid` has a listening TCP socket on `port` (Linux).
+
+    The socket inodes among `/proc/<pid>/fd`'s links (`socket:[N]`)
+    are matched against the entries of `/proc/net/tcp` and
+    `/proc/net/tcp6` in state `0A` (LISTEN) whose local port is
+    `port`. `False` if that can't be read (never raises).
+    """
+    try:
+        fd_dir = f'/proc/{pid}/fd'
+        inodes = set()
+        for fd in os.listdir(fd_dir):
+            try:
+                link = os.readlink(f'{fd_dir}/{fd}')
+            except OSError:
+                continue
+            if link.startswith('socket:[') and link.endswith(']'):
+                inodes.add(link[8:-1])
+        if not inodes:
+            return False
+        for table in ('/proc/net/tcp', '/proc/net/tcp6'):
+            try:
+                with open(table, encoding='ascii') as f:
+                    lines = f.read().splitlines()[1:]
+            except OSError:
+                continue
+            for line in lines:
+                # sl, local_address (<hex address>:<hex port>), rem_address,
+                # st, tx_queue:rx_queue, tr:tm->when, retrnsmt, uid,
+                # timeout, inode
+                fields = line.split()
+                if (
+                        len(fields) > 9 and
+                        fields[3] == '0A' and
+                        fields[9] in inodes and
+                        int(fields[1].rpartition(':')[2], 16) == port
+                ):
+                    return True
+    except Exception:    # pylint: disable=broad-exception-caught
+        return False
+    return False
+
+
+def _same_process(pid, written, port=None):
     """
     Whether process `pid` can be the server that wrote its file at `written`.
 
@@ -242,14 +291,16 @@ def _same_process(pid, written):
     dir) and the pid now names another process. Where that can't be
     read (Windows), yes.
 
-    On Linux, the start-time comparison is skipped for this kernel's
-    parent process (alive by definition): a process's start there is
-    computed from the boot time, which moves when the wall clock is
-    stepped (e.g. a virtual machine resumed after a pause), while the
-    file's mtime doesn't, so after a forward step of more than
-    `_START_SLACK` seconds every older server would look stale. On
-    macOS the start time is recorded when the process starts and
-    doesn't move with the clock.
+    On Linux, a process's start is computed from the boot time, which
+    moves when the wall clock is stepped (e.g. a virtual machine
+    resumed after a pause), while the file's mtime doesn't: after a
+    forward step of more than `_START_SLACK` seconds every older
+    server would look stale. So there, a process that started too late
+    still counts if it is this kernel's parent and listens on the
+    file's `port` (`_linux_listens_on`): it is the server that serves
+    that port (a kernel's parent that is no server, e.g. nbclient,
+    doesn't listen on it). On macOS the start time is recorded when
+    the process starts and doesn't move with the clock.
     """
     process = _process_start(pid)
     if process is None:
@@ -257,9 +308,14 @@ def _same_process(pid, written):
     started, exited = process
     if exited:
         return False
-    if sys.platform.startswith('linux') and pid == os.getppid():
+    if started <= written + _START_SLACK:
         return True
-    return started <= written + _START_SLACK
+    return (
+        sys.platform.startswith('linux') and
+        port is not None and
+        pid == os.getppid() and
+        _linux_listens_on(pid, port)
+    )
 
 
 def _read_server_file(path, stale=None):
@@ -293,12 +349,21 @@ def _read_server_file(path, stale=None):
             return None
         # its port may be anyone's now: never send the token there (a
         # server that wrote into this user's runtime dir is this user's)
-        if token and not (_pid_alive(pid, mine=True) and _same_process(pid, _mtime(path))):
+        if token and not (
+                _pid_alive(pid, mine=True) and
+                _same_process(pid, _mtime(path), _url_port(url))
+        ):
             if stale is not None:
                 stale.append(path)
             return None
     return ServerInfo(url=url, token=token, root_dir=Path(root_dir), pid=pid,
                       connect_host=_loopback_for(info.get('hostname')))
+
+
+def _url_port(url):
+    """The TCP port of usable URL `url` (`_usable_url`)."""
+    parts = urlsplit(url)
+    return parts.port or (443 if parts.scheme == 'https' else 80)
 
 
 def _usable_url(url):
@@ -345,8 +410,8 @@ def running_servers(runtime_dir=None):
     longer exists are skipped. So is a file with a token whose pid is
     another user's process, or (on Linux and macOS) a process that has
     exited but isn't reaped yet or that started more than
-    `_START_SLACK` seconds after the file was written (on Linux, the
-    start isn't compared for the kernel's parent: see
+    `_START_SLACK` seconds after the file was written (on Linux, unless
+    it is the kernel's parent and listens on the file's port: see
     `_same_process`): its server is gone and the pid is another
     process's, so whatever listens on its port now must not get the
     token. Nothing is deleted and no subprocess is run.
