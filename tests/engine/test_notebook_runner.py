@@ -31,6 +31,7 @@ def _default_runner_mode(monkeypatch):
     """These tests run the runner in its default mode (Jupyter, `python3` kernel), whatever mode the outer run uses."""
     monkeypatch.delenv("DAVOS_TEST_NOTEBOOK_TYPE", raising=False)
     monkeypatch.delenv("DAVOS_TEST_KERNEL_NAME", raising=False)
+    monkeypatch.delenv("DAVOS_TEST_PLAIN_KERNEL_IN_COLAB_MODE", raising=False)
 
 
 def test_runner_reports_pass_fail_skip(pytester):
@@ -238,8 +239,10 @@ def test_ci_lints_every_workflow():
 def test_runner_colab_mode(pytester, monkeypatch):
     """DAVOS_TEST_NOTEBOOK_TYPE=colab: `$NOTEBOOK_TYPE$` is colab, `$DAVOS_SOURCE$` is checkout (C6), no
     JPY_SESSION_NAME, colab-marked tests run and jupyter-marked ones are skipped (also by pytest).
-    The kernel is plain python3: the Colab-kernel check (conftest's pytest_sessionstart) leaves nested sessions alone."""
+    The kernel is plain python3: DAVOS_TEST_PLAIN_KERNEL_IN_COLAB_MODE turns off the Colab-kernel check (conftest's
+    pytest_sessionstart)."""
     monkeypatch.setenv("DAVOS_TEST_NOTEBOOK_TYPE", "colab")
+    monkeypatch.setenv("DAVOS_TEST_PLAIN_KERNEL_IN_COLAB_MODE", "1")
     monkeypatch.setenv("JPY_SESSION_NAME", "/not/this/notebook.ipynb")
     pytester.makeconftest((TESTS_DIR / "conftest.py").read_text())
     (pytester.path / "utils.py").write_text((TESTS_DIR / "utils.py").read_text())
@@ -262,11 +265,12 @@ def test_colab_type_needs_a_colab_kernel(pytester, monkeypatch):
     pytester.makeconftest((TESTS_DIR / "conftest.py").read_text())
     pytester.makepyfile("def test_x():\n    pass\n")
     monkeypatch.setenv("DAVOS_TEST_NOTEBOOK_TYPE", "colab")
-    # this run stands for a top-level one, not one nested in a test
-    monkeypatch.delenv("PYTEST_CURRENT_TEST")
     result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
     assert result.ret == pytest.ExitCode.USAGE_ERROR
-    result.stderr.fnmatch_lines(["ERROR: DAVOS_TEST_NOTEBOOK_TYPE=colab, but*python3*google.colab._kernel.Kernel*"])
+    result.stderr.fnmatch_lines([
+        "ERROR: DAVOS_TEST_NOTEBOOK_TYPE=colab, but*'python3' (the default: DAVOS_TEST_KERNEL_NAME is not set)*"
+        "google.colab._kernel.Kernel*"
+    ])
     assert "test_x" not in result.stdout.str()
 
 

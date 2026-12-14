@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -658,3 +659,112 @@ def test_console_session_uses_fallback_project_with_one_info_line(tmp_path):  # 
     ], lines
     assert found.startswith("ProjectNotebookNotFoundError: This kernel's Jupyter session ("), found
     assert "is not a notebook" in found, found
+
+
+# Kernel code: import davos as a user's first cell does (JPY_SESSION_NAME kept), recording every warning.
+IMPORT_CELL = """\
+import json, os, time, warnings
+with warnings.catch_warnings(record=True) as _rec:
+    warnings.simplefilter('always')
+    _t0 = time.monotonic()
+    import davos
+    _t1 = time.monotonic()
+print(json.dumps({'jpy': os.environ.get('JPY_SESSION_NAME'), 'project': davos.config.project.name,
+                  'import_s': _t1 - _t0, 'warnings': [str(w.message) for w in _rec]}))
+"""
+# what davos warns when the default Project is not the notebook's
+FALLBACK_WARNINGS = (FAILED, "Falling back to generic default project")
+
+
+def _last_json(out: str) -> dict[str, object]:
+    result = json.loads(out.strip().splitlines()[-1])
+    assert isinstance(result, dict), out
+    return result
+
+
+def _fallback_warnings(result: dict[str, object]) -> list[str]:
+    warned = result["warnings"]
+    assert isinstance(warned, list), result
+    return [str(w) for w in warned if any(text in str(w) for text in FALLBACK_WARNINGS)]
+
+
+def _session_id(server, kernel_id: str) -> str:
+    for session in _api(server, "GET", "api/sessions"):
+        if session["kernel"]["id"] == kernel_id:
+            return str(session["id"])
+    raise AssertionError(f"no session for kernel {kernel_id}")
+
+
+@pytest.mark.parametrize("another_untitled", [False, True], ids=["renamed", "renamed-then-new-untitled"])
+def test_notebook_renamed_before_import_davos(tmp_path, another_untitled):
+    """X1: JupyterLab's New Notebook makes `Untitled.ipynb` and starts its kernel at once; the user renames it, then
+    runs `import davos` (no restart). JPY_SESSION_NAME still names `Untitled.ipynb` (jupyter_server sets it when the
+    kernel starts); the server's session has the new path, and davos asks the server first. With `another_untitled`,
+    a new `Untitled.ipynb` with its own kernel exists again before that import: it gets its own Project."""
+    _require_servers()
+    root = tmp_path / "root"
+    root.mkdir()
+    other = None
+    with start_jupyter_server("lab", root, env=_env(tmp_path)) as s:
+        # New Notebook: JupyterLab creates the file, then opens a session for it
+        assert _api(s, "POST", "api/contents", {"type": "notebook"})["path"] == "Untitled.ipynb"
+        kid = open_session(s, "Untitled.ipynb")
+        # Rename: the file, then the session's path and name (JupyterLab's setPath, setName)
+        sid = _session_id(s, kid)
+        _api(s, "PATCH", "api/contents/Untitled.ipynb", {"path": "analysis.ipynb"})
+        _api(s, "PATCH", f"api/sessions/{sid}", {"path": "analysis.ipynb"})
+        _api(s, "PATCH", f"api/sessions/{sid}", {"name": "analysis.ipynb"})
+        if another_untitled:
+            assert _api(s, "POST", "api/contents", {"type": "notebook"})["path"] == "Untitled.ipynb"
+            other = _last_json(run_in_session_kernel(s, open_session(s, "Untitled.ipynb"), IMPORT_CELL))
+        res = _last_json(run_in_session_kernel(s, kid, IMPORT_CELL))
+    assert Path(str(res["jpy"])).name == "Untitled.ipynb", res  # the rename doesn't change it
+    assert res["project"] == str((root / "analysis.ipynb").resolve()), res
+    assert _fallback_warnings(res) == [], res
+    if another_untitled:
+        assert other is not None
+        assert other["project"] == str((root / "Untitled.ipynb").resolve()), other
+        assert _fallback_warnings(other) == [], other
+
+
+def test_vscode_notebook_on_a_jupyter_server(tmp_path):
+    """X1: VS Code's Jupyter extension, with a kernel from a Jupyter server, opens the session with a made-up path
+    and name (vscode-jupyter jupyterKernelSessionFactory.ts: `<name>-jvsc-<uuid><uuid>.ipynb`, `<name>-<uuid>.ipynb`),
+    so neither JPY_SESSION_NAME nor the server's session names a file; its start-up code sets
+    `__vsc_ipynb_file__` to the notebook's real path (kernel.ts) before any user cell."""
+    _require_servers()
+    root = tmp_path / "root"
+    nb = make_notebook(root / "mynb.ipynb")
+    ids = [str(uuid.uuid4()) for _ in range(3)]
+    with start_jupyter_server("lab", root, env=_env(tmp_path)) as s:
+        kid = open_session(s, f"mynb-jvsc-{ids[0]}{ids[1]}.ipynb", name=f"mynb-{ids[2]}.ipynb")
+        res = _last_json(run_in_session_kernel(s, kid, [f"__vsc_ipynb_file__ = {str(nb)!r}", IMPORT_CELL]))
+    assert Path(str(res["jpy"])).name == f"mynb-{ids[2]}.ipynb", res
+    assert res["project"] == str(nb.resolve()), res
+    assert _fallback_warnings(res) == [], res
+
+
+def test_server_serving_the_kernels_folder_is_asked_first(tmp_path):
+    """X1: davos asks the servers before it uses JPY_SESSION_NAME. A listed server that never answers (e.g., one
+    suspended with Ctrl-Z in its terminal) must not make every `import davos` wait LOOKUP_TIMEOUT: the servers whose
+    root holds the kernel's working directory (the notebook's folder) are asked first."""
+    _require_servers()
+    nb = make_notebook(tmp_path / "root" / "nb.ipynb")
+    trickling = _TricklingServer(1)
+    try:
+        with start_jupyter_server("lab", tmp_path / "root", env=_env(tmp_path)) as s:
+            kid = open_session(s, "nb.ipynb")
+            (port,) = trickling.ports
+            info = _write_server_file(s.runtime_dir / "jpserver-trickling.json", url=f"http://127.0.0.1:{port}/",
+                                      token=secrets.token_hex(16), root_dir=str(tmp_path / "elsewhere"),
+                                      pid=os.getpid())
+            now = time.time()
+            os.utime(info, (now + 10, now + 10))
+            # the server that never answers is listed first (newest file)
+            assert [srv.url for srv in running_servers(s.runtime_dir)] == [f"http://127.0.0.1:{port}/", s.url]
+            res = _last_json(run_in_session_kernel(s, kid, IMPORT_CELL))
+    finally:
+        trickling.close()
+    assert res["project"] == str(nb.resolve()), res
+    assert _fallback_warnings(res) == [], res
+    assert float(str(res["import_s"])) < LOOKUP_TIMEOUT, res

@@ -23,6 +23,9 @@ Environment variables:
   ``colab``-marked tests run and ``jupyter``-marked tests are skipped.
 - ``DAVOS_TEST_KERNEL_PYTHON`` is set for the kernel to the selected
   kernelspec's interpreter.
+- ``DAVOS_TEST_PLAIN_KERNEL_IN_COLAB_MODE``: ``1`` lets ``colab`` run in a
+  kernelspec without Colab's kernel class (set only by the runner's own
+  tests, in tests/engine/test_notebook_runner.py).
 ``$DAVOS_SOURCE$`` is always ``checkout``: davos comes from this checkout,
 installed in the kernel's environment (C6); only the hosted-Colab job
 substitutes ``github``.
@@ -30,6 +33,7 @@ substitutes ``github``.
 from __future__ import annotations
 
 import ast
+import atexit
 import html
 import os
 import re
@@ -63,6 +67,14 @@ _CREATED_DAVOS_HOME: Optional[str] = None
 if "DAVOS_HOME" not in os.environ:
     _CREATED_DAVOS_HOME = tempfile.mkdtemp(prefix="davos-test-home-")
     os.environ["DAVOS_HOME"] = _CREATED_DAVOS_HOME
+    # also when pytest stops before it configures (e.g. an unknown
+    # command-line option), so `pytest_unconfigure` is never called
+    atexit.register(shutil.rmtree, _CREATED_DAVOS_HOME, ignore_errors=True)
+# a test kernel's notebook lookup asks the servers in its Jupyter runtime
+# dir: a fresh one, so the user's own running servers are never asked
+if "JUPYTER_RUNTIME_DIR" not in os.environ:
+    os.environ["JUPYTER_RUNTIME_DIR"] = tempfile.mkdtemp(prefix="davos-test-runtime-")
+    atexit.register(shutil.rmtree, os.environ["JUPYTER_RUNTIME_DIR"], ignore_errors=True)
 
 pytest_plugins = ["pytester"]
 
@@ -327,7 +339,7 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     ``Colaboratory``), so the ``colab``-marked tests would fail for a reason that has nothing to do with davos."""
     if notebook_type() != "colab":
         return
-    if "PYTEST_CURRENT_TEST" in os.environ:
+    if os.environ.get("DAVOS_TEST_PLAIN_KERNEL_IN_COLAB_MODE") == "1":
         # a session nested in a test (pytester): tests/engine/test_notebook_runner.py runs the
         # runner's colab mode in a plain kernel on purpose (its notebook never imports davos)
         return

@@ -4,21 +4,33 @@ Find the notebook file the running kernel belongs to.
 A notebook's default davos Project is named for the notebook's absolute
 path. The kernel doesn't know that path for certain, so
 `get_notebook_path()` asks, in order:
-    1. the `JPY_SESSION_NAME` environment variable, which Jupyter
-       Server >= 2 sets in the kernels it starts (unless it names a
-       directory: nbclassic's sessions have no file name). If it names
-       no notebook file (a JupyterLab console: `<cwd>/Console 1`), the
-       kernel has no notebook, and the lookup fails without asking
-       further (see `non_notebook_session()`);
-    2. (Colab, instead of 1, 3 and 4) the notebook's *name*, from
-       `colab_notebook_name()`: the Colab runtime's Jupyter server
-       session for this kernel;
-    3. the Jupyter servers listed in the user's Jupyter runtime
-       directory (the `jpserver-*.json` / `nbserver-*.json` files that
-       `jupyter server list` reads): `GET <server>/api/sessions` with
-       the server's token, looking for the session whose kernel is this
-       kernel;
-    4. VS Code's `__vsc_ipynb_file__` variable in the user namespace.
+    0. (not a step that finds a path) if the `JPY_SESSION_NAME`
+       environment variable, which Jupyter Server >= 2 sets in every
+       kernel it starts, names no notebook file (a JupyterLab console:
+       `<cwd>/Console 1`), the kernel has no notebook, and the lookup
+       fails without asking further (see `non_notebook_session()`);
+    1. (in a kernel with a kernel id) the Jupyter servers listed in the
+       user's Jupyter runtime directory (the `jpserver-*.json` /
+       `nbserver-*.json` files that `jupyter server list` reads):
+       `GET <server>/api/sessions` with the server's token, looking for
+       the session whose kernel is this kernel. Its path is used only if
+       it is an existing `.ipynb` file. Servers whose root directory
+       holds the kernel's working directory are asked first. The server
+       knows the notebook's current path: `JPY_SESSION_NAME` keeps the
+       name the session had when the kernel started (JupyterLab names a
+       new notebook `Untitled.ipynb` and starts its kernel before the
+       user renames it), and VS Code on a Jupyter server opens sessions
+       with made-up names;
+    2. `JPY_SESSION_NAME`, if it names an existing file (not if it
+       names a directory: nbclassic's sessions have no file name);
+    3. VS Code's `__vsc_ipynb_file__` variable in the user namespace,
+       if it names an existing file;
+    4. failing those, `JPY_SESSION_NAME`'s path if it names a file that
+       doesn't exist (davos then warns and uses its fallback Project),
+       else the lookup fails, naming what was tried.
+    (Colab, instead of 0-4) the notebook's *name*, from
+    `colab_notebook_name()`: the Colab runtime's Jupyter server session
+    for this kernel.
 Every request is a read-only GET with a short timeout, and the whole
 lookup is bounded by `LOOKUP_BUDGET` seconds. The result (or the
 failure) is cached for the rest of the session. Server tokens are only
@@ -570,10 +582,32 @@ def colab_notebook_name(timeout=COLAB_LOOKUP_TIMEOUT):
     return _colab_name(kernel_id, timeout, deadline)
 
 
+def _serves_cwd(server):
+    """Whether `server`'s root directory holds the working directory."""
+    try:
+        cwd = Path.cwd().resolve()
+        root = server.root_dir.resolve()
+    except (OSError, RuntimeError):
+        return False
+    return root == cwd or root in cwd.parents
+
+
 def _ask_servers(kernel_id, deadline, tried):
-    """Ask the runtime dir's servers for `kernel_id`'s notebook."""
+    """
+    Ask the runtime dir's servers for `kernel_id`'s notebook.
+
+    Servers whose root holds the working directory (a kernel started by
+    a server runs in its notebook's folder) are asked first, so a
+    listed server for another folder that never answers (e.g., one
+    suspended in its terminal) doesn't delay the lookup. A session
+    path that is no existing `.ipynb` file (a console's, VS Code's
+    made-up one) gives `None`; kernel ids are unique, so no other
+    server is asked then.
+    """
     runtime_dir = _runtime_dir()
     servers = [] if runtime_dir is None else running_servers(runtime_dir)
+    # stable: newest first within each group
+    servers.sort(key=lambda server: not _serves_cwd(server))
     asked = []
     for server in servers:
         remaining = deadline - time.monotonic()
@@ -581,8 +615,16 @@ def _ask_servers(kernel_id, deadline, tried):
             break
         asked.append(_display_url(server.url))
         path = notebook_from_sessions(server, kernel_id, min(LOOKUP_TIMEOUT, remaining))
-        if path is not None:
-            return str(Path(path).resolve())
+        if path is None:
+            continue
+        path = str(Path(path).resolve())
+        if path.endswith('.ipynb') and os.path.isfile(path):
+            return path
+        tried.append(
+            f"sessions of the Jupyter servers ({_display_url(server.url)}'s "
+            f"session for kernel {kernel_id} names no notebook file: {path!r})"
+        )
+        return None
     tried.append(_servers_tried(runtime_dir, servers, asked, kernel_id))
     return None
 
@@ -636,15 +678,8 @@ def _lookup():
     if non_notebook_session() is not None:
         return False, (f"This kernel's Jupyter session ({session_name!r}) is "
                        "not a notebook (e.g., a JupyterLab console)")
-    if session_name and not session_name.endswith(('/', os.sep)):
-        return True, _from_session_name(session_name)
-    if session_name:
-        # a session opened without a file name (nbclassic sends an empty
-        # one): jupyter_server sets `<kernel cwd>/`, which names no notebook
-        tried = ['JPY_SESSION_NAME (names a directory, not a notebook)']
-    else:
-        tried = ['JPY_SESSION_NAME (not set)']
-
+    tried = []
+    # 1. the servers: they know the notebook's current path
     kernel_id = current_kernel_id()
     if kernel_id is None:
         tried.append('Jupyter server sessions (not running in a Jupyter kernel)')
@@ -652,11 +687,33 @@ def _lookup():
         found = _ask_servers(kernel_id, deadline, tried)
         if found is not None:
             return True, found
+    # 2. JPY_SESSION_NAME, if it names an existing file
+    named = None
+    if not session_name:
+        tried.append('JPY_SESSION_NAME (not set)')
+    elif session_name.endswith(('/', os.sep)):
+        # a session opened without a file name (nbclassic sends an empty
+        # one): jupyter_server sets `<kernel cwd>/`, which names no notebook
+        tried.append('JPY_SESSION_NAME (names a directory, not a notebook)')
+    else:
+        named = _from_session_name(session_name)
+        if os.path.isfile(named):
+            return True, named
+        tried.append(f'JPY_SESSION_NAME (names no file: {named!r})')
+    # 3. VS Code's variable, if it names an existing file
     shell = config.ipython_shell
     vsc_file = None if shell is None else shell.user_ns.get('__vsc_ipynb_file__')
     if isinstance(vsc_file, str) and vsc_file:
-        return True, str(Path(vsc_file).resolve())
-    tried.append("VS Code's __vsc_ipynb_file__ (not set)")
+        vsc_path = str(Path(vsc_file).resolve())
+        if os.path.isfile(vsc_path):
+            return True, vsc_path
+        tried.append(f"VS Code's __vsc_ipynb_file__ (names no file: {vsc_path!r})")
+    else:
+        tried.append("VS Code's __vsc_ipynb_file__ (not set)")
+    # 4. the session's name for a file that doesn't exist: the caller
+    # warns about that file and uses the fallback Project
+    if named is not None:
+        return True, named
     return False, ("Could not find the notebook for this kernel. Tried: "
                    + '; '.join(tried))
 
