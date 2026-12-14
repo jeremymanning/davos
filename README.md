@@ -684,7 +684,7 @@ fields is available [below](#config-reference):
 | `ipython_shell` | The global IPython interactive shell instance | [`IPython.core`<br>`.interactiveshell`<br>`.InteractiveShell`](https://ipython.readthedocs.io/en/stable/api/generated/IPython.core.interactiveshell.html#IPython.core.interactiveshell.InteractiveShell) | N/A | ❌ |
 | `noninteractive` | Set to `True` to run `davos` in non-interactive mode (all user input and confirmation will be disabled). **NB**:<br>1. Setting to `True` disables `confirm_install` if previously enabled <br>2. If `auto_rerun` is `False` in non-interactive mode, `davos` will throw an error if a smuggled package cannot be reloaded | `bool` | `False` | ✅ (**Jupyter notebooks only**) |
 | `pip_executable` | The path to the `pip` executable used to install smuggled packages. Must be a path (`str` or [`pathlib.Path`](https://docs.python.org/3/library/pathlib.html#pathlib.Path)) to a real file. Default is programmatically determined from the Python environment, and is `None` if no executable can be found (`davos` then runs `sys.executable -m pip`, or falls back to `uv`). `davos` uses this field only if it has been assigned explicitly | `str` or `None` | `pip` exe path or `None` | ✅ |
-| `restart_timeout` | How many seconds `davos` waits for the notebook to restart the kernel after asking it to (see `auto_rerun`) before it raises an error with a note on restarting by hand. Must be a number greater than 0 | `int` or `float` | `30` | ✅ |
+| `restart_timeout` | How many seconds `davos` waits for the notebook to restart the kernel after asking it to (see `auto_rerun`) before it raises an error with a note on restarting by hand. Must be a number greater than 0 and at most 1,000,000,000 (about 31 years) | `int` or `float` | `30` | ✅ |
 | `smuggled` | A cache of packages smuggled during the current interpreter session. Formatted as a `dict` whose keys are package names and values are the (`.split()` and `';'.join()`ed) onion comments. Implemented this way so that any non-whitespace change to installer arguments  re-installation | `dict[str, str]` | `{}` | ❌ |
 | `suppress_stdout` | If `True`, suppress all unnecessary output issued by both `davos` and the installer program. Useful when smuggling packages that need to install many dependencies and therefore generate extensive output. If the installer program throws an error while output is suppressed, both stdout & stderr will be shown with the traceback | `bool` | `False` | ✅ |
 
@@ -872,7 +872,12 @@ the namespace causes them to throw `NameError`.
   (e.g., a cell above, or an earlier line of the `smuggle`'s own cell, imports the old version of the package), `davos`
   does not ask for another restart or display another button. Its note reads `Restarting the kernel did not resolve
   this conflict: code that runs before this smuggle (in a cell above, or earlier in this cell) imports the old version
-  again. Change that code so this smuggle runs first, then restart the kernel and run the cells again.`
+  again. Change that code so this smuggle runs first, then restart the kernel and run the cells again.` A cell that
+  catches the error and goes on to other conflicts before the kernel is restarted adds them to the same restart: after
+  it, each of them that comes back gets this note, and none of them asks for another restart. After the cell that
+  gave this note has finished, running a cell that causes the same conflict again is handled as a new conflict (e.g.,
+  after the code before the `smuggle` was changed), unless the conflict had already got this note before that
+  restart: then it gets this note for the rest of the kernel session.
 
 - <a name="notes-from-reload"></a>**_`from` ... `import` ..._ statements and reloading modules**
 

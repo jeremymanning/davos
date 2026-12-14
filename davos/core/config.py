@@ -19,7 +19,6 @@ __all__ = ['DavosConfig']
 
 
 import contextlib
-import math
 import os
 import pprint
 import shutil
@@ -37,6 +36,11 @@ from davos.core.exceptions import (
     ProjectNotebookNotFoundError,
     warn_safely
 )
+
+# the longest `restart_timeout` (seconds, about 31 years): Python's
+# `time.sleep` can't wait much longer (about 9.2e9 s) and raises
+# `OverflowError` beyond it
+_MAX_RESTART_TIMEOUT = 10**9
 
 
 def _env_allows_outside_project():
@@ -124,7 +128,7 @@ class DavosConfig(metaclass=SingletonConfig):
                 restart the kernel after asking it to (with `auto_rerun`
                 set) before it raises the conflict error with a note on
                 restarting by hand (default: `30`). Must be greater than
-                0.
+                0 and at most 1,000,000,000 (about 31 years).
             suppress_stdout: bool
                 If `True` (default: `False`), suppress all unnecessary
                 output issued by the program. This is often useful when
@@ -459,16 +463,18 @@ class DavosConfig(metaclass=SingletonConfig):
 
     @restart_timeout.setter
     def restart_timeout(self, value):
+        # compared without converting to float (an int too large for a
+        # float, e.g. 10**400, would raise OverflowError); NaN and
+        # infinities fail the comparison
         if (
                 isinstance(value, bool)
                 or not isinstance(value, (int, float))
-                or not math.isfinite(value)
-                or value <= 0
+                or not 0 < value <= _MAX_RESTART_TIMEOUT
         ):
             raise DavosConfigError(
                 'restart_timeout',
-                "field may be a number of seconds greater than 0 (an int or "
-                "a float)"
+                "field may be a number of seconds greater than 0 and at most "
+                f"{_MAX_RESTART_TIMEOUT:,} (an int or a float)"
             )
         self._restart_timeout = float(value)
 

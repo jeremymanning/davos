@@ -56,6 +56,9 @@ class PageInfo:
     restarts: list[str] = field(default_factory=list)
     # the parent msg_id of every IOPub status message the page's kernel websockets received
     iopub_status_parents: set[str] = field(default_factory=set)
+    # every message frame the page's kernel websockets sent or received, in order, as
+    # ("sent" or "received", channel, msg_type, header session, time.monotonic() when recorded)
+    frames: list[tuple[str, str, str, str, float]] = field(default_factory=list)
     # (method, body) of every request the page makes to create or change a session (`POST /api/sessions`,
     # `PATCH /api/sessions/<id>`), the body as JSON
     session_requests: list[tuple[str, Any]] = field(default_factory=list)
@@ -101,8 +104,8 @@ def console_lines(page: Any) -> list[str]:
     return list(info(page).console)
 
 
-def _iopub_status_parent(payload: str | bytes) -> str | None:
-    """The parent msg_id of a kernel websocket frame that is an IOPub status message, else `None`.
+def _parse_frame(payload: str | bytes) -> tuple[str, dict[str, Any], Any] | None:
+    """(channel, header, parent header) of a kernel websocket frame, or `None` if it is no message.
 
     A frame is JSON text (the default protocol) or, with the `v1.kernel.websocket.jupyter.org`
     protocol (JupyterLab 4 / Notebook 7 with jupyter_server 2), binary: an 8-byte little-endian
@@ -121,24 +124,55 @@ def _iopub_status_parent(payload: str | bytes) -> str | None:
         else:
             msg = json.loads(payload)
             channel, header, parent = msg.get("channel"), msg.get("header"), msg.get("parent_header")
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, UnicodeDecodeError):
         return None
-    if channel != "iopub" or not isinstance(header, dict) or header.get("msg_type") != "status":
+    if not isinstance(channel, str) or not isinstance(header, dict):
+        return None
+    return channel, header, parent
+
+
+def _iopub_status_parent(payload: str | bytes) -> str | None:
+    """The parent msg_id of a kernel websocket frame that is an IOPub status message, else `None`."""
+    frame = _parse_frame(payload)
+    if frame is None:
+        return None
+    channel, header, parent = frame
+    if channel != "iopub" or header.get("msg_type") != "status":
         return None
     return str(parent["msg_id"]) if isinstance(parent, dict) and parent.get("msg_id") else None
 
 
 def _watch_kernel_websocket(page_info: PageInfo, ws: Any) -> None:
-    """Record the IOPub status messages a kernel websocket (`.../api/kernels/<id>/channels`) delivers to the page."""
+    """Record the messages a kernel websocket (`.../api/kernels/<id>/channels`) carries: the IOPub status
+    messages it delivers to the page (`iopub_status_parents`), and every message frame in order (`frames`)."""
     if not re.search(r"/api/kernels/[^/?]+/channels", ws.url):
         return
+
+    def record(direction: str, payload: str | bytes) -> None:
+        frame = _parse_frame(payload)
+        if frame is not None:
+            channel, header, _ = frame
+            page_info.frames.append(
+                (direction, channel, str(header.get("msg_type")), str(header.get("session")), time.monotonic())
+            )
 
     def received(payload: str | bytes) -> None:
         parent = _iopub_status_parent(payload)
         if parent is not None:
             page_info.iopub_status_parents.add(parent)
+        record("received", payload)
 
     ws.on("framereceived", received)
+    ws.on("framesent", lambda payload: record("sent", payload))
+
+
+def ws_frames(page: Any) -> list[tuple[str, str, str, str, float]]:
+    """The page's kernel websocket message frames so far (`PageInfo.frames`).
+
+    Playwright delivers page events only during a Playwright call, so this makes one first.
+    """
+    page.wait_for_timeout(1)
+    return list(info(page).frames)
 
 
 def page_log(page: Any) -> str:

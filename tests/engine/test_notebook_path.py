@@ -1203,6 +1203,50 @@ def test_token_is_never_sent_for_another_users_process(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="the start-time check runs on Linux and macOS only")
+def test_token_is_never_sent_for_a_server_file_without_a_pid(tmp_path):
+    """Review 12, M1: a server file with a token and no pid (no "pid" key, or "pid": null: a leftover or hand-made
+    file; every Jupyter server writes its pid) is skipped, as `jupyter server list` skips it: nothing shows that its
+    server is running, so whatever listens on its URL must not get the token. Both point at a real HTTP listener that
+    records every request: none may arrive. A token-less file without a pid is still listed (nothing secret is sent).
+    The lookup's message counts the skipped files, next to a stale one (its pid reused)."""
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    listener = _RecordingServer()
+    reused = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    try:
+        _write_server_file(runtime / "jpserver-no-pid.json", url=f"{listener.url}no-pid/",
+                           token=secrets.token_hex(16), root_dir=str(tmp_path))
+        _write_server_file(runtime / "jpserver-null-pid.json", url=f"{listener.url}null-pid/",
+                           token=secrets.token_hex(16), root_dir=str(tmp_path), pid=None)
+        listed = running_servers(runtime)
+        assert listed == [], listed
+        path = _write_server_file(runtime / "jpserver-reused.json", url=f"{listener.url}reused/",
+                                  token=secrets.token_hex(16), root_dir=str(tmp_path), pid=reused.pid)
+        back = time.time() - 3600
+        os.utime(path, (back, back))
+        env = {k: v for k, v in os.environ.items() if k != "JPY_SESSION_NAME"}
+        env |= {"DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_RUNTIME_DIR": str(runtime)}
+        res = json.loads(run_in_kernel(LOOKUP_CELL.replace("_path = get_notebook_path(refresh=True)", "_path = None"),
+                                       env))
+        # control: the same file without a token is listed (no pid to check, but nothing to protect)
+        no_token = runtime / "tokenless"
+        no_token.mkdir()
+        _write_server_file(no_token / "jpserver-1.json", url=f"{listener.url}tokenless/", token="",
+                           root_dir=str(tmp_path))
+        assert [s.url for s in running_servers(no_token)] == [f"{listener.url}tokenless/"]
+    finally:
+        listener.close()
+        reused.kill()
+        reused.wait()
+    assert listener.requests == [], listener.requests
+    assert res["project"] == "davos-fallback", res
+    failed = [str(w) for w in res["warnings"] if FAILED in str(w)]
+    assert len(failed) == 1, res
+    assert (f"Jupyter servers in {runtime} (none asked; skipped 1 server file as stale: its pid is not the process "
+            "that wrote it; skipped 2 server files that have a token but no pid)") in failed[0], res
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="the start-time check runs on Linux and macOS only")
 @pytest.mark.skipif(getattr(os, "geteuid", lambda: -1)() == 0,
                     reason="run as root, os.kill(1, 0) succeeds: pid 1 is then this user's process, not another user's")
 def test_stale_server_files_are_counted_by_reason(tmp_path):

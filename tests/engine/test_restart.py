@@ -13,23 +13,23 @@ the restart marker.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
-import queue
 import secrets
 import shutil
+import signal
 import subprocess
 import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import pytest
-from jupyter_client.manager import start_new_kernel
 
 from .helpers import (
     IDE_ENV_VARS,
-    KernelStderr,
+    Kernel,
     _run_cells,
     ipython_script,
     make_notebook,
@@ -168,98 +168,6 @@ def markers(folder: Path) -> list[str]:
     return sorted(p.name for p in folder.glob(MARKER_GLOB))
 
 
-class Kernel:
-    """A real kernel that a test runs cells in step by step, and restarts or interrupts like a front-end."""
-
-    def __init__(self, env: dict[str, str], kernel_name: str = "python3") -> None:
-        # the kernel's own log goes to a file (restarts keep it), attached to errors
-        self.stderr = KernelStderr()
-        try:
-            with self.stderr.attached():
-                self.manager, self.client = start_new_kernel(kernel_name=kernel_name, env=dict(env),
-                                                             stderr=self.stderr.file)
-        except BaseException:
-            self.stderr.close()
-            raise
-        kernel_id = Path(self.manager.connection_file).stem.removeprefix("kernel-")
-        # davos's restart marker for this kernel (the id survives a restart)
-        self.marker_name = f".davos-restart-{kernel_id}.json"
-
-    def close(self) -> None:
-        try:
-            self.client.stop_channels()
-            self.manager.shutdown_kernel(now=True)
-        finally:
-            self.stderr.close()
-
-    def run(self, cells: Sequence[str], timeout: float = 300) -> str:
-        with self.stderr.attached():
-            return _run_cells(self.client, cells, timeout)
-
-    def start(self, cell: str) -> str:
-        """Start running `cell`; its message id."""
-        return self.client.execute(cell)
-
-    def read(self, msg_id: str, until: str | None = None, timeout: float = 300) -> str:
-        """The stdout of `msg_id` until it contains `until` (or, without `until`, until the cell ends)."""
-        with self.stderr.attached():
-            return self._read(msg_id, until, timeout)
-
-    def _read(self, msg_id: str, until: str | None, timeout: float) -> str:
-        out: list[str] = []
-        deadline = time.monotonic() + timeout
-        while True:
-            try:
-                msg = self.client.get_iopub_msg(timeout=max(0.1, deadline - time.monotonic()))
-            except queue.Empty as e:
-                raise AssertionError(f"timed out; stdout so far: {''.join(out)!r}") from e
-            if msg["parent_header"].get("msg_id") != msg_id:
-                continue
-            kind, content = msg["msg_type"], msg["content"]
-            if kind == "stream" and content["name"] == "stdout":
-                out.append(content["text"])
-                if until is not None and until in "".join(out):
-                    return "".join(out)
-            elif kind == "error":
-                raise AssertionError("\n".join(content["traceback"]))
-            elif kind == "status" and content["execution_state"] == "idle":
-                if until is not None:
-                    raise AssertionError(f"the cell ended before printing {until!r}: {''.join(out)!r}")
-                return "".join(out)
-
-    def restart(self) -> None:
-        """Restart the kernel the way Jupyter's Restart does (a shutdown request, same kernel id); return once the
-        client receives the new kernel's IOPub messages."""
-        with self.stderr.attached():
-            self.manager.restart_kernel(now=False)
-            self.client.wait_for_ready(timeout=120)
-            self._wait_for_iopub(timeout=120)
-
-    def _wait_for_iopub(self, timeout: float) -> None:
-        """
-        `wait_for_ready` takes any IOPub message as proof that IOPub is
-        connected, and a message the old kernel published as it shut down
-        can be that message. The client's IOPub socket can then reconnect to
-        the new kernel only after a fast cell has finished, whose output and
-        idle status are lost (seen on Linux CI after a second restart: the
-        next cell timed out with nothing received but `iopub_welcome`). Send
-        kernel_info requests until IOPub carries the status of one: then it
-        is connected to the new kernel, as a front-end makes sure of.
-        """
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            msg_id = self.client.kernel_info()
-            probe_end = min(deadline, time.monotonic() + 1)
-            while (left := probe_end - time.monotonic()) > 0:
-                try:
-                    msg = self.client.get_iopub_msg(timeout=left)
-                except queue.Empty:
-                    break
-                if msg["msg_type"] == "status" and msg["parent_header"].get("msg_id") == msg_id:
-                    return
-        raise RuntimeError(f"IOPub carried no message of the restarted kernel within {timeout} s")
-
-
 @pytest.fixture
 def kernels() -> Iterator[list[Kernel]]:
     """Start kernels with `kernels.append(Kernel(env))`; all are shut down afterwards."""
@@ -300,6 +208,31 @@ def test_kernel_stderr_is_attached_to_errors(nb_env, kernels, capfd):
         k.read(k.start("raise KeyError('deliberate')"))
     assert excinfo.value.__notes__[0].startswith("kernel log (stderr of the kernel process):\n")
     assert "kernel-process-stderr" not in capfd.readouterr().err
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="the stand-in for the old kernel's leftover process forks")
+def test_kernel_restart_works_while_the_old_ports_are_still_held(nb_env, kernels):
+    """Flake investigation, F1: jupyter_client starts the restarted kernel even when the old one is still there 5 s
+    after its SIGKILL (seen once, under heavy system load), and on the old ports the new kernel can't bind
+    (EADDRINUSE). The stand-in for that old process: a child the kernel forks into its own session, which keeps the
+    kernel's listening sockets after the kernel has exited. `Kernel.restart` asks for fresh ports, so the restarted
+    kernel starts and runs a cell."""
+    kernels.append(k := Kernel(nb_env))
+    holder = int(k.run([
+        "import os, time\n"
+        "pid = os.fork()\n"
+        "if pid == 0:\n"
+        "    os.setsid()\n"
+        "    time.sleep(60)\n"
+        "    os._exit(0)\n"
+        "print(pid)"
+    ]).split()[0])
+    try:
+        k.restart()
+        assert k.run(["print('after', 1)"]) == "after 1\n"
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(holder, signal.SIGKILL)
 
 
 def restart_during_wait(kernel: Kernel, setup: str = "") -> Path:
@@ -901,6 +834,161 @@ def test_import_earlier_in_the_smuggles_cell_gets_a_true_loop_note(nb_env, kerne
     assert markers(project_dir) == []
 
 
+def _parent_termcolor_and_tabulate(nb_env: dict[str, str], tmp_path: Path) -> None:
+    """termcolor 2.4.0 and tabulate 0.9.0 in a folder on the kernel's PYTHONPATH: two packages the environment ships
+    (outside the dev venv)."""
+    uv = shutil.which("uv")
+    if uv is None:
+        require_or_skip("uv", "the parent copies are installed with `uv pip install --target`")
+    parent = tmp_path / "parent"
+    subprocess.run(
+        [uv, "pip", "install", "--quiet", "--target", str(parent), "termcolor==2.4.0", "tabulate==0.9.0"],
+        check=True, capture_output=True, text=True,
+    )
+    nb_env["PYTHONPATH"] = os.pathsep.join(p for p in (str(parent), nb_env.get("PYTHONPATH", "")) if p)
+
+
+IMPORT_BOTH = "import termcolor, tabulate\nprint(termcolor.__file__, tabulate.__file__)"
+CATCH_TERMCOLOR = (
+    "try:\n"
+    "    smuggle termcolor  # pip: termcolor==2.3.0\n"
+    "except Exception as e:\n"
+    "    notes['termcolor'] = getattr(e, '__notes__', [])\n"
+)
+CATCH_TABULATE = (
+    "try:\n"
+    "    smuggle tabulate  # pip: tabulate==0.8.10\n"
+    "except Exception as e:\n"
+    "    notes['tabulate'] = getattr(e, '__notes__', [])\n"
+)
+
+
+def caught_conflicts_cell(*catches: str) -> str:
+    """Review 12, I1: a cell that catches the conflict error around each smuggle (`catches`) and goes on; print the
+    notes each error carried, and the time the cell took, as JSON."""
+    return (
+        "notes = {}\nt = time.monotonic()\n"
+        + "".join(catches)
+        + "print(json.dumps({'elapsed': time.monotonic() - t, 'notes': notes}))"
+    )
+
+
+def manual_note_for(dist: str) -> str:
+    return manual_note(dist=dist)
+
+
+@pytest.mark.parametrize("auto_rerun", [False, True], ids=["button", "auto_rerun"])
+def test_two_caught_conflicts_in_one_cell_restart_once(nb_env, kernels, tmp_path, auto_rerun):
+    """Review 12, I1 (the reviewer's scenario): a cell above imports termcolor and tabulate (both shipped); the next
+    cell catches the error around `smuggle termcolor` (2.3.0) and around `smuggle tabulate` (0.8.10). One restart
+    (asked for by davos with auto_rerun, the classic Notebook's button without), then the rerun of the same cells gets
+    the loop note for both conflicts and no second restart request or button. Before the fix, each marker held only
+    the newest conflict and a marker the process wrote itself was deleted at its next conflict, so every rerun asked
+    for a restart again, without end.
+
+    With auto_rerun, Jupyter's restart interrupts the waiting cell first (done here as Jupyter does: the interrupt,
+    then the restart); the cell catches the error and goes on to tabulate's conflict, which asks too, and the kernel
+    is shut down while davos waits for it."""
+    _parent_termcolor_and_tabulate(nb_env, tmp_path)
+    setup = f"davos.auto_rerun = {auto_rerun}; davos.restart_timeout = 30"
+    cell = caught_conflicts_cell(CATCH_TERMCOLOR, CATCH_TABULATE)
+    kernels.append(k := Kernel(nb_env))
+    project_dir = Path(k.run([first_cell(setup)]).splitlines()[-1])
+    k.run([IMPORT_BOTH])
+    if auto_rerun:
+        msg_id = k.start(cell)
+        k.read(msg_id, until=WAITING)  # termcolor's request
+        k.manager.interrupt_kernel()
+        k.read(msg_id, until=WAITING)  # tabulate's request, after the interrupt
+    else:
+        out, shown = run_collecting_displays(k, cell)
+        res = last_json(out)
+        assert res["notes"] == {"termcolor": [manual_note_for("termcolor")],
+                                "tabulate": [manual_note_for("tabulate")]}, res
+        assert sum(BUTTON_JS in js for js in shown) == 2, shown
+    assert markers(project_dir) == [k.marker_name]
+    # the restart (the button's, or the one davos asked for), then the rerun of the cells up to the smuggles' cell
+    k.restart()
+    k.run([first_cell(setup), IMPORT_BOTH])
+    out, shown = run_collecting_displays(k, cell)
+    res = last_json(out)
+    assert res["notes"] == {"termcolor": [LOOP_NOTE], "tabulate": [LOOP_NOTE]}, res
+    assert res["elapsed"] < 2 * NO_WAIT, res
+    assert WAITING not in out, out
+    assert not [js for js in shown if BUTTON_JS in js or "davosRequestRestart" in js], shown
+    assert markers(project_dir) == []
+
+
+@pytest.mark.parametrize("order", ["loop-note-first", "new-conflict-first"])
+def test_loop_note_and_a_new_conflict_in_one_cell_restart_once(nb_env, kernels, tmp_path, order):
+    """Review 12, I1: after a restart for termcolor, the rerun cell catches termcolor's loop note and a new conflict
+    (tabulate), which asks for a restart (in either order; with the new conflict first, Jupyter's interrupt lets the
+    cell go on to termcolor's loop note). The next rerun gets the loop note for both: the marker carries the
+    conflict that got the loop note, as well as the one the restart was asked for, and the process's own marker is
+    not lost to its next conflict. Before the fix, the two conflicts took turns asking for a restart."""
+    _parent_termcolor_and_tabulate(nb_env, tmp_path)
+    setup = "davos.auto_rerun = True; davos.restart_timeout = 30"
+    kernels.append(k := Kernel(nb_env))
+    project_dir = Path(k.run([first_cell(setup)]).splitlines()[-1])
+    k.run([IMPORT_BOTH])
+    # session 1: termcolor alone asks for a restart
+    k.read(k.start(caught_conflicts_cell(CATCH_TERMCOLOR)), until=WAITING)
+    k.restart()
+    catches = (CATCH_TERMCOLOR, CATCH_TABULATE) if order == "loop-note-first" else (CATCH_TABULATE, CATCH_TERMCOLOR)
+    cell = caught_conflicts_cell(*catches)
+    # session 2: termcolor's loop note, tabulate's request
+    k.run([first_cell(setup), IMPORT_BOTH])
+    msg_id = k.start(cell)
+    k.read(msg_id, until=WAITING)
+    if order == "new-conflict-first":
+        k.manager.interrupt_kernel()
+        res = last_json(k.read(msg_id))
+        assert res["notes"] == {"tabulate": [manual_note_for("tabulate")], "termcolor": [LOOP_NOTE]}, res
+    assert markers(project_dir) == [k.marker_name]
+    k.restart()
+    # session 3: the loop note for both, no request
+    k.run([first_cell(setup), IMPORT_BOTH])
+    out = k.read(k.start(cell))
+    res = last_json(out)
+    assert res["notes"] == {"termcolor": [LOOP_NOTE], "tabulate": [LOOP_NOTE]}, res
+    assert WAITING not in out, out
+    assert markers(project_dir) == []
+
+
+def test_conflict_caught_in_one_cell_and_smuggled_again_in_a_later_one_restarts_once(nb_env, kernels, tmp_path):
+    """Review 12, I1 (the same conflict in two cells): a cell above imports termcolor (shipped); cell A catches the
+    error around `smuggle termcolor` (2.3.0), and cell B, below it, smuggles the same version. A asks for a restart
+    (rerun up to A): A gets the loop note. The user then runs B, which asks for a restart again (a later run, as
+    after the cell above is fixed), and the rerun goes up to B: A gets the loop note, and B too, with no third
+    restart. Before the fix, A's loop guard ended with A, so B asked for a restart in every rerun, without end."""
+    _parent_termcolor_and_tabulate(nb_env, tmp_path)
+    setup = "davos.auto_rerun = True; davos.restart_timeout = 30"
+    cell_a = caught_conflicts_cell(CATCH_TERMCOLOR)
+    cell_b = conflict_cell()
+    kernels.append(k := Kernel(nb_env))
+    project_dir = Path(k.run([first_cell(setup)]).splitlines()[-1])
+    k.run([IMPORT_BOTH])
+    # session 1: A asks for a restart; the rerun (up to A) gives A the loop note
+    k.read(k.start(cell_a), until=WAITING)
+    k.restart()
+    res = last_json(k.run([first_cell(setup), IMPORT_BOTH, cell_a]))
+    assert res["notes"] == {"termcolor": [LOOP_NOTE]}, res
+    # session 2: the user runs B, which asks for a restart; the rerun goes up to B
+    k.read(k.start(cell_b), until=WAITING)
+    assert markers(project_dir) == [k.marker_name]
+    k.restart()
+    # session 3: the loop note in A and in B, no request
+    k.run([first_cell(setup), IMPORT_BOTH])
+    out_a = k.read(k.start(cell_a))
+    assert last_json(out_a)["notes"] == {"termcolor": [LOOP_NOTE]}, out_a
+    out_b = k.read(k.start(cell_b))
+    res = last_json(out_b)
+    assert res["notes"] == [LOOP_NOTE], res
+    assert res["elapsed"] < NO_WAIT, res
+    assert WAITING not in out_a + out_b, (out_a, out_b)
+    assert markers(project_dir) == []
+
+
 def test_startup_import_does_not_offer_restart(nb_env, tmp_path):
     """termcolor imported before davos: a restart can't help, so no wait, no marker, no note; the advice says so."""
     uv = shutil.which("uv")
@@ -925,16 +1013,25 @@ def test_startup_import_does_not_offer_restart(nb_env, tmp_path):
 
 
 def test_restart_timeout_validation(nb_env):
+    """Review 12, M2: also an int too large for a float (10**400, either sign) and a value `time.sleep` can't wait
+    for (above 1e9 s) raise DavosConfigError with the valid range, never OverflowError; 1e9 itself is accepted."""
     cell = (
         "import davos, json, math\n"
         "from davos.core.exceptions import DavosConfigError\n"
         "default = davos.config.restart_timeout\n"
         "rejected = []\n"
-        "for value in (0, -1, 'x', True, None, math.nan, math.inf):\n"
+        "messages = set()\n"
+        "for value in (0, -1, 'x', True, None, math.nan, math.inf, -math.inf, 10**400, -10**400, 10**10, 9.3e9,\n"
+        "              1e300, 10**9 + 1):\n"
         "    try:\n"
         "        davos.restart_timeout = value\n"
         "    except DavosConfigError as e:\n"
         "        rejected.append(e.field)\n"
+        "        messages.add(str(e))\n"
+        "    except Exception as e:\n"
+        "        rejected.append(type(e).__name__)\n"
+        "davos.restart_timeout = 10**9\n"
+        "at_max = davos.restart_timeout\n"
         "davos.configure(restart_timeout=5)\n"
         "after_int = davos.restart_timeout\n"
         "davos.config.restart_timeout = 2.5\n"
@@ -942,12 +1039,18 @@ def test_restart_timeout_validation(nb_env):
         "    davos.configure(restart_timeout=7, suppress_stdout='bad')\n"
         "except DavosConfigError:\n"
         "    pass\n"
-        "print(json.dumps([default, rejected, after_int, davos.restart_timeout, 'restart_timeout=2.5' in repr(davos.config)]))"
+        "print(json.dumps([default, rejected, sorted(messages), at_max, after_int, davos.restart_timeout,\n"
+        "                  'restart_timeout=2.5' in repr(davos.config)]))"
     )
     out = run_in_kernel([cell], nb_env)
-    default, rejected, after_int, after_failed, in_repr = json.loads(out.splitlines()[-1])
+    default, rejected, messages, at_max, after_int, after_failed, in_repr = json.loads(out.splitlines()[-1])
     assert default == 30.0
-    assert rejected == ["restart_timeout"] * 7
+    assert rejected == ["restart_timeout"] * 14
+    assert messages == [
+        "'davos.config.restart_timeout': field may be a number of seconds greater than 0 and at most 1,000,000,000 "
+        "(an int or a float)"
+    ]
+    assert at_max == 1e9
     assert after_int == 5
     assert after_failed == 2.5  # a failed configure() leaves every field as it was
     assert in_repr

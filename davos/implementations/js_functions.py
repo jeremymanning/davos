@@ -16,7 +16,10 @@ whose values are function definitions:
 - `JS_FUNCTIONS.jupyter.restartRunCellsAbove`
     Classic Notebook only (`Jupyter.notebook`): restarts the notebook
     kernel, and queues all cells above and including the current
-    (highlighted) cell for execution upon restart. When using `davos`,
+    (highlighted) cell for execution once the page's IOPub connection to
+    the restarted kernel is up (the IOPub status of a kernel_info request
+    has reached the page; after 120 s, queued anyway with a console
+    warning). When using `davos`,
     this is useful when a different version of a smuggled package was
     previously imported during the current interpreter session and
     cannot be replaced in it.
@@ -120,9 +123,49 @@ JS_FUNCTIONS = DotDict({
                         notebook.select(selectedCellIndex, false);
                     }
                 }
-                // pass queueCellsAndResetSelection as callback to run after 
-                // notebook kernel restarts and is available
-                notebook.kernel.restart(queueCellsAndResetSelection);
+                /*
+                 * Queue the cells only once this page's IOPub connection to
+                 * the new kernel is up, or the first output of the first
+                 * cell can be lost. `kernel.restart` calls its callback when
+                 * the restart request returns, before the new kernel runs,
+                 * and Jupyter Server sends the queued cells on without
+                 * checking IOPub if it still thinks the kernel is busy
+                 * (davos always restarts a busy kernel, and the old
+                 * kernel's last "idle" can be lost in the restart). So, as
+                 * the classic Notebook's own Restart & Run All does, wait
+                 * until the kernel is ready, then send kernel_info requests
+                 * until the IOPub status of one reaches this page. If that
+                 * hasn't happened 120 s after the restart, queue the cells
+                 * anyway (they run once the kernel is connected), and say
+                 * so in the console.
+                 */
+                let queued = false;
+                const queueOnce = function(reason) {
+                    if (queued) {
+                        return;
+                    }
+                    queued = true;
+                    if (reason) {
+                        console.warn('davos: ' + reason + '; running the cells anyway ' +
+                                     '(the first output of the first cell may be missing)');
+                    }
+                    queueCellsAndResetSelection();
+                };
+                const probeIopub = function() {
+                    if (queued) {
+                        return;
+                    }
+                    notebook.kernel.send_shell_message(
+                        'kernel_info_request', {}, {iopub: {status: () => queueOnce(null)}}
+                    );
+                    setTimeout(probeIopub, 500);
+                };
+                notebook.kernel.restart(function() {
+                    notebook.events.one('kernel_ready.Kernel', probeIopub);
+                    setTimeout(function() {
+                        queueOnce('no message of the restarted kernel reached this page within 120 s');
+                    }, 120000);
+                });
             
             // when passed to Ipython.display.display(Ipython.display.Javascript()), 
             // "this" will be the [class=]"output" element of the cell from 

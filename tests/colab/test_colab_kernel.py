@@ -24,7 +24,7 @@ import pytest
 from jupyter_client.kernelspec import find_kernel_specs
 
 from davos.core.notebook_path import LOOKUP_BUDGET
-from engine.helpers import IDE_ENV_VARS, _api, _run_cells, _started_kernel, open_session, require_or_skip, run_in_kernel, run_in_session_kernel, start_jupyter_server
+from engine.helpers import IDE_ENV_VARS, Kernel, _api, _run_cells, _started_kernel, open_session, require_or_skip, run_in_kernel, run_in_session_kernel, start_jupyter_server
 from engine.test_engine import _local_project
 from engine.test_notebook_path import _TricklingServer
 
@@ -434,7 +434,8 @@ def test_colab_conflict_with_a_package_a_cell_imported_says_to_smuggle_it_first(
     assert colab != "2.4.0"
     env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
     smuggle = "smuggle termcolor  # pip: termcolor==2.4.0"
-    with _started_kernel(KERNEL, env) as (manager, client):
+    with Kernel(env, KERNEL) as k:
+        client = k.client
         _run_cells(client, ["import davos, json", "import termcolor"], 300)
         res = _execute(
             client,
@@ -443,8 +444,8 @@ def test_colab_conflict_with_a_package_a_cell_imported_says_to_smuggle_it_first(
             "except davos.core.exceptions.ImportedPackageConflictError as e:\n"
             "    print(json.dumps({'notes': getattr(e, '__notes__', []), 'msg': str(e)}))",
         )
-        manager.restart_kernel(now=True)
-        client.wait_for_ready(timeout=120)
+        k.restart(now=True)
+        client = k.client
         _run_cells(client, ["import davos", smuggle], 300)
         after = _run_cells(client, ["import importlib.metadata, termcolor\n"
                                     "print(importlib.metadata.version('termcolor'), termcolor.__file__)"], 300)
@@ -514,14 +515,15 @@ def test_colab_smuggled_version_wins_over_colabs(tmp_path):
     env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
     where = _WHERE.format(dist="termcolor", module="termcolor")
     smuggle = "smuggle termcolor  # pip: termcolor==2.4.0\n"
-    with _started_kernel(KERNEL, env) as (manager, client):
+    with Kernel(env, KERNEL) as k:
+        client = k.client
         shipped = _execute(client, "import importlib.metadata, sys\n"
                                    "print(importlib.metadata.version('termcolor'), 'termcolor' in sys.modules)")
         _run_cells(client, ["import davos"], 120)
         same_cell = _execute(client, smuggle + where)
         later_cell = _execute(client, "import termcolor\n" + where)
-        manager.restart_kernel(now=True)
-        client.wait_for_ready(timeout=120)
+        k.restart(now=True)
+        client = k.client
         _run_cells(client, ["import davos"], 120)
         restarted = _execute(client, smuggle + where)
     assert shipped["stdout"].split() == [colab, "False"], shipped
@@ -557,12 +559,13 @@ def test_colab_conflict_with_a_package_colab_imports_at_startup(tmp_path):
     _colab_spec_dir()
     env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
     first_cell = "import sys\nprint('numpy' in sys.modules, sys.modules['numpy'].__version__)"
-    with _started_kernel(KERNEL, env) as (manager, client):
+    with Kernel(env, KERNEL) as k:
+        client = k.client
         before = _execute(client, first_cell)
         _run_cells(client, ["import davos"], 120)
         res = _execute(client, "smuggle numpy as np  # pip: numpy<2.4")
-        manager.restart_kernel(now=True)
-        client.wait_for_ready(timeout=120)
+        k.restart(now=True)
+        client = k.client
         after_restart = _execute(client, first_cell)
     imported, version = before["stdout"].split()
     assert imported == "True" and int(version.split(".")[0]) == 2 and int(version.split(".")[1]) >= 4, before
@@ -612,13 +615,14 @@ def test_manual_check_conflict_steps_give_the_expected_result(tmp_path):
     assert "run cell **(a)** again" in text and "**skip the termcolor 2.4.0 cell**" in text, text
     assert "termcolor after the second smuggle: 2.3.0" in text, text
     env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
-    with _started_kernel(KERNEL, env) as (manager, client):
+    with Kernel(env, KERNEL) as k:
+        client = k.client
         first = _run_cells(client, [cell_a, cell_240], 300)
         assert "termcolor 2.4.0 from" in first, first
         with pytest.raises(RuntimeError, match="ImportedPackageConflictError"):
             _run_cells(client, [cell_230], 300)
-        manager.restart_kernel(now=False)
-        client.wait_for_ready(timeout=120)
+        k.restart(now=False)
+        client = k.client
         second = _run_cells(client, [cell_a, cell_230], 300)
     last = second.strip().splitlines()[-1]
     assert last.startswith("termcolor after the second smuggle: 2.3.0 from "), second

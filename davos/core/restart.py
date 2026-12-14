@@ -48,13 +48,24 @@ of the smuggle's cell, imports the old version again), davos doesn't
 ask for another restart, and says so; a different change of the same
 package gets a restart as usual. A marker written by the reading process
 itself is no sign of a restart (e.g. the user stopped the wait), so it
-is dropped; a process is recognized by a random token, not its pid (a
-restarted kernel can get the old pid, e.g. in a fresh container). The
-loop guard for a conflict ends with the cell that got the loop note
-(IPython's `post_run_cell`): the same conflict later in that cell (a
-retry after catching the error) gets the loop note again, and a later
-run of a cell gets a restart request again (e.g. once the code before
-the smuggle is fixed).
+doesn't count, and it stays for the next session; a process is
+recognized by a random token, not its pid (a restarted kernel can get
+the old pid, e.g. in a fresh container). Each marker a process writes
+holds every conflict that process has asked a restart for (until a wait
+for one times out) and every conflict that got the loop note in it, so
+the conflicts of a kernel's restarts carry over to the next session: a
+cell that catches the error around two different conflicts asks for
+one restart, and the rerun gives the loop note for both, never another
+restart. The loop guard for a conflict ends with the cell that got the
+loop note (IPython's `post_run_cell`): the same conflict later in that
+cell (a retry after catching the error) gets the loop note again, and a
+later run of a cell gets a restart request again (e.g. once the code
+before the smuggle is fixed). A conflict that had already got the loop
+note in the session before the restart (the marker lists it under
+"looped") keeps its loop guard for the whole session, so a rerun whose
+cells give it the loop note in one cell and ask for it again in a later
+one (e.g. one cell catches the error, and a later one smuggles the same
+version) can't restart the kernel over and over.
 """
 
 from __future__ import annotations
@@ -87,6 +98,7 @@ __all__ = [
 # the marker's name where there is no kernel id; with one, it is
 # `.davos-restart-<kernel id>.json`. Either is in the active Project's
 # folder: {"conflicts": [[<dist>, <new version or null>], ...],
+# "looped": [<those of the conflicts that got the loop note>],
 # "pid": <the writing process>, "token": <the writing process's token>,
 # "time": <epoch seconds>}
 RESTART_MARKER: Final = ".davos-restart.json"
@@ -109,11 +121,20 @@ _PROCESS_TOKEN: Final = secrets.token_hex(16)
 # the conflicts (distribution, new version) of the restart davos asked
 # for before this kernel session started (read from restart markers)
 _restarted_for: frozenset[tuple[str, str | None]] = frozenset()
+# those that had already got the loop note in the session before: their
+# loop guard lasts for this whole session
+_restarted_again: frozenset[tuple[str, str | None]] = frozenset()
 # whether an unusable marker was reported in this session (at most once;
 # session state, not a constant)
 _warned_marker = False  # pylint: disable=invalid-name
 # loop-guard entries to drop when the running cell finishes
 _forget_pending: set[tuple[str, str | None]] = set()
+# the conflicts this process has asked a restart for (or offered the
+# button for) since its last wait timed out: its marker holds them
+_asked: set[tuple[str, str | None]] = set()
+# the conflicts that got the loop note in this process: every marker it
+# writes holds them too (a restart for another conflict reruns them)
+_looped: set[tuple[str, str | None]] = set()
 
 
 def _smuggle_first(dists: list[str]) -> str:
@@ -275,11 +296,15 @@ def _remove(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
-def _read_marker(path: Path) -> set[tuple[str, str | None]]:
+def _read_marker(
+    path: Path,
+) -> tuple[set[tuple[str, str | None]], set[tuple[str, str | None]]] | None:
     """
-    The conflicts in the marker at `path`; raises for anything but a
-    regular file with a marker's JSON (a stale marker, or one written by
-    this process: no conflicts).
+    The conflicts in the marker at `path`, and those of them that got
+    the loop note (none for a stale marker), or `None` if this process
+    wrote it (no restart happened since: it is left for the next
+    session); raises for anything but a regular file with a marker's
+    JSON.
     """
     if path.is_symlink():
         raise ValueError("a symbolic link")
@@ -290,14 +315,23 @@ def _read_marker(path: Path) -> set[tuple[str, str | None]]:
     if isinstance(when, bool) or not isinstance(when, (int, float)):
         raise ValueError("no time")
     if not abs(time.time() - float(when)) <= _MARKER_MAX_AGE:
-        return set()
+        return set(), set()
     if token == _PROCESS_TOKEN:
         # this process wrote it: no restart happened since
-        return set()
+        return None
     if not isinstance(conflicts, list):
         raise ValueError("no conflicts")
+    looped = data.get("looped", [])
+    if not isinstance(looped, list):
+        raise ValueError("no list of looped conflicts")
+    found = _marker_keys(conflicts)
+    return found, _marker_keys(looped) & found
+
+
+def _marker_keys(items: list[object]) -> set[tuple[str, str | None]]:
+    """The conflict keys in a marker's list; raises for a malformed item."""
     found: set[tuple[str, str | None]] = set()
-    for item in conflicts:
+    for item in items:
         if not (
             isinstance(item, list)
             and len(item) == 2
@@ -324,12 +358,14 @@ def consume_restart_marker() -> None:
     """
     Read and delete this kernel's restart marker in the active Project,
     if there is one; its conflicts count as "restarted for" for the rest
-    of this session. A marker older than a day is ignored; an unusable
-    one (not a regular file, not a marker's JSON) is deleted if it is a
-    file and ignored, with at most one warning per session. Other
-    kernels' markers older than a day are deleted. Never raises.
+    of this session (those that got the loop note before: "restarted
+    again"). A marker this process wrote is left alone (it is for the
+    next session). A marker older than a day is ignored; an unusable one
+    (not a regular file, not a marker's JSON) is deleted if it is a file
+    and ignored, with at most one warning per session. Other kernels'
+    markers older than a day are deleted. Never raises.
     """
-    global _restarted_for  # pylint: disable=global-statement
+    global _restarted_for, _restarted_again  # pylint: disable=global-statement
     try:
         path = _marker_path()
         if path is None:
@@ -347,8 +383,13 @@ def consume_restart_marker() -> None:
                 _remove(path)
             _warn_once_marker(path, e)
             return
+        if found is None:
+            # this process's own: it holds what this kernel asked a
+            # restart for, for the next session
+            return
         _remove(path)
-        _restarted_for |= found
+        _restarted_for |= found[0]
+        _restarted_again |= found[1]
     except Exception:  # pylint: disable=broad-exception-caught
         # `import davos` never raises; nothing else is worth reporting
         return
@@ -392,32 +433,45 @@ def _forget_pending_keys(result: object = None) -> None:  # pylint: disable=unus
             events.unregister("post_run_cell", _forget_pending_keys)
 
 
-def _write_marker(keys: set[tuple[str, str | None]], effect: str) -> Path | None:
+def _save_marker(keys: set[tuple[str, str | None]]) -> Path | None:
     """
-    Write this kernel's restart marker for the conflicts `keys`; its
-    path, or `None` (with a warning) if it can't be written. `effect`:
-    what davos then doesn't do on the caller's path (the warning says
-    so; also that the loop guard is off). A symbolic link is never
-    followed.
+    Write this kernel's restart marker: `keys`, the conflicts this
+    process already asked a restart for and those that got the loop note
+    in it. Its path (`None` with Projects off); raises `OSError`. A
+    symbolic link is never followed.
     """
     path = _marker_path()
     if path is None:
         return None
     data = json.dumps(
         {
-            "conflicts": sorted(map(list, keys), key=str),
+            "conflicts": sorted(map(list, keys | _asked | _looped), key=str),
+            "looped": sorted(map(list, _looped), key=str),
             "pid": os.getpid(),
             "token": _PROCESS_TOKEN,
             "time": time.time(),
         }
     )
+    if path.parent.is_symlink():
+        raise OSError(f"{path.parent.name} is a symbolic link")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(data)
+    return path
+
+
+def _write_marker(keys: set[tuple[str, str | None]], effect: str) -> Path | None:
+    """
+    Write this kernel's restart marker for the conflicts `keys` (with
+    those this process already asked a restart for or gave the loop note
+    for), and count `keys` as asked for; its path, or `None` (with a
+    warning) if it can't be written. `effect`: what davos then doesn't
+    do on the caller's path (the warning says so; also that the loop
+    guard is off).
+    """
     try:
-        if path.parent.is_symlink():
-            raise OSError(f"{path.parent.name} is a symbolic link")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(path, flags, 0o644)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(data)
+        path = _save_marker(keys)
     except OSError as e:
         warn_safely(
             f"davos could not write its restart marker in its Project folder "
@@ -427,7 +481,30 @@ def _write_marker(keys: set[tuple[str, str | None]], effect: str) -> Path | None
             stacklevel=2,
         )
         return None
+    if path is not None:
+        _asked.update(keys)
     return path
+
+
+def _withdraw_marker(marker: Path) -> None:
+    """
+    The kernel wasn't restarted while davos waited: delete its marker
+    (no restart is on its way for anything it holds).
+    """
+    _asked.clear()
+    _remove(marker)
+
+
+def _note_loop(keys: set[tuple[str, str | None]]) -> None:
+    """
+    Remember that `keys` got the loop note: every marker this process
+    writes holds them, and the one it already wrote (a restart it asked
+    for earlier in this session, e.g. earlier in this cell) gets them now.
+    """
+    _looped.update(keys)
+    if _asked:
+        with contextlib.suppress(OSError):
+            _save_marker(set())
 
 
 def _restart_note(error: ImportedPackageConflictError) -> str | None:
@@ -444,10 +521,12 @@ def _restart_note(error: ImportedPackageConflictError) -> str | None:
         return _manual_note(ide, dists)
     # a marker can also be in a Project activated after `import davos`
     consume_restart_marker()
-    if keys <= _restarted_for:
+    if keys <= _restarted_for | _restarted_again:
         # until this cell ends: a later run (e.g. after the cell above is
-        # fixed) gets a restart request again
+        # fixed) gets a restart request again (unless the conflict got
+        # the loop note before the restart too)
         _forget_after_cell(keys)
+        _note_loop(keys)
         return _LOOP_NOTE
     if config.environment == "Colaboratory":
         implementations.prompt_restart_rerun_buttons(dists)
@@ -469,23 +548,26 @@ def _restart_note(error: ImportedPackageConflictError) -> str | None:
             except KeyboardInterrupt:
                 # the user stopped the wait, or a restart is coming: Jupyter
                 # interrupts the kernel before it asks it to shut down. The
-                # marker stays (a later read in this process drops it).
+                # marker stays for the next session (and a later conflict
+                # in this process adds to it: e.g. a cell that catches
+                # this error goes on to another conflict).
                 return _manual_note(None, dists)
             except Exception:
-                _remove(marker)
+                _withdraw_marker(marker)
                 raise
-            _remove(marker)
+            _withdraw_marker(marker)
             return _timeout_note(timeout, dists)
         # no marker, no loop guard: don't ask for a restart
         return _manual_note(None, dists)
     # The classic Notebook's "Restart Kernel and Rerun Cells" button (the
     # other front-ends show none) is a rerun davos asks for, so it gets
     # the same marker and loop guard: if the rerun cells recreate the
-    # conflict (code before the smuggle imports the package), the loop note follows
-    # and no second button. Without a Project (or a marker that can't be
-    # written) there is no loop guard: no button, as `auto_rerun` then
-    # asks for no restart. The marker stays until the next kernel session
-    # reads it (a later read in this process drops it).
+    # conflict (code before the smuggle imports the package), the loop
+    # note follows and no second button. Without a Project (or a marker
+    # that can't be written) there is no loop guard: no button, as
+    # `auto_rerun` then asks for no restart. The marker stays until the
+    # next kernel session reads it (a later conflict in this process
+    # adds to it).
     no_button = "displays no restart button in the classic Notebook"
     if config.project is not None and _write_marker(keys, no_button) is not None:
         implementations.prompt_restart_rerun_buttons(dists)
@@ -500,8 +582,9 @@ def handle_conflict(error: ImportedPackageConflictError) -> None:
     In order: plain Python, or a conflicting package imported before
     davos -> nothing. VS Code / PyCharm -> a note on restarting by hand.
     The same conflicts again after a restart davos asked for -> a note
-    that restarting didn't resolve them (for the rest of that cell too).
-    Colab -> Colab's restart button and a note. An IPython shell without a
+    that restarting didn't resolve them (for the rest of that cell too;
+    for the rest of the session if they got that note before the
+    restart too). Colab -> Colab's restart button and a note. An IPython shell without a
     kernel -> nothing (the message keeps its own restart advice). Jupyter
     with `auto_rerun` and a Project -> write the restart marker, ask the
     notebook to restart the kernel and rerun the cells, wait up to

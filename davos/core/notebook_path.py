@@ -59,16 +59,17 @@ lookup is bounded by `LOOKUP_BUDGET` seconds. The result (or the
 failure, including an unexpected error, which is reported as a failure
 to find the notebook) is cached for the rest of the session. A server's
 token is only sent to the URL in that server's own runtime-dir file,
-never through a proxy or a redirect, and only if the file's pid is a
-running process of this user's that (on Linux and macOS) isn't a zombie
-and started at most `_START_SLACK` seconds after the file was written
-(on Linux, a later start is accepted only for the kernel's parent when
-it listens on the file's port; see `running_servers()`). These checks
-can't tell apart a file whose pid was reused within `_START_SLACK`
-seconds of its writing, or a file written on another machine that shares
-this home folder, whose pid names an older process here; on Windows none
-of them is made. The token never appears in a repr, a warning or an
-exception message (which name server URLs only).
+never through a proxy or a redirect, and only if the file has a pid
+(as `jupyter server list` requires) that is a running process of this
+user's that (on Linux and macOS) isn't a zombie and started at most
+`_START_SLACK` seconds after the file was written (on Linux, a later
+start is accepted only for the kernel's parent when it listens on the
+file's port; see `running_servers()`). These checks can't tell apart a
+file whose pid was reused within `_START_SLACK` seconds of its writing,
+or a file written on another machine that shares this home folder,
+whose pid names an older process here; on Windows none of them is made.
+The token never appears in a repr, a warning or an exception message
+(which name server URLs only).
 """
 
 
@@ -352,7 +353,10 @@ def _read_server_file(path, stale=None):
     `'other-user'` (the pid is another user's process; on Linux with
     `/proc` mounted `hidepid`, one this user can't see either) or
     `'not-writer'` (a process that has exited but isn't reaped yet, or
-    one that started after the file was written: the pid was reused).
+    one that started after the file was written: the pid was reused). A
+    file with a token and no pid (none, or `null`) is skipped too, as
+    `jupyter server list` skips it: no process shows that its server is
+    running; it is counted as `'no-pid'`.
     """
     try:
         with open(path, encoding='utf-8') as f:
@@ -370,6 +374,12 @@ def _read_server_file(path, stale=None):
     if not isinstance(token, str) or not _usable_root_dir(root_dir):
         return None
     pid = info.get('pid')
+    if pid is None and token:
+        # nothing to check the token's server against (a leftover or
+        # hand-made file): never send the token
+        if stale is not None:
+            stale.append('no-pid')
+        return None
     if pid is not None:
         if not isinstance(pid, int) or isinstance(pid, bool) or not 0 < pid <= _MAX_PID:
             # malformed: no process can have this pid
@@ -461,12 +471,13 @@ def running_servers(runtime_dir=None):
     UNIX socket and servers whose process no longer exists are skipped.
     So is a file with a token whose pid is another user's process, or
     (on Linux and macOS) a process that has exited but isn't reaped yet
-    or that started more than
-    `_START_SLACK` seconds after the file was written (on Linux, unless
-    it is the kernel's parent and listens on the file's port: see
-    `_same_process`): its server is gone and the pid is another
-    process's, so whatever listens on its port now must not get the
-    token. Nothing is deleted and no subprocess is run.
+    or that started more than `_START_SLACK` seconds after the file was
+    written (on Linux, unless it is the kernel's parent and listens on
+    the file's port: see `_same_process`): its server is gone and the
+    pid is another process's, so whatever listens on its port now must
+    not get the token. A file with a token and no pid is skipped as
+    well (`jupyter server list` skips it too): nothing shows that its
+    server is running. Nothing is deleted and no subprocess is run.
 
     Parameters
     ----------
@@ -793,26 +804,39 @@ _STALE_REASONS = {
 
 
 def _stale_note(stale):
-    """The part of the lookup's message that counts the `stale` files skipped, by reason."""
+    """
+    The part of the lookup's message that counts the `stale` files
+    skipped, by reason (`'no-pid'`: a file with a token and no pid).
+    """
+    notes = []
     counts = {reason: stale.count(reason) for reason in _STALE_REASONS if reason in stale}
     if len(counts) == 1:
         ((reason, count),) = counts.items()
         one, several = _STALE_REASONS[reason]
         if count == 1:
-            return f"skipped 1 server file as stale: its {one}"
-        return f"skipped {count} server files as stale: their {several}"
-    parts = ', '.join(
-        f"{count} whose {_STALE_REASONS[reason][count != 1]}" for reason, count in counts.items()
-    )
-    return f"skipped {len(stale)} server files as stale: {parts}"
+            notes.append(f"skipped 1 server file as stale: its {one}")
+        else:
+            notes.append(f"skipped {count} server files as stale: their {several}")
+    elif counts:
+        parts = ', '.join(
+            f"{count} whose {_STALE_REASONS[reason][count != 1]}"
+            for reason, count in counts.items()
+        )
+        notes.append(f"skipped {sum(counts.values())} server files as stale: {parts}")
+    no_pid = stale.count('no-pid')
+    if no_pid == 1:
+        notes.append("skipped 1 server file that has a token but no pid")
+    elif no_pid:
+        notes.append(f"skipped {no_pid} server files that have a token but no pid")
+    return '; '.join(notes)
 
 
 def _servers_tried(runtime_dir, servers, asked, kernel_id, stale=()):
     """
     What asking `servers` (of which `asked`) in `runtime_dir` for `kernel_id` found: nothing.
 
-    `stale` holds the reason each server file skipped as stale was
-    skipped for (see `_read_server_file`).
+    `stale` holds the reason each server file with a token was skipped
+    for (see `_read_server_file`).
     """
     where = 'no Jupyter runtime directory' if runtime_dir is None else str(runtime_dir)
     skipped = _stale_note(list(stale)) if stale else ''

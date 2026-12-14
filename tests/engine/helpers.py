@@ -25,7 +25,7 @@ from typing import Any, Literal, NoReturn
 
 import pytest
 from jupyter_client import BlockingKernelClient
-from jupyter_client.manager import start_new_kernel
+from jupyter_client.manager import KernelManager, start_new_kernel
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -143,6 +143,136 @@ def _started_kernel(kernel_name: str, env: Mapping[str, str], cwd: Path | None =
                 manager.shutdown_kernel(now=True)
     finally:
         stderr.close()
+
+
+class Kernel:
+    """
+    A real kernel that a test runs cells in step by step, and restarts or
+    interrupts like a front-end. Also a context manager (shut down on exit).
+
+    Started with `cache_ports=False`: jupyter_client then picks the ports
+    when it writes the connection file, so `restart` can ask for fresh
+    ones (with its port cache, `newports=True` keeps the old ports).
+    """
+
+    def __init__(self, env: Mapping[str, str], kernel_name: str = "python3") -> None:
+        # the kernel's own log goes to a file (restarts keep it), attached to errors
+        self.stderr = KernelStderr()
+        self.manager = KernelManager(kernel_name=kernel_name, cache_ports=False)
+        try:
+            with self.stderr.attached():
+                self.manager.start_kernel(env=dict(env), stderr=self.stderr.file)
+                self.client = self._connect(timeout=60)
+        except BaseException:
+            if self.manager.has_kernel:
+                self.manager.shutdown_kernel(now=True)
+            self.stderr.close()
+            raise
+        kernel_id = Path(self.manager.connection_file).stem.removeprefix("kernel-")
+        # davos's restart marker for this kernel (the id survives a restart)
+        self.marker_name = f".davos-restart-{kernel_id}.json"
+
+    def __enter__(self) -> Kernel:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        try:
+            self.client.stop_channels()
+            self.manager.shutdown_kernel(now=True)
+        finally:
+            self.stderr.close()
+
+    def _connect(self, timeout: float) -> BlockingKernelClient:
+        """A client of the kernel, once it has answered kernel_info."""
+        client = self.manager.client()
+        client.start_channels()
+        try:
+            client.wait_for_ready(timeout=timeout)
+        except BaseException:
+            client.stop_channels()
+            raise
+        return client
+
+    def run(self, cells: Sequence[str], timeout: float = 300) -> str:
+        with self.stderr.attached():
+            return _run_cells(self.client, cells, timeout)
+
+    def start(self, cell: str) -> str:
+        """Start running `cell`; its message id."""
+        return self.client.execute(cell)
+
+    def read(self, msg_id: str, until: str | None = None, timeout: float = 300) -> str:
+        """The stdout of `msg_id` until it contains `until` (or, without `until`, until the cell ends)."""
+        with self.stderr.attached():
+            return self._read(msg_id, until, timeout)
+
+    def _read(self, msg_id: str, until: str | None, timeout: float) -> str:
+        out: list[str] = []
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                msg = self.client.get_iopub_msg(timeout=max(0.1, deadline - time.monotonic()))
+            except queue.Empty as e:
+                raise AssertionError(f"timed out; stdout so far: {''.join(out)!r}") from e
+            if msg["parent_header"].get("msg_id") != msg_id:
+                continue
+            kind, content = msg["msg_type"], msg["content"]
+            if kind == "stream" and content["name"] == "stdout":
+                out.append(content["text"])
+                if until is not None and until in "".join(out):
+                    return "".join(out)
+            elif kind == "error":
+                raise AssertionError("\n".join(content["traceback"]))
+            elif kind == "status" and content["execution_state"] == "idle":
+                if until is not None:
+                    raise AssertionError(f"the cell ended before printing {until!r}: {''.join(out)!r}")
+                return "".join(out)
+
+    def restart(self, now: bool = False) -> None:
+        """
+        Restart the kernel the way Jupyter's Restart does (a shutdown
+        request, same kernel id; `now=True`: killed, as Colab's restart
+        button does it), on fresh ports; return once a new client receives
+        the new kernel's IOPub messages.
+
+        Fresh ports: jupyter_client starts the new kernel even when the old
+        one is still there 5 s after its SIGKILL ("Wait for final
+        termination of kernel timed out - continuing..."), and on the old
+        ports the new kernel then can't bind (EADDRINUSE). The old client is
+        connected to the old ports, so a new one is made.
+        """
+        with self.stderr.attached():
+            self.client.stop_channels()
+            self.manager.restart_kernel(now=now, newports=True)
+            self.client = self._connect(timeout=120)
+            self._wait_for_iopub(timeout=120)
+
+    def _wait_for_iopub(self, timeout: float) -> None:
+        """
+        `wait_for_ready` takes any IOPub message as proof that IOPub is
+        connected; send kernel_info requests until IOPub carries the status
+        of one: then it is connected to the new kernel, as a front-end makes
+        sure of. (Before `restart` made a new client, a message the old
+        kernel published as it shut down could be that proof, and a fast
+        cell's output was then lost, seen on Linux CI after a second
+        restart; with a new client nothing of the old kernel is queued, so
+        this is a second check.)
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            msg_id = self.client.kernel_info()
+            probe_end = min(deadline, time.monotonic() + 1)
+            while (left := probe_end - time.monotonic()) > 0:
+                try:
+                    msg = self.client.get_iopub_msg(timeout=left)
+                except queue.Empty:
+                    break
+                if msg["msg_type"] == "status" and msg["parent_header"].get("msg_id") == msg_id:
+                    return
+        raise RuntimeError(f"IOPub carried no message of the restarted kernel within {timeout} s")
 
 
 def run_in_kernel(

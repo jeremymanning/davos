@@ -13,6 +13,8 @@ _Environment = Literal['Colaboratory', 'IPython>=7.0', 'Python']
 _DC = TypeVar('_DC', bound=DavosConfig)
 _IpythonShell = InteractiveShell | Shell
 
+_MAX_RESTART_TIMEOUT: int
+
 class _IpyShowSyntaxErrorPre7(Protocol):
     def __call__(self, filename: str | None = ...) -> None: ...
 

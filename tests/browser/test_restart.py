@@ -43,6 +43,7 @@ from .conftest import (
     wait_for,
     wait_idle,
     wait_kernel_reaches_page,
+    ws_frames,
 )
 
 c0 = "import os, davos\ndavos.auto_rerun = True\nprint('PID', os.getpid())"
@@ -383,6 +384,98 @@ def test_rerun_that_recreates_conflict_does_not_loop(notebook_page, tmp_path):  
     assert cell_outputs(page)[0] != pid1
     assert_no_dialog(page, 15)
     assert "C2 RAN" not in cell_outputs(page)[3]
+
+
+CATCH_BOTH = (
+    "try:\n"
+    "    smuggle termcolor  # pip: termcolor==2.3.0\n"
+    "except Exception as e:\n"
+    "    print('TERMCOLOR:', (getattr(e, '__notes__', None) or [str(e)])[-1])\n"
+    "try:\n"
+    "    smuggle tabulate  # pip: tabulate==0.8.10\n"
+    "except Exception as e:\n"
+    "    print('TABULATE:', (getattr(e, '__notes__', None) or [str(e)])[-1])"
+)
+LOOP_START = "Restarting the kernel did not resolve this conflict"
+
+
+@pytest.mark.parametrize("app", ["nbclassic", "lab", "notebook"])
+def test_caught_conflicts_restart_once_and_the_rerun_keeps_its_output(notebook_page, tmp_path, app):
+    """Review 12, I1, and flake investigation F2, with `auto_rerun` and a real restart of a busy kernel.
+
+    A cell above imports termcolor and tabulate (both shipped on PYTHONPATH); the next cell catches the error
+    around `smuggle termcolor` (2.3.0) and around `smuggle tabulate` (0.8.10). davos asks for a restart at the
+    first conflict; the restart interrupts the cell, which catches the error and goes on to the second conflict,
+    which waits too: the kernel is shut down while busy, as a real auto_rerun restart always finds it.
+
+    I1: one restart, then the rerun gives the loop note for both conflicts, and no second restart or dialog
+    follows (before the fix the classic Notebook restarted the kernel every few seconds, without end).
+
+    F2: the page queues the rerun cells only once its IOPub connection to the new kernel is up. Jupyter Server
+    skips its own IOPub check when it still thinks the kernel is busy, and the classic Notebook's restart
+    callback (which davos's restart JavaScript used to run the cells from) is called before the new kernel runs,
+    so the first rerun cell's early output could be lost. Checked from the page's websocket frames: after the
+    restart, no execute_request is sent before the page has received an IOPub message of the new kernel (a
+    session other than the old kernel's). JupyterLab and Notebook 7 run the cells with their own
+    `restart-and-run-to-selected` command, which holds execute requests during a restart until their kernel_info
+    request is done (its IOPub idle reached the page) or 3 s have passed: there the check is that no
+    execute_request is sent before the new kernel's kernel_info_reply."""
+    uv = shutil.which("uv")
+    if uv is None:
+        require_or_skip("uv", "the parent copies are installed with `uv pip install --target`")
+    parent = tmp_path / "parent"
+    subprocess.run([uv, "pip", "install", "--quiet", "--target", str(parent), "termcolor==2.4.0", "tabulate==0.9.0"],
+                   check=True, capture_output=True, text=True)
+    pythonpath = os.pathsep.join(p for p in (str(parent), os.environ.get("PYTHONPATH", "")) if p)
+    cells = [c0, "import termcolor, tabulate\nprint('IMPORTED', termcolor.__file__)", CATCH_BOTH, c2]
+    page = notebook_page(app, cells, env={"PYTHONPATH": pythonpath})
+    run_cell(page, 0)
+    pid1 = wait_output(page, 0, "PID ")
+    run_cell(page, 1)
+    wait_output(page, 1, str(parent))
+    old_sessions = {f[3] for f in ws_frames(page) if f[0] == "received" and f[1] == "iopub"}
+    assert old_sessions, ws_frames(page)
+    start = len(ws_frames(page))
+    run_cell(page, 2, wait=False)
+    if app != "nbclassic":
+        assert "nb.ipynb" in accept_restart_dialog(page, timeout=60)
+
+    def both_loop_notes() -> bool:
+        out = cell_outputs(page)[2]
+        return f"TERMCOLOR: {LOOP_START}" in out and f"TABULATE: {LOOP_START}" in out
+
+    wait_for(both_loop_notes, 180, message=lambda: f"{prompts(page)} {cell_outputs(page)}\n{page_log(page)}")
+    outs = cell_outputs(page)
+    # F2: the first rerun cell's output (printed as soon as the new kernel runs it) reached the page
+    assert outs[0].startswith("PID ") and outs[0] != pid1, (pid1, outs)
+    assert "C2 RAN" not in outs[3], outs
+    # I1: no second restart, no second dialog
+    assert_no_dialog(page, 15)
+    kid = kernel_id(page)
+    assert restart_requests(page) == [f"POST /api/kernels/{kid}/restart 200"], page_log(page)
+    assert cell_outputs(page)[0] == outs[0], cell_outputs(page)
+    # F2, from the frames: the rerun's first execute_request is the second one sent since the smuggles' cell was
+    # started (the first ran that cell)
+    frames = ws_frames(page)[start:]
+    sent = [i for i, f in enumerate(frames) if f[0] == "sent" and f[2] == "execute_request"]
+    assert len(sent) >= 2, frames
+    new_kernel = [i for i, f in enumerate(frames) if f[0] == "received" and f[3] not in old_sessions]
+    if app == "nbclassic":
+        # davos's JavaScript queues the cells once the IOPub status of its kernel_info request has arrived
+        new_kernel_iopub = [i for i in new_kernel if frames[i][1] == "iopub"]
+        assert new_kernel_iopub and new_kernel_iopub[0] < sent[1], (
+            f"the rerun's first execute_request (frame {sent[1]}) was sent before any IOPub message of the new "
+            f"kernel reached the page (first at {new_kernel_iopub[:1]}): {frames}"
+        )
+    else:
+        # JupyterLab / Notebook 7 (@jupyterlab/services KernelConnection) hold every message but kernel_info during
+        # a restart: they send the cells once their kernel_info request is done (its reply and its IOPub idle),
+        # or 3 s after it was sent (DEFAULT_KERNEL_INFO_TIMEOUT) if the idle is lost; never before the reply
+        info_reply = [i for i in new_kernel if frames[i][1] == "shell" and frames[i][2] == "kernel_info_reply"]
+        assert info_reply and info_reply[0] < sent[1], (
+            f"the rerun's first execute_request (frame {sent[1]}) was sent before the new kernel's "
+            f"kernel_info_reply (first at {info_reply[:1]}): {frames}"
+        )
 
 
 def test_conflict_without_auto_rerun_keeps_kernel(notebook_page):
