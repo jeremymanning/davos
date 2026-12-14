@@ -604,15 +604,20 @@ def test_session_without_file_name_falls_back_to_server_lookup(tmp_path):  # Tas
     assert project == str(nb.resolve())
 
 
-def test_console_session_uses_fallback_project_with_one_info_line(tmp_path):  # Task 7, review M6 + rereview
+@pytest.mark.parametrize("name", ["Console 1", "gone.py"])
+def test_console_session_uses_fallback_project_with_one_info_line(tmp_path, name):  # Task 7, review M6 + rereview
     """A JupyterLab console's kernel: jupyter_server sets JPY_SESSION_NAME to "<cwd>/Console 1", which names no
     notebook. `import davos` uses the shared fallback Project, with no warning and one plain info line; the
     notebook lookup says the session is not a notebook. A script run from that console inherits the variable:
-    its Project is the script's, with no info line."""
+    its Project is the script's, with no info line.
+
+    "gone.py" (Z2): a console whose name has a file suffix but names no file. That could be a text notebook
+    renamed since its kernel started, so the servers are asked first; the server's session is a console's (type
+    "console", no such file), so it is no notebook either."""
     _require_servers()
     (tmp_path / "root").mkdir(parents=True)
     with start_jupyter_server("server", tmp_path / "root", env=_env(tmp_path)) as s:
-        body = {"path": "console-1-abc", "name": "Console 1", "type": "console", "kernel": {"name": "python3"}}
+        body = {"path": "console-1-abc", "name": name, "type": "console", "kernel": {"name": "python3"}}
         kid = str(_api(s, "POST", "api/sessions", body, timeout=120)["kernel"]["id"])
         out = run_in_session_kernel(
             s,
@@ -646,7 +651,7 @@ def test_console_session_uses_fallback_project_with_one_info_line(tmp_path):  # 
     script_line = [line for line in sub_lines if line.startswith("SCRIPT ")]
     assert len(script_line) == 1, sub_lines
     jpy_sub, script_project = script_line[0][len("SCRIPT "):].split(" | ")
-    assert jpy_sub.endswith(os.sep + "Console 1"), sub_lines  # inherited
+    assert jpy_sub.endswith(os.sep + name), sub_lines  # inherited
     assert script_project == str(script.resolve()), sub_lines
     assert not [line for line in sub_lines if line.startswith("davos: ")], sub_lines
     assert not [line for line in sub_lines if "Warning" in line], sub_lines
@@ -654,7 +659,7 @@ def test_console_session_uses_fallback_project_with_one_info_line(tmp_path):  # 
     (result,) = [line for line in lines if line.startswith('["')]
     jpy, project, warned, found = json.loads(result)
     assert not [line for line in lines if "Warning" in line], lines
-    assert jpy.endswith(os.sep + "Console 1"), jpy
+    assert jpy.endswith(os.sep + name), jpy
     assert project == "davos-fallback"
     assert warned == []
     info = [line for line in lines if line.startswith("davos: ")]
@@ -732,6 +737,38 @@ def test_notebook_renamed_before_import_davos(tmp_path, another_untitled):
         assert _fallback_warnings(other) == [], other
 
 
+@pytest.mark.parametrize("another_untitled", [False, True], ids=["renamed", "renamed-then-new-untitled"])
+def test_text_notebook_renamed_before_import_davos(tmp_path, another_untitled):
+    """Z2: a text notebook (a `.py` file opened as a notebook, as Jupytext does: a session of type "notebook" whose
+    path is the `.py` file) is renamed from `untitled.py` to `model.py` before `import davos`. JPY_SESSION_NAME still
+    names `untitled.py`, which no longer exists; that is no console, so the servers are asked, and their session (type
+    "notebook", an existing file) names `model.py`. With `another_untitled`, a new `untitled.py` with its own kernel
+    exists again before that import: each notebook gets its own Project."""
+    _require_servers()
+    root = tmp_path / "root"
+    root.mkdir()
+    other = None
+    with start_jupyter_server("lab", root, env=_env(tmp_path)) as s:
+        assert _api(s, "POST", "api/contents", {"type": "file", "ext": ".py"})["path"] == "untitled.py"
+        kid = open_session(s, "untitled.py")
+        sid = _session_id(s, kid)
+        _api(s, "PATCH", "api/contents/untitled.py", {"path": "model.py"})
+        _api(s, "PATCH", f"api/sessions/{sid}", {"path": "model.py"})
+        _api(s, "PATCH", f"api/sessions/{sid}", {"name": "model.py"})
+        assert [(x["path"], x["type"]) for x in _api(s, "GET", "api/sessions")] == [("model.py", "notebook")]
+        if another_untitled:
+            assert _api(s, "POST", "api/contents", {"type": "file", "ext": ".py"})["path"] == "untitled.py"
+            other = _last_json(run_in_session_kernel(s, open_session(s, "untitled.py"), IMPORT_CELL))
+        res = _last_json(run_in_session_kernel(s, kid, IMPORT_CELL))
+    assert Path(str(res["jpy"])).name == "untitled.py", res  # the rename doesn't change it
+    assert res["project"] == str((root / "model.py").resolve()), res
+    assert _fallback_warnings(res) == [], res
+    if another_untitled:
+        assert other is not None
+        assert other["project"] == str((root / "untitled.py").resolve()), other
+        assert _fallback_warnings(other) == [], other
+
+
 def test_vscode_notebook_on_a_jupyter_server(tmp_path):
     """X1: VS Code's Jupyter extension, with a kernel from a Jupyter server, opens the session with a made-up path
     and name (vscode-jupyter jupyterKernelSessionFactory.ts: `<name>-jvsc-<uuid><uuid>.ipynb`, `<name>-<uuid>.ipynb`),
@@ -802,6 +839,69 @@ def test_kernels_own_server_is_asked_first(tmp_path, owner):
     assert res["project"] == str(nb.resolve()), res
     assert _fallback_warnings(res) == [], res
     assert float(str(res["import_s"])) < LOOKUP_TIMEOUT, res
+
+
+# Kernel code: import davos as a user's first cell does, then forget JPY_SESSION_NAME and look the notebook up again
+# (so only the servers can name it), recording the import's warnings and the lookup's result or failure.
+IMPORT_THEN_LOOKUP_CELL = """\
+import json, os, warnings
+with warnings.catch_warnings(record=True) as _rec:
+    warnings.simplefilter('always')
+    import davos
+from davos.core.notebook_path import get_notebook_path
+os.environ.pop('JPY_SESSION_NAME', None)
+try:
+    _found = get_notebook_path(refresh=True)
+except Exception as e:
+    _found = type(e).__name__ + ': ' + str(e)
+print(json.dumps({'project': davos.config.project.name, 'warnings': [str(w.message) for w in _rec], 'found': _found}))
+"""
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="the start-time check runs on Linux and macOS only")
+def test_kernels_own_server_whose_file_predates_its_process(tmp_path):
+    """Z1: on Linux a process's start time is computed from the boot time, which moves when the wall clock is stepped
+    (a Linux VM resumed after a pause, a board that sets its clock after boot); the server file's mtime doesn't. After
+    a forward step of 10 minutes, the kernel's own running server looks as if it started 600 s after it wrote its
+    file. Simulated here by setting the file's mtime back 600 s, after a notebook was renamed (so JPY_SESSION_NAME is
+    stale and only the server knows the notebook).
+
+    Linux: the kernel's parent is exempt from the start-time comparison (it is alive by definition), so the server is
+    asked and the notebook gets its new name's Project. macOS: the start time is recorded when the process starts and
+    doesn't move with the clock, so such a file can only be one that outlived another process with that pid: it is
+    skipped, as for any server, and the lookup's message says a file was skipped as stale, not "none running"."""
+    _require_servers()
+    root = tmp_path / "root"
+    root.mkdir()
+    with start_jupyter_server("lab", root, env=_env(tmp_path)) as s:
+        assert _api(s, "POST", "api/contents", {"type": "notebook"})["path"] == "Untitled.ipynb"
+        kid = open_session(s, "Untitled.ipynb")
+        sid = _session_id(s, kid)
+        _api(s, "PATCH", "api/contents/Untitled.ipynb", {"path": "analysis.ipynb"})
+        _api(s, "PATCH", f"api/sessions/{sid}", {"path": "analysis.ipynb"})
+        _api(s, "PATCH", f"api/sessions/{sid}", {"name": "analysis.ipynb"})
+        # the premise: a server-started kernel's parent is the server
+        assert int(run_in_session_kernel(s, kid, "import os\nprint(os.getppid())").strip()) == s.pid
+        info = s.runtime_dir / f"jpserver-{s.pid}.json"
+        back = time.time() - 600
+        os.utime(info, (back, back))
+        res = _last_json(run_in_session_kernel(s, kid, IMPORT_THEN_LOOKUP_CELL))
+    nb = str((root / "analysis.ipynb").resolve())
+    if sys.platform == "linux":
+        assert res["project"] == nb, res
+        assert _fallback_warnings(res) == [], res
+        assert res["found"] == nb, res
+    else:
+        assert res["project"] == "davos-fallback", res
+        assert _fallback_warnings(res) == [
+            f"The file for the default project {str((root / 'Untitled.ipynb').resolve())!r} does not exist. "
+            "Falling back to generic default project"
+        ], res
+        found = str(res["found"])
+        assert found.startswith("ProjectNotebookNotFoundError: "), res
+        assert "(none running)" not in found, res
+        assert (f"Jupyter servers in {s.runtime_dir} (none asked; skipped 1 server file as stale: its pid is not the "
+                "process that wrote it)") in found, res
 
 
 class _RecordingServer:
@@ -893,3 +993,40 @@ def test_token_is_never_sent_for_a_stale_server_file(tmp_path):
     assert listener.requests == [("/live/api/sessions", f"token {tokens['live']}")], listener.requests
     assert [s.token for s in listed] == [tokens["live"]]
     assert res["project"] == "davos-fallback", res
+    # the lookup's message counts the two files skipped as stale (Z1); the gone pid's file is no running server
+    failed = [str(w) for w in res["warnings"] if FAILED in str(w)]
+    assert len(failed) == 1, res
+    assert "skipped 2 server files as stale: their pids are not the processes that wrote them)" in failed[0], res
+
+
+@pytest.mark.skipif(os.name == "nt", reason="os.kill(pid, 0) is POSIX-only (Windows support is a later milestone)")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: -1)() == 0,
+                    reason="run as root, os.kill(1, 0) succeeds: pid 1 is then this user's process, not another user's")
+def test_token_is_never_sent_for_another_users_process(tmp_path):
+    """Z4: a server writes its file into this user's runtime dir, so it runs as this user. A file whose pid belongs to
+    another user's process (`os.kill(pid, 0)` raises PermissionError) outlived its server, e.g. after a reboot that
+    kept the runtime dir; on Linux with /proc mounted `hidepid`, that process's start can't even be read, so the
+    start-time check can't tell. A file written just now with pid 1 (init or launchd, root's) points at a real
+    HTTP listener that records every request: none may arrive, and the lookup's message counts the skipped file."""
+    with pytest.raises(PermissionError):
+        os.kill(1, 0)  # the premise: pid 1 is another user's process
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    listener = _RecordingServer()
+    try:
+        _write_server_file(runtime / "jpserver-1.json", url=listener.url, token=secrets.token_hex(16),
+                           root_dir=str(tmp_path), pid=1)
+        listed = running_servers(runtime)
+        env = {k: v for k, v in os.environ.items() if k != "JPY_SESSION_NAME"}
+        env |= {"DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_RUNTIME_DIR": str(runtime)}
+        res = json.loads(run_in_kernel(LOOKUP_CELL.replace("_path = get_notebook_path(refresh=True)", "_path = None"),
+                                       env))
+    finally:
+        listener.close()
+    assert listener.requests == [], listener.requests
+    assert listed == []
+    assert res["project"] == "davos-fallback", res
+    failed = [str(w) for w in res["warnings"] if FAILED in str(w)]
+    assert len(failed) == 1, res
+    assert (f"Jupyter servers in {runtime} (none asked; skipped 1 server file as stale: its pid is not the process "
+            "that wrote it)") in failed[0], res

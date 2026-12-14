@@ -1797,6 +1797,25 @@ def _filepath_to_safename(filepath):
     return filepath.replace(PATHSEP, PATHSEP_REPLACEMENT).replace('.ipynb', '')
 
 
+class _FoundPath(str):
+    """
+    A file path davos found, not one a user typed.
+
+    The current notebook's path (from the notebook lookup) or script's
+    path (from `__main__.__file__`): `_get_project_name_type` expands
+    neither `$NAME` nor `~` in it, since they are part of the file's
+    real name (`we ird$HOME.ipynb`). Names a user types are expanded.
+    """
+    __slots__ = ()
+
+
+def _expanded(project_name, found):
+    """`project_name` as a path, `$NAME` and `~` expanded unless `found` (see `_FoundPath`)."""
+    if found:
+        return Path(project_name)
+    return Path(expandvars(project_name)).expanduser()
+
+
 def _get_project_name_type(project_name):
     """
     Normalize the project name and determine the project type.
@@ -1829,7 +1848,9 @@ def _get_project_name_type(project_name):
         will be `AbstractProject`. Otherwise, it will be
         `ConcreteProject`.
     """
-    if isinstance(project_name, Path):
+    # a path davos found (the notebook's or script's), not one to expand
+    found = isinstance(project_name, _FoundPath)
+    if isinstance(project_name, (Path, _FoundPath)):
         # if user passed a pathlib.Path, convert it to a str so it can
         # be properly expanded, substituted, resolved, etc. below
         project_name = str(project_name)
@@ -1874,7 +1895,7 @@ def _get_project_name_type(project_name):
         # strictly have to exist at this point (and will be an
         # `AbstractProject`, if not), but must at least point to what
         # could eventually be a notebook
-        nb_path = Path(expandvars(project_name)).expanduser().resolve()
+        nb_path = _expanded(project_name, found).resolve()
         if nb_path.name == '.ipynb':
             raise DavosProjectError(
                 f"Invalid project name: {project_name!r}. A project name "
@@ -1901,7 +1922,7 @@ def _get_project_name_type(project_name):
         # `project_name` is a path to a script file (the default for a
         # script run as `python script.py`). As with notebooks, the file
         # doesn't have to exist, but then the project is abstract.
-        script_path = Path(expandvars(project_name)).expanduser().resolve()
+        script_path = _expanded(project_name, found).resolve()
         if script_path.name == '.py':
             raise DavosProjectError(
                 f"Invalid project name: {project_name!r}. A project name "
@@ -2036,10 +2057,11 @@ def _notebook_path_or_fallback():
     Returns
     -------
     str
-        The notebook's path or name, or `"davos-fallback"`.
+        The notebook's path or name (a `_FoundPath`), or
+        `"davos-fallback"`.
     """
     try:
-        return get_notebook_path()
+        return _FoundPath(get_notebook_path())
     except Exception as e:    # pylint: disable=broad-exception-caught
         if not _FALLBACK_WARNED:
             _FALLBACK_WARNED.append(True)
@@ -2070,7 +2092,7 @@ def default_project_name():
     if config._ipython_shell is None:
         script = getattr(sys.modules.get('__main__'), '__file__', None)
         if isinstance(script, str) and script.endswith('.py'):
-            return str(Path(script).resolve())
+            return _FoundPath(Path(script).resolve())
         return "python-shell"
     # a terminal shell's class lives in `IPython.terminal`, which is loaded
     # only when a terminal shell runs (a kernel never loads it, and

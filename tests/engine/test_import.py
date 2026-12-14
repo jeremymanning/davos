@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from .helpers import _run_cells, _started_kernel, run_in_kernel
+from .helpers import _run_cells, _started_kernel, make_notebook, run_in_kernel
 
 
 def test_import_without_ipython(plain_venv, run_script):
@@ -252,6 +252,38 @@ def test_kernel_import_never_raises_with_warnings_as_errors(tmp_path, notebook):
     assert lines[0] == str(ERROR_BUT_DEPRECATION), out
     assert "ok davos-fallback" in lines, out
     assert expected in out, out
+
+
+def test_found_path_with_a_dollar_sign_is_not_expanded(tmp_path):
+    """Z3: a notebook (and a script) whose path holds `$HOME`, in a folder whose name holds it too, exist. The path
+    davos finds for them is the file's real path, not one a user typed: `$HOME` in it is not expanded, so each gets
+    its own Project with no warning (before, `$HOME` was expanded, the file "did not exist", and davos fell back to
+    `davos-fallback`). A name a user types still has its variables expanded."""
+    folder = tmp_path / "dir$HOME"
+    nb = make_notebook(folder / "we ird$HOME.ipynb")
+    script = folder / "s$HOME.py"
+    script.write_text("import davos\nprint('script', davos.config.project.name)\n")
+    env = {k: v for k, v in os.environ.items() if k != "JPY_SESSION_NAME"} | {
+        "DAVOS_HOME": str(tmp_path / "h"),
+        "PYTHONWARNINGS": ",".join(ERROR_BUT_DEPRECATION),
+        # as jupyter_server sets it for the notebook's session
+        "JPY_SESSION_NAME": str(nb),
+    }
+    with _started_kernel("python3", env, folder) as (_, client):
+        out = _run_cells(client, [
+            "import davos\nprint('ok', davos.config.project.name)",
+            "from davos.core.project import _get_project_name_type\n"
+            "print('typed', _get_project_name_type('$HOME/typed.ipynb')[0])",
+        ], 120, include_stderr=True)
+    lines = out.splitlines()
+    assert f"ok {nb.resolve()}" in lines, out
+    assert f"typed {Path(os.path.expandvars('$HOME/typed.ipynb')).resolve()}" in lines, out
+    assert "Warning" not in out, out
+    r = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, cwd=folder,
+                       env={**os.environ, "DAVOS_HOME": str(tmp_path / "h")}, check=False)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == f"script {script.resolve()}", r.stdout + r.stderr
+    assert "Warning" not in r.stderr, r.stderr
 
 
 def test_activation_warning_at_import_keeps_its_origin(plain_venv, tmp_path):
