@@ -44,15 +44,19 @@ MARKER_GLOB = ".davos-restart*.json"
 
 
 def manual_note(ide: str | None = None, dist: str = "termcolor") -> str:
-    """The note for restarting by hand: run the smuggle first (10b), not "run the cells again"."""
+    """The note for restarting by hand: run the smuggle first (10b), not "run the cells again"; before any code that
+    imports the package, which can be an earlier line of the smuggle's own cell (review 11, M1)."""
     where = f" (in {ide}: the notebook toolbar's Restart button)" if ide is not None else ""
-    return f"Restart the kernel{where}, then run this smuggle before any cell that imports {dist}."
+    return f"Restart the kernel{where}, then run this smuggle before any code that imports {dist}."
 
 
 MANUAL_NOTE = manual_note()
+# review 11, M1: the code that imports the old version again can be a cell above or an earlier line of the smuggle's
+# own cell
 LOOP_NOTE = (
-    "Restarting the kernel did not resolve this conflict: a cell above imports the old version again. "
-    "Change that cell, then restart the kernel and run the cells again."
+    "Restarting the kernel did not resolve this conflict: code that runs before this smuggle (in a cell above, or "
+    "earlier in this cell) imports the old version again. Change that code so this smuggle runs first, then restart "
+    "the kernel and run the cells again."
 )
 # what Jupyter's auto_restart_rerun prints just before it waits
 WAITING = "davos asked the notebook to restart the kernel and rerun the cells"
@@ -60,13 +64,28 @@ WAITING = "davos asked the notebook to restart the kernel and rerun the cells"
 
 def timeout_note(timeout: float, dist: str = "termcolor") -> str:
     """10c: the timeout note says to run the smuggle first; the menu item that reruns the cells does that only if no
-    cell above imports the package."""
+    code before the smuggle imports the package. Review 11, M3: the note is also given in the classic Notebook (and
+    the kernel can't tell which front-end it is in), whose Kernel menu has no such item, so the hint names the
+    front-ends that have it."""
     return (
         f"davos asked the notebook to restart the kernel and rerun the cells up to this one, but the kernel was "
         f"not restarted within {timeout:g} s (the restart was cancelled, or this front-end can't run davos's "
-        f"JavaScript). Restart it yourself, then run this smuggle before any cell that imports {dist} (Kernel > "
-        f"Restart Kernel and Run up to Selected Cell does that if no cell above imports {dist})."
+        f"JavaScript). Restart it yourself, then run this smuggle before any code that imports {dist} (in "
+        f"JupyterLab and Notebook 7, Kernel > Restart Kernel and Run up to Selected Cell does that if no code "
+        f"before this smuggle imports {dist})."
     )
+
+
+# review 11, M4: the unwritable-marker warning names what the failure changes on each path
+NO_MARKER_WARNING_START = "davos could not write its restart marker in its Project folder (PermissionError"
+NO_MARKER_AUTO_RERUN = (
+    "so it did not ask the notebook to restart the kernel, and it will not notice if a restart brings this "
+    "conflict back."
+)
+NO_MARKER_BUTTON = (
+    "so it displays no restart button in the classic Notebook, and it will not notice if a restart brings this "
+    "conflict back."
+)
 
 
 def ide_note(ide: str) -> str:
@@ -472,9 +491,8 @@ def test_unwritable_project_folder_gets_a_warning_and_no_restart_request(nb_env,
     assert res["elapsed"] < NO_WAIT, res
     assert res["notes"] == [MANUAL_NOTE], res
     assert len(res["warnings"]) == 1, res
-    assert res["warnings"][0].startswith("davos could not write its restart marker in its Project folder "
-                                         "(PermissionError"), res
-    assert res["warnings"][0].endswith("so it did not ask the notebook to restart the kernel."), res
+    assert res["warnings"][0].startswith(NO_MARKER_WARNING_START), res
+    assert res["warnings"][0].endswith(NO_MARKER_AUTO_RERUN), res
     assert markers(project_dir) == []
 
 
@@ -812,10 +830,49 @@ def test_button_needs_the_restart_marker(nb_env, kernels, project):
     assert not [js for js in shown if BUTTON_JS in js], shown
     assert markers(project_dir) == []
     if project == "unwritable-folder":
-        assert len(res["warnings"]) == 1 and res["warnings"][0].endswith(
-            "so it did not ask the notebook to restart the kernel."), res
+        assert len(res["warnings"]) == 1, res
+        assert res["warnings"][0].startswith(NO_MARKER_WARNING_START), res
+        assert res["warnings"][0].endswith(NO_MARKER_BUTTON), res
     else:
         assert res["warnings"] == [], res
+
+
+@pytest.mark.parametrize("auto_rerun", [False, True], ids=["without-auto_rerun", "auto_rerun"])
+def test_import_earlier_in_the_smuggles_cell_gets_a_true_loop_note(nb_env, kernels, tmp_path, auto_rerun):
+    """Review 11, M1: a common layout, the notebook's imports in one cell with a plain `import termcolor` before
+    `smuggle termcolor` (the environment ships termcolor 2.4.0; no cell above imports it). The first note says to run
+    the smuggle before any code that imports termcolor. After a restart (by hand or by the button without auto_rerun;
+    asked for by davos with it), the rerun recreates the conflict: the loop note names code that runs before the
+    smuggle, in the smuggle's own cell too, not only "a cell above". Followed, the loop note's advice (change the
+    cell so the smuggle runs first, restart, run the cells again) loads 2.3.0 from the Project."""
+    _parent_termcolor(nb_env, tmp_path)
+    setup = f"davos.auto_rerun = {auto_rerun}; davos.restart_timeout = 120"
+    cell = conflict_cell(before="import termcolor\n")
+    kernels.append(k := Kernel(nb_env))
+    project_dir = Path(k.run([first_cell(setup)]).splitlines()[-1])
+    if auto_rerun:
+        # davos asks for the restart and waits; the front-end restarts the kernel (done here as Jupyter does)
+        k.read(k.start(cell), until=WAITING)
+    else:
+        res = last_json(k.run([cell]))
+        assert res["elapsed"] < NO_WAIT, res
+        assert_restart_advice_once(res, MANUAL_NOTE)
+    assert markers(project_dir) == [k.marker_name]
+    k.restart()
+    # the rerun of the same cells: the cell's own `import termcolor` imports 2.4.0 again before the smuggle
+    res = last_json(k.run([first_cell(setup), cell]))
+    assert res["elapsed"] < NO_WAIT, res
+    assert_restart_advice_once(res, LOOP_NOTE)
+    assert markers(project_dir) == []
+    # follow the loop note: the smuggle now runs first in that cell; restart and run the cells again
+    k.restart()
+    k.run([first_cell(setup), "smuggle termcolor  # pip: termcolor==2.3.0\nimport termcolor"])
+    out = k.run(["import importlib.metadata, termcolor\n"
+                 "print(importlib.metadata.version('termcolor'), termcolor.__file__)"])
+    version, where = out.split()
+    assert version == "2.3.0", out
+    assert Path(where).is_relative_to(project_dir), (out, project_dir)
+    assert markers(project_dir) == []
 
 
 def test_startup_import_does_not_offer_restart(nb_env, tmp_path):

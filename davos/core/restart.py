@@ -5,9 +5,10 @@ What davos does when smuggling would change an imported package
 An imported package can't be replaced in a running interpreter, so the
 smuggle raises `ImportedPackageConflictError` (and installs nothing). In
 a notebook, restarting the kernel resolves the conflict if the smuggle
-then runs before the package is imported again (a cell above that
-imports it makes rerunning the cells in order fail the same way), unless
-the package was already imported when `import davos` finished (a restart
+then runs before the package is imported again (code that imports it
+before the smuggle, in a cell above or earlier in the smuggle's cell,
+makes rerunning the cells in order fail the same way), unless the
+package was already imported when `import davos` finished (a restart
 imports it again first). `handle_conflict` decides what can be done and
 adds a note to the error saying what happened or what to do:
 
@@ -31,28 +32,29 @@ adds a note to the error saying what happened or what to do:
   marker, no button.
 
 A note that says to restart by hand (or Colab's) says to run the smuggle
-before any cell that imports the package, not to run the cells again: a
-cell imported it after davos, and in the same order it would import the
+before any code that imports the package, not to run the cells again:
+code imported it after davos, and in the same order it would import the
 old version again before the smuggle.
 
 Loop guard: before asking for a restart (or offering the button), davos
-writes the conflicts it asks the restart for (distribution, new version) to a restart marker in
-the active Project's folder, one per kernel (`.davos-restart-<kernel
-id>.json`; a Jupyter restart keeps the kernel id), or `RESTART_MARKER`
-where there is no kernel id. The next kernel session reads (and deletes)
-it at `import davos`, and again at a conflict (for a Project activated
-after `import davos`). If the rerun cells recreate the same conflicts
-(e.g. a cell above imports the old version again), davos doesn't ask for
-another restart, and says so; a different change of the same package
-gets a restart as usual. A marker written by the reading process itself
-is no sign of a restart (e.g. the user stopped the wait), so it is
-dropped; a process is recognized by a random token, not its pid (a
+writes the conflicts it asks the restart for (distribution, new
+version) to a restart marker in the active Project's folder, one per
+kernel (`.davos-restart-<kernel id>.json`; a Jupyter restart keeps the
+kernel id), or `RESTART_MARKER` where there is no kernel id. The next
+kernel session reads (and deletes) it at `import davos`, and again at a
+conflict (for a Project activated after `import davos`). If the rerun
+cells recreate the same conflicts (e.g. a cell above, or an earlier line
+of the smuggle's cell, imports the old version again), davos doesn't
+ask for another restart, and says so; a different change of the same
+package gets a restart as usual. A marker written by the reading process
+itself is no sign of a restart (e.g. the user stopped the wait), so it
+is dropped; a process is recognized by a random token, not its pid (a
 restarted kernel can get the old pid, e.g. in a fresh container). The
 loop guard for a conflict ends with the cell that got the loop note
 (IPython's `post_run_cell`): the same conflict later in that cell (a
 retry after catching the error) gets the loop note again, and a later
-run of a cell gets a restart request again (e.g. once the cell above is
-fixed).
+run of a cell gets a restart request again (e.g. once the code before
+the smuggle is fixed).
 """
 
 from __future__ import annotations
@@ -94,9 +96,12 @@ _MARKER_GLOB: Final = ".davos-restart-*.json"
 _MARKER_MAX_AGE: Final = 24 * 60 * 60.0
 _KERNEL_ID_RE: Final = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
+# the code that imports the old version again can be a cell above or an
+# earlier line of the smuggle's own cell (or anything else that runs first)
 _LOOP_NOTE: Final = (
-    "Restarting the kernel did not resolve this conflict: a cell above imports the old "
-    "version again. Change that cell, then restart the kernel and run the cells again."
+    "Restarting the kernel did not resolve this conflict: code that runs before this smuggle "
+    "(in a cell above, or earlier in this cell) imports the old version again. Change that "
+    "code so this smuggle runs first, then restart the kernel and run the cells again."
 )
 # identifies this process in the markers it writes
 _PROCESS_TOKEN: Final = secrets.token_hex(16)
@@ -119,9 +124,10 @@ def _smuggle_first(dists: list[str]) -> str:
     (`restart_can_help`). Nothing was installed (the conflict is found
     before installing), so rerunning the cells in the same order would
     import the old version again before the smuggle: the note doesn't
-    say to run the cells again.
+    say to run the cells again. It says "code", not "cell": the import
+    can be an earlier line of the smuggle's own cell.
     """
-    return f"run this smuggle before any cell that imports {_names(dists)}."
+    return f"run this smuggle before any code that imports {_names(dists)}."
 
 
 def _names(dists: list[str]) -> str:
@@ -154,15 +160,19 @@ def _timeout_note(timeout: float, dists: list[str]) -> str:
 
     It says to restart by hand and run the smuggle first (see
     `_smuggle_first`); the menu item that reruns the cells does that
-    only if no cell above imports the package.
+    only if no code before the smuggle imports the package. The note is
+    given in any Jupyter front-end (also the classic Notebook, whose
+    Kernel menu has no such item, and the kernel can't tell them apart),
+    so it names the front-ends that have the menu item.
     """
     names = _names(dists)
     return (
         "davos asked the notebook to restart the kernel and rerun the cells up to this one, "
         f"but the kernel was not restarted within {timeout:g} s (the restart was cancelled, "
         "or this front-end can't run davos's JavaScript). Restart it yourself, then run this "
-        f"smuggle before any cell that imports {names} (Kernel > Restart Kernel and Run up to "
-        f"Selected Cell does that if no cell above imports {names})."
+        f"smuggle before any code that imports {names} (in JupyterLab and Notebook 7, Kernel > "
+        "Restart Kernel and Run up to Selected Cell does that if no code before this smuggle "
+        f"imports {names})."
     )
 
 
@@ -382,11 +392,13 @@ def _forget_pending_keys(result: object = None) -> None:  # pylint: disable=unus
             events.unregister("post_run_cell", _forget_pending_keys)
 
 
-def _write_marker(keys: set[tuple[str, str | None]]) -> Path | None:
+def _write_marker(keys: set[tuple[str, str | None]], effect: str) -> Path | None:
     """
     Write this kernel's restart marker for the conflicts `keys`; its
-    path, or `None` (with a warning) if it can't be written. A symbolic
-    link is never followed.
+    path, or `None` (with a warning) if it can't be written. `effect`:
+    what davos then doesn't do on the caller's path (the warning says
+    so; also that the loop guard is off). A symbolic link is never
+    followed.
     """
     path = _marker_path()
     if path is None:
@@ -409,7 +421,8 @@ def _write_marker(keys: set[tuple[str, str | None]]) -> Path | None:
     except OSError as e:
         warn_safely(
             f"davos could not write its restart marker in its Project folder "
-            f"({type(e).__name__}: {e}), so it did not ask the notebook to restart the kernel.",
+            f"({type(e).__name__}: {e}), so it {effect}, and it will not notice if a "
+            f"restart brings this conflict back.",
             RuntimeWarning,
             stacklevel=2,
         )
@@ -445,7 +458,7 @@ def _restart_note(error: ImportedPackageConflictError) -> str | None:
         # to run again, so no note: the message keeps its own advice
         return None
     if config.auto_rerun and config.project is not None:
-        marker = _write_marker(keys)
+        marker = _write_marker(keys, "did not ask the notebook to restart the kernel")
         if marker is not None:
             timeout = config.restart_timeout
             try:
@@ -468,12 +481,13 @@ def _restart_note(error: ImportedPackageConflictError) -> str | None:
     # The classic Notebook's "Restart Kernel and Rerun Cells" button (the
     # other front-ends show none) is a rerun davos asks for, so it gets
     # the same marker and loop guard: if the rerun cells recreate the
-    # conflict (a cell above imports the package), the loop note follows
+    # conflict (code before the smuggle imports the package), the loop note follows
     # and no second button. Without a Project (or a marker that can't be
     # written) there is no loop guard: no button, as `auto_rerun` then
     # asks for no restart. The marker stays until the next kernel session
     # reads it (a later read in this process drops it).
-    if config.project is not None and _write_marker(keys) is not None:
+    no_button = "displays no restart button in the classic Notebook"
+    if config.project is not None and _write_marker(keys, no_button) is not None:
         implementations.prompt_restart_rerun_buttons(dists)
     return _manual_note(None, dists)
 
@@ -494,9 +508,10 @@ def handle_conflict(error: ImportedPackageConflictError) -> None:
     `restart_timeout` seconds; if this returns, delete the marker and
     add a note. Otherwise -> with a Project, write the restart marker
     (the loop guard for the button's rerun) and display a restart button
-    (nothing waits for it); a note. When a note is added, the message's own restart advice is
-    dropped (`defer_restart_advice`), since the note gives it. Never raises:
-    if something fails, a warning names it and no note is added.
+    (nothing waits for it); a note. When a note is added, the message's
+    own restart advice is dropped (`defer_restart_advice`), since the
+    note gives it. Never raises: if something fails, a warning names it
+    and no note is added.
     """
     try:
         note = _restart_note(error)

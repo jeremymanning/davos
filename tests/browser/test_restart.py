@@ -313,7 +313,7 @@ def test_classic_button_restarts_and_reruns(notebook_page):
     # the cell ended right after showing the button: nothing waited for a click (a wait would
     # last restart_timeout, 30 s)
     assert time.monotonic() - t < 10
-    wait_for(lambda: "Restart the kernel, then run this smuggle before any cell that imports termcolor." in cell_outputs(page)[1], 30,
+    wait_for(lambda: "Restart the kernel, then run this smuggle before any code that imports termcolor." in cell_outputs(page)[1], 30,
              message=lambda: str(cell_outputs(page)))
     assert button.inner_text() == "Restart Kernel and Rerun Cells"
     button.click()
@@ -343,13 +343,16 @@ def test_classic_button_rerun_that_recreates_conflict_does_not_loop(notebook_pag
     run_cell(page, 2, wait=False)
     button = page.locator("#notebook-container > .cell").nth(2).locator("button.davos.prompt-button")
     button.wait_for(state="visible", timeout=180_000)
-    wait_for(lambda: "Restart the kernel, then run this smuggle before any cell that imports termcolor."
+    wait_for(lambda: "Restart the kernel, then run this smuggle before any code that imports termcolor."
              in cell_outputs(page)[2], 30, message=lambda: str(cell_outputs(page)))
     button.click()
     assert_no_dialog(page, 3)
     wait_for(lambda: "did not resolve" in cell_outputs(page)[2], 180,
              message=lambda: f"{prompts(page)} {cell_outputs(page)}\n{page_log(page)}")
     assert cell_outputs(page)[0] != pid1
+    # review 11, M1: the loop note names code that runs before the smuggle (here, a cell above)
+    assert "code that runs before this smuggle (in a cell above, or earlier in this cell)" in cell_outputs(page)[2], \
+        cell_outputs(page)
     # the rerun cell's conflict: no second button
     wait_for(lambda: re.search(r"\[\d+\]", prompts(page)[2]), 30, message=lambda: str(prompts(page)))
     assert page.locator("#notebook-container > .cell").nth(2).locator("button.davos.prompt-button").count() == 0

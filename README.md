@@ -677,7 +677,7 @@ fields is available [below](#config-reference):
 | :---: | --- | :---: | :---: | :---: |
 | `active` | Whether or not the `davos` parser should be run on subsequent input (cells, in Jupyter/Colab notebooks). Setting to `True` activates the `davos` parser, enables the `smuggle` keyword, and injects the `smuggle()` function into the user namespace. Setting to `False` deactivates the `davos` parser, disables the `smuggle` keyword, and removes "`smuggle`" from the user namespace (if it holds a reference to the `smuggle()` function). See [How it Works](#how-it-works-the-davos-parser) for more info. | `bool` | `True` | ✅ |
 | `allow_outside_project` | If `True`, `davos` may install packages outside of a Project (i.e., into the runtime environment when `davos.project` is `None`) without asking for confirmation. Default is `True` if the environment variable `DAVOS_ALLOW_OUTSIDE_PROJECT` is `1`, `true`, or `yes` (case-insensitive) | `bool` | `False` | ✅ |
-| `auto_rerun` | If `True`, when smuggling a previously-imported package that cannot be reloaded (see [Smuggling packages with C-extensions](#notes-c-extensions)) in a notebook with an active Project, `davos` asks the notebook to restart the kernel and rerun the cells up to (and including) the current one, and waits up to `restart_timeout` seconds. Otherwise, the `smuggle` statement raises an error with a note on restarting by hand, and the classic Notebook and Colab also show a restart button (no button is shown if the kernel was asked to restart and was not restarted in time). See [Restarting the kernel](#notes-restart) for the behavior in each environment. | `bool` | `False` | ✅ (**Jupyter notebooks only**) |
+| `auto_rerun` | If `True`, when smuggling a previously-imported package that cannot be reloaded (see [Smuggling packages with C-extensions](#notes-c-extensions)) in a notebook with an active Project, `davos` asks the notebook to restart the kernel and rerun the cells up to (and including) the current one, and waits up to `restart_timeout` seconds. Otherwise, the `smuggle` statement raises an error with a note on restarting by hand, and Colab and (with an active Project) the classic Notebook also show a restart button (no button is shown if the kernel was asked to restart and was not restarted in time, or if `davos` cannot write its restart marker in the Project's folder). See [Restarting the kernel](#notes-restart) for the behavior in each environment. | `bool` | `False` | ✅ (**Jupyter notebooks only**) |
 | `conda_avail` | Whether `conda` or `mamba` is available | `bool` | N/A | ❌ |
 | `confirm_install` | Whether or not `davos` should require user confirmation (`[y/n]` input) before installing a smuggled package | `bool` | `False` | ✅ |
 | `environment` | A label describing the environment into which `davos` was running. Checked internally to determine which interchangeable implementation functions are used, whether certain config fields are writable, and various other behaviors | `Literal['Python', 'IPython>=7.0', 'Colaboratory']` | N/A | ❌ |
@@ -840,34 +840,39 @@ the namespace causes them to throw `NameError`.
     `davos` does not install anything into JupyterLab or the Jupyter server for this. The kernel waits for the restart
     for `davos.config.restart_timeout` seconds (30 by default). If the kernel has not been restarted by then (e.g., the
     confirmation was cancelled, or the front-end cannot run `davos`'s JavaScript), the error is raised with a note
-    saying that the kernel was not restarted in time, and to restart it and then run the `smuggle` before any cell that
-    imports the package (Kernel > Restart Kernel and Run up to Selected Cell does that if no cell above imports it).
-    Once the wait runs out, `davos` does not restart the kernel itself. Without `auto_rerun` (or without an active
-    Project), no button is shown and the error's note reads `Restart the kernel, then run this smuggle before any cell
-    that imports <package>.` Nothing is installed before the restart, so if a cell above the `smuggle` imports the
-    package, rerunning the cells in order raises the same error again.
-  - **Classic Notebook**, with `auto_rerun = True`: `davos` restarts the kernel and reruns the cells up to and including
-    the current one. Without it, a "Restart Kernel and Rerun Cells" button is displayed (the error is raised right
-    away, without waiting for a click), and the error's note reads as in JupyterLab without `auto_rerun`. The button
-    restarts the kernel and reruns the cells up to and including the current one. Without an active Project (or if
-    `davos` cannot write its restart marker in the Project's folder, which it warns about), no button is displayed.
+    saying that the kernel was not restarted in time, and to restart it and then run the `smuggle` before any code that
+    imports the package (Kernel > Restart Kernel and Run up to Selected Cell does that if no code before the `smuggle`
+    imports it). Once the wait runs out, `davos` does not restart the kernel itself. Without `auto_rerun` (or without
+    an active Project), no button is shown and the error's note reads `Restart the kernel, then run this smuggle before
+    any code that imports <package>.` Nothing is installed before the restart, so if a cell above the `smuggle` imports
+    the package, rerunning the cells in order raises the same error again.
+  - **Classic Notebook**, with `auto_rerun = True` (and an active Project): `davos` restarts the kernel and reruns the
+    cells up to and including the current one. If the kernel has not been restarted within `restart_timeout` seconds,
+    the error is raised with the same note as in JupyterLab (the note names that menu item as JupyterLab's and Notebook
+    7's: the classic Notebook's Kernel menu has no such item). Without `auto_rerun`, a "Restart Kernel and Rerun
+    Cells" button is displayed (the error is raised right away, without waiting for a click), and the error's
+    note reads as in JupyterLab without `auto_rerun`. The button restarts the kernel and reruns the cells up to and
+    including the current one. Without an active Project (or if `davos` cannot write its restart marker in the
+    Project's folder, which it warns about), `davos` neither restarts the kernel nor displays a button, and the
+    error's note reads as in JupyterLab without `auto_rerun`.
   - **Colaboratory**: `auto_rerun` cannot be set to `True`. `davos` displays Colab's own warning that the package was
     previously imported, with Colab's restart button (labelled by Colab), and the error's last line reads `Restart the
-    session (Runtime > Restart session), then run this smuggle before any cell that imports <package>.` Nothing is
+    session (Runtime > Restart session), then run this smuggle before any code that imports <package>.` Nothing is
     installed before the restart, so if a cell above the `smuggle` imports the package, rerunning the cells in order
-    raises the same error again. After the restart, a `smuggle` that runs before any cell that imports the package
+    raises the same error again. After the restart, a `smuggle` that runs before any code that imports the package
     loads the smuggled version from the Project (installing it first if needed), and the cells that import the package
     after it get that version too.
   - **VS Code and PyCharm**: `davos` cannot restart these notebooks' kernels, and neither shows a button nor waits.
     The error's note reads `Restart the kernel (in VS Code: the notebook toolbar's Restart button), then run this
-    smuggle before any cell that imports <package>.` (or `in PyCharm`). As in Jupyter, rerunning the cells in order
+    smuggle before any code that imports <package>.` (or `in PyCharm`). As in Jupyter, rerunning the cells in order
     raises the same error again if a cell above the `smuggle` imports the package.
 
   In Jupyter with an active Project, when the kernel is restarted after the error (by `davos` with `auto_rerun = True`,
   by the Classic Notebook's button, or by hand without `auto_rerun`) and the rerun cells cause the same conflict again
-  (e.g., a cell above imports the old version of the package), `davos` does not ask for another restart or display
-  another button. Its note reads `Restarting the kernel did not resolve this conflict: a cell above imports the old
-  version again. Change that cell, then restart the kernel and run the cells again.`
+  (e.g., a cell above, or an earlier line of the `smuggle`'s own cell, imports the old version of the package), `davos`
+  does not ask for another restart or display another button. Its note reads `Restarting the kernel did not resolve
+  this conflict: code that runs before this smuggle (in a cell above, or earlier in this cell) imports the old version
+  again. Change that code so this smuggle runs first, then restart the kernel and run the cells again.`
 
 - <a name="notes-from-reload"></a>**_`from` ... `import` ..._ statements and reloading modules**
 

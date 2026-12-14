@@ -1174,9 +1174,10 @@ def get_notebook_path(*, refresh=False):
 
     In a Colab notebook, this is the notebook's name instead (Colab
     notebooks aren't files on the VM; a notebook file that other code
-    runs in Colab's kernel on the VM has its path). The first call looks the path up
-    (see the module docstring), within `LOOKUP_BUDGET` seconds; later
-    calls return the cached result, or raise the cached failure again.
+    runs in Colab's kernel on the VM has its path). The first call looks
+    the path up (see the module docstring), within `LOOKUP_BUDGET`
+    seconds; later calls return the cached result, or raise the cached
+    failure again.
 
     Parameters
     ----------

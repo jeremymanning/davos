@@ -38,11 +38,11 @@ COLAB_NOTE_START = "Restart the session (Runtime > Restart session), then "
 
 def colab_restart_note(dist: str) -> str:
     """The note of a conflict with `dist`, which code imported after davos was imported (not Colab's kernel)."""
-    return f"{COLAB_NOTE_START}run this smuggle before any cell that imports {dist}."
+    return f"{COLAB_NOTE_START}run this smuggle before any code that imports {dist}."
 
 
 # the note in a plain Jupyter kernel (the python3 variants of the tests below)
-JUPYTER_RESTART_NOTE = "Restart the kernel, then run this smuggle before any cell that imports termcolor."
+JUPYTER_RESTART_NOTE = "Restart the kernel, then run this smuggle before any code that imports termcolor."
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
