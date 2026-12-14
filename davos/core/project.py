@@ -2072,12 +2072,15 @@ def default_project_name():
         if isinstance(script, str) and script.endswith('.py'):
             return str(Path(script).resolve())
         return "python-shell"
-    # IPython.terminal is only loaded when running in IPython
-    from IPython.terminal.interactiveshell import (    # pylint: disable=import-outside-toplevel
-        TerminalInteractiveShell
-    )
-    if isinstance(config._ipython_shell, TerminalInteractiveShell):
-        return "ipython-shell"
+    # a terminal shell's class lives in `IPython.terminal`, which is loaded
+    # only when a terminal shell runs (a kernel never loads it, and
+    # importing it costs ~40 ms: prompt_toolkit)
+    if 'IPython.terminal.interactiveshell' in sys.modules:
+        from IPython.terminal.interactiveshell import (    # pylint: disable=import-outside-toplevel
+            TerminalInteractiveShell
+        )
+        if isinstance(config._ipython_shell, TerminalInteractiveShell):
+            return "ipython-shell"
     if non_notebook_session() is not None:
         # a kernel with no notebook (e.g., a JupyterLab console)
         return "davos-fallback"

@@ -26,7 +26,7 @@ from .helpers import _PortTaken, _api, _port_taken_message, _start_jupyter_serve
 
 FAILED = "Failed to identify notebook path"
 
-# Kernel code: forget JPY_SESSION_NAME (so the lookup has to ask the servers),
+# Kernel code: forget JPY_SESSION_NAME (so only the servers can name the notebook),
 # then import davos, recording every warning and timing the lookups.
 LOOKUP_CELL = """\
 import json, os, time, warnings
@@ -278,10 +278,15 @@ def test_lookup_literal_percent_in_name(tmp_path):
     with start_jupyter_server("lab", tmp_path / "root", env=_env(tmp_path)) as s:
         kid = open_session(s, "100%25.ipynb")
         res = json.loads(run_in_session_kernel(s, kid, LOOKUP_CELL))
-        # the same kernel, through the JPY_SESSION_NAME route
-        via_jpy = run_in_session_kernel(
-            s, kid, "os.environ['JPY_SESSION_NAME'] = _jpy\nprint(get_notebook_path(refresh=True))"
-        ).strip()
+    # a kernel no server owns: step 2, the JPY_SESSION_NAME route
+    (tmp_path / "empty-runtime").mkdir()
+    env = {k: v for k, v in os.environ.items() if k != "JPY_SESSION_NAME"}
+    env |= {"JPY_SESSION_NAME": str(nb), "DAVOS_HOME": str(tmp_path / "home2"),
+            "JUPYTER_RUNTIME_DIR": str(tmp_path / "empty-runtime")}
+    via_jpy = run_in_kernel(
+        "from davos.core.notebook_path import get_notebook_path, running_servers\n"
+        "assert running_servers() == []\nprint(get_notebook_path())", env
+    ).strip()
     assert res["jpy"] is not None and Path(res["jpy"]).resolve() == nb.resolve()
     assert res["path"] == res["project"] == str(nb.resolve())
     assert via_jpy == res["path"]
@@ -581,7 +586,7 @@ def test_running_servers_connect_host_only_for_wildcard_listeners(tmp_path):
 
 def test_session_without_file_name_falls_back_to_server_lookup(tmp_path):  # Task 7 (nbclassic)
     """nbclassic opens sessions with an empty name, so jupyter_server sets JPY_SESSION_NAME to the
-    notebook's directory plus "/": that names no notebook, so davos asks the servers instead."""
+    notebook's directory plus "/": that names no notebook; the server's session does."""
     _require_servers()
     nb = make_notebook(tmp_path / "root" / "sub" / "nb.ipynb")
     with start_jupyter_server("server", tmp_path / "root", env=_env(tmp_path)) as s:
@@ -768,3 +773,123 @@ def test_server_serving_the_kernels_folder_is_asked_first(tmp_path):
     assert res["project"] == str(nb.resolve()), res
     assert _fallback_warnings(res) == [], res
     assert float(str(res["import_s"])) < LOOKUP_TIMEOUT, res
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SIGSTOP is POSIX-only (Windows support is a later milestone)")
+@pytest.mark.parametrize("owner", ["older", "newer"])
+def test_kernels_own_server_is_asked_first(tmp_path, owner):
+    """Y2: two servers over the same folder (e.g., two `jupyter lab` started from the home folder), and the one that
+    didn't start the kernel is suspended (Ctrl-Z in its terminal). The server that started the kernel is the
+    kernel's parent process: it is asked first, so `import davos` doesn't wait for the other one."""
+    _require_servers()
+    root = tmp_path / "root"
+    nb = make_notebook(root / "nb.ipynb")
+    env = _env(tmp_path)
+    with start_jupyter_server("lab", root, env) as older, start_jupyter_server("lab", root, env) as newer:
+        # `jupyter server list` order: the newer one's file first
+        now = time.time()
+        os.utime(newer.runtime_dir / f"jpserver-{newer.pid}.json", (now + 10, now + 10))
+        assert [srv.url for srv in running_servers(older.runtime_dir)] == [newer.url, older.url]
+        own, other = (older, newer) if owner == "older" else (newer, older)
+        kid = open_session(own, "nb.ipynb")
+        # the premise: a server-started kernel's parent is the server
+        assert int(run_in_session_kernel(own, kid, "import os\nprint(os.getppid())").strip()) == own.pid
+        os.kill(other.pid, signal.SIGSTOP)
+        try:
+            res = _last_json(run_in_session_kernel(own, kid, IMPORT_CELL))
+        finally:
+            os.kill(other.pid, signal.SIGCONT)
+    assert res["project"] == str(nb.resolve()), res
+    assert _fallback_warnings(res) == [], res
+    assert float(str(res["import_s"])) < LOOKUP_TIMEOUT, res
+
+
+class _RecordingServer:
+    """A real HTTP server that answers every GET with an empty sessions list and records its path and Authorization."""
+
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, str | None]] = []
+        recorded = self.requests
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 (http.server's name)
+                recorded.append((self.path, self.headers.get("Authorization")))
+                body = b"[]"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _wait_for_zombie(pid: int, timeout: float = 30) -> None:
+    """Wait until process `pid` has exited but is not reaped (`ps` state Z)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
+                               check=False).stdout.strip()
+        if state.startswith("Z"):
+            return
+        assert time.monotonic() < deadline, f"process {pid} is not a zombie: {state!r}"
+        time.sleep(0.05)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="zombies are POSIX-only (Windows support is a later milestone)")
+def test_token_is_never_sent_for_a_stale_server_file(tmp_path):
+    """Y2: a server file outlives its server after a crash, or a reboot that keeps the runtime dir; its port may
+    now be anyone's. Stale files point at a real HTTP listener that records every request: one whose pid no
+    longer exists, one whose process has exited but isn't reaped yet (a zombie), and one whose pid now belongs to
+    a process that started after the file was written (the pid was reused). None of their tokens may arrive.
+    A live server's file (this test process, which started the kernel) pointing at the same listener is the
+    control: the kernel does ask it, with its token."""
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    listener = _RecordingServer()
+    gone = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True,
+                          check=True)
+    zombie = subprocess.Popen([sys.executable, "-c", "pass"])
+    reused = None
+    try:
+        # wait for it to exit; nothing reaps it until `zombie.wait()`
+        _wait_for_zombie(zombie.pid)
+        tokens = {name: secrets.token_hex(16) for name in ("live", "gone", "zombie", "reused")}
+        now = time.time()
+        files = {
+            "live": (os.getpid(), now),
+            "gone": (int(gone.stdout), now + 10),
+            "zombie": (zombie.pid, now + 20),
+        }
+        # written an hour ago (before a reboot); its pid now names a process started just now
+        reused = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        files["reused"] = (reused.pid, now - 3600)
+        for name, (pid, mtime) in files.items():
+            # one listener, a URL per file (servers are told apart by URL)
+            path = _write_server_file(runtime / f"jpserver-{name}.json", url=f"{listener.url}{name}/", token=tokens[name],
+                                      root_dir=str(tmp_path / name), pid=pid)
+            os.utime(path, (mtime, mtime))
+        listed = running_servers(runtime)
+        env = {k: v for k, v in os.environ.items() if k != "JPY_SESSION_NAME"}
+        env |= {"DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_RUNTIME_DIR": str(runtime)}
+        res = json.loads(run_in_kernel(LOOKUP_CELL.replace("_path = get_notebook_path(refresh=True)", "_path = None"),
+                                       env))
+    finally:
+        listener.close()
+        zombie.wait()
+        if reused is not None:
+            reused.kill()
+            reused.wait()
+    # only the live server was asked
+    assert listener.requests == [("/live/api/sessions", f"token {tokens['live']}")], listener.requests
+    assert [s.token for s in listed] == [tokens["live"]]
+    assert res["project"] == "davos-fallback", res

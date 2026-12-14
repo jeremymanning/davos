@@ -14,9 +14,12 @@ path. The kernel doesn't know that path for certain, so
        `nbserver-*.json` files that `jupyter server list` reads):
        `GET <server>/api/sessions` with the server's token, looking for
        the session whose kernel is this kernel. Its path is used only if
-       it is an existing `.ipynb` file. Servers whose root directory
-       holds the kernel's working directory are asked first. The server
-       knows the notebook's current path: `JPY_SESSION_NAME` keeps the
+       it is an existing `.ipynb` file. The server that started the
+       kernel (the kernel's parent process) is asked first, then the
+       servers whose root directory holds the kernel's working
+       directory, then the rest. A file whose server is gone is skipped
+       (see `running_servers()`). The server knows the notebook's
+       current path: `JPY_SESSION_NAME` keeps the
        name the session had when the kernel started (JupyterLab names a
        new notebook `Untitled.ipynb` and starts its kernel before the
        user renames it), and VS Code on a Jupyter server opens sessions
@@ -33,9 +36,11 @@ path. The kernel doesn't know that path for certain, so
     for this kernel.
 Every request is a read-only GET with a short timeout, and the whole
 lookup is bounded by `LOOKUP_BUDGET` seconds. The result (or the
-failure) is cached for the rest of the session. Server tokens are only
-sent to the server they belong to: they never appear in a repr, a
-warning or an exception message (which name server URLs only).
+failure) is cached for the rest of the session. A server's token is
+only sent to the URL in that server's own runtime-dir file, never
+through a proxy or a redirect, and never for a file whose server is
+gone; it never appears in a repr, a warning or an exception message
+(which name server URLs only).
 """
 
 
@@ -59,6 +64,7 @@ import json
 import os
 import socket
 import ssl
+import struct
 import sys
 import threading
 import time
@@ -85,6 +91,13 @@ _SERVER_FILE_PATTERNS = ('jpserver-*.json', 'nbserver-*.json')
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 # the result of the last lookup: {'result': (found, path or message)}
 _CACHE = {}
+# a server file with a token is stale if its pid's process started more
+# than this many seconds after the file was written: the pid is another
+# process's now (generous, for clock adjustments and coarse timestamps)
+_START_SLACK = 60.0
+# macOS: the size of the `struct kinfo_proc` that
+# sysctl({CTL_KERN, KERN_PROC, KERN_PROC_PID, pid}) fills
+_KINFO_PROC_SIZE = 648
 
 
 @dataclass(frozen=True)
@@ -140,6 +153,83 @@ def _pid_alive(pid):
     return True
 
 
+def _linux_process_start(pid):
+    """`_process_start` on Linux, from `/proc` (raises `OSError` if `pid` doesn't exist)."""
+    with open(f'/proc/{pid}/stat', 'rb') as f:
+        stat = f.read()
+    # after `(<command name>)`, which may hold spaces and parentheses,
+    # field 3 (the state) comes first and field 22 (the start time, in
+    # clock ticks after boot) 20th
+    fields = stat[stat.rindex(b')') + 2:].split()
+    with open('/proc/stat', 'rb') as f:
+        boot = next(int(line.split()[1]) for line in f if line.startswith(b'btime '))
+    started = boot + int(fields[19]) / os.sysconf('SC_CLK_TCK')
+    return started, fields[0] in (b'Z', b'X')
+
+
+def _macos_process_start(pid):
+    """`_process_start` on macOS, from `sysctl` (`ps` reads the same)."""
+    import ctypes    # pylint: disable=import-outside-toplevel
+    libc = ctypes.CDLL(None, use_errno=True)
+    # CTL_KERN, KERN_PROC, KERN_PROC_PID
+    mib = (ctypes.c_int * 4)(1, 14, 1, pid)
+    buf = ctypes.create_string_buffer(_KINFO_PROC_SIZE)
+    size = ctypes.c_size_t(_KINFO_PROC_SIZE)
+    if (
+            libc.sysctl(mib, 4, buf, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0 or
+            size.value != _KINFO_PROC_SIZE
+    ):
+        # an error, no such process (size 0), or another layout
+        return None
+    raw = buf.raw
+    # kp_proc: p_starttime (a struct timeval) at 0, p_stat at 36, p_pid at 40
+    seconds, microseconds = struct.unpack_from('=qi', raw, 0)
+    (proc_pid,) = struct.unpack_from('=i', raw, 40)
+    if proc_pid != pid:
+        return None
+    # p_stat 5 is SZOMB
+    return seconds + microseconds / 1e6, raw[36] == 5
+
+
+def _process_start(pid):
+    """
+    When process `pid` started, and whether it has exited.
+
+    Returns
+    -------
+    tuple of (float, bool), or None
+        The start (seconds since the epoch) and whether the process has
+        ended but isn't reaped yet (a zombie); `None` where that can't
+        be read (other platforms than Linux and macOS, no such process,
+        any error).
+    """
+    try:
+        if sys.platform.startswith('linux'):
+            return _linux_process_start(pid)
+        if sys.platform == 'darwin':
+            return _macos_process_start(pid)
+    except Exception:    # pylint: disable=broad-exception-caught
+        pass
+    return None
+
+
+def _same_process(pid, written):
+    """
+    Whether process `pid` can be the server that wrote its file at `written`.
+
+    Not if it has exited (a zombie), or if it started more than
+    `_START_SLACK` seconds after the file was written: the file
+    outlived its server (a crash, or a reboot that kept the runtime
+    dir) and the pid now names another process. Where that can't be
+    read (Windows), yes.
+    """
+    process = _process_start(pid)
+    if process is None:
+        return True
+    started, exited = process
+    return not exited and started <= written + _START_SLACK
+
+
 def _read_server_file(path):
     """The `ServerInfo` in server info file `path`, or `None` to skip it."""
     try:
@@ -162,6 +252,9 @@ def _read_server_file(path):
         if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
             return None
         if not _pid_alive(pid):
+            return None
+        # its port may be anyone's now: never send the token there
+        if token and not _same_process(pid, _mtime(path)):
             return None
     return ServerInfo(url=url, token=token, root_dir=Path(root_dir), pid=pid,
                       connect_host=_loopback_for(info.get('hostname')))
@@ -208,8 +301,12 @@ def running_servers(runtime_dir=None):
     `jpserver-*.json`, then `nbserver-*.json`, each newest first.
     Unparsable files (including one whose URL can't be parsed),
     servers listening on a UNIX socket and servers whose process no
-    longer exists are skipped. Nothing is deleted and
-    no subprocess is run.
+    longer exists are skipped. So is a file with a token whose pid's
+    process has exited but isn't reaped yet, or (on Linux and macOS)
+    started more than `_START_SLACK` seconds after the file was
+    written: its server is gone and the pid is another process's, so
+    whatever listens on its port now must not get the token. Nothing
+    is deleted and no subprocess is run.
 
     Parameters
     ----------
@@ -596,18 +693,23 @@ def _ask_servers(kernel_id, deadline, tried):
     """
     Ask the runtime dir's servers for `kernel_id`'s notebook.
 
-    Servers whose root holds the working directory (a kernel started by
-    a server runs in its notebook's folder) are asked first, so a
-    listed server for another folder that never answers (e.g., one
-    suspended in its terminal) doesn't delay the lookup. A session
+    The server that started the kernel is its parent process: it is
+    asked first (in JupyterLab, Notebook and nbclassic its answer is the
+    only request). Then (a kernelspec that wraps the kernel gives it
+    another parent) the servers whose root holds the working directory
+    (a kernel started by a server runs in its notebook's folder), then
+    the rest, newest first in each group. So a listed server that never
+    answers (e.g., one suspended in its terminal) doesn't delay the
+    lookup. A session
     path that is no existing `.ipynb` file (a console's, VS Code's
     made-up one) gives `None`; kernel ids are unique, so no other
     server is asked then.
     """
     runtime_dir = _runtime_dir()
     servers = [] if runtime_dir is None else running_servers(runtime_dir)
+    parent = os.getppid()
     # stable: newest first within each group
-    servers.sort(key=lambda server: not _serves_cwd(server))
+    servers.sort(key=lambda server: (server.pid != parent, not _serves_cwd(server)))
     asked = []
     for server in servers:
         remaining = deadline - time.monotonic()
@@ -653,7 +755,12 @@ def non_notebook_session():
             config.environment == 'Colaboratory'
     ):
         return None
-    path = _from_session_name(session_name)
+    try:
+        path = _from_session_name(session_name)
+    except (OSError, RuntimeError):
+        # no working directory (deleted), or a symlink loop: can't tell,
+        # so not "no notebook"; the lookup then fails and falls back
+        return None
     if path.endswith('.ipynb') or os.path.exists(path):
         return None
     return session_name
@@ -696,10 +803,16 @@ def _lookup():
         # one): jupyter_server sets `<kernel cwd>/`, which names no notebook
         tried.append('JPY_SESSION_NAME (names a directory, not a notebook)')
     else:
-        named = _from_session_name(session_name)
-        if os.path.isfile(named):
-            return True, named
-        tried.append(f'JPY_SESSION_NAME (names no file: {named!r})')
+        try:
+            named = _from_session_name(session_name)
+        except (OSError, RuntimeError) as e:
+            # a relative name and no working directory (deleted), or a
+            # symlink loop
+            tried.append(f'JPY_SESSION_NAME (cannot be resolved: {type(e).__name__})')
+        else:
+            if os.path.isfile(named):
+                return True, named
+            tried.append(f'JPY_SESSION_NAME (names no file: {named!r})')
     # 3. VS Code's variable, if it names an existing file
     shell = config.ipython_shell
     vsc_file = None if shell is None else shell.user_ns.get('__vsc_ipynb_file__')

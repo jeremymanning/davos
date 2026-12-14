@@ -183,16 +183,18 @@ class DavosConfig(metaclass=SingletonConfig):
                 self._ipython_shell = None
                 self._environment = 'Python'
             else:
-                # `IPython.terminal` is a subpackage that `import IPython`
-                # doesn't load, so it must be imported explicitly
-                from IPython.terminal.interactiveshell import (
-                    TerminalInteractiveShell
-                )
-                if isinstance(self._ipython_shell, TerminalInteractiveShell):
-                    _msg = ("davos does not officially support IPython "
-                            "terminal shells. Some features may not work as "
-                            "expected.")
-                    warn_safely(_msg, category=RuntimeWarning)
+                # a terminal shell's class lives in `IPython.terminal`, which
+                # is loaded only when a terminal shell runs (a kernel never
+                # loads it, and importing it costs ~40 ms: prompt_toolkit)
+                if 'IPython.terminal.interactiveshell' in sys.modules:
+                    from IPython.terminal.interactiveshell import (
+                        TerminalInteractiveShell
+                    )
+                    if isinstance(self._ipython_shell, TerminalInteractiveShell):
+                        _msg = ("davos does not officially support IPython "
+                                "terminal shells. Some features may not work "
+                                "as expected.")
+                        warn_safely(_msg, category=RuntimeWarning)
                 if 'google.colab' in str(self._ipython_shell):
                     self._environment = 'Colaboratory'
                 else:
