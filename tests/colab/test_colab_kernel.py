@@ -32,7 +32,15 @@ from engine.test_notebook_path import _TricklingServer
 HERE = Path(__file__).resolve().parent
 KERNEL = "colab"
 COLAB_MIME = "application/vnd.colab-display-data+json"
-RESTART_NOTE = "Restart the session (Runtime > Restart session), then run the cells again."
+# Colab's restart note (O2): rerunning the cells in the same order would import the package again before the smuggle
+COLAB_NOTE_START = "Restart the session (Runtime > Restart session), then "
+
+
+def colab_restart_note(dist: str) -> str:
+    """The note of a conflict with `dist`, which code imported after davos was imported (not Colab's kernel)."""
+    return f"{COLAB_NOTE_START}run this smuggle before any cell that imports {dist}."
+
+
 # the note in a plain Jupyter kernel (the python3 variants of the tests below)
 JUPYTER_RESTART_NOTE = "Restart the kernel, then run the cells again."
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -249,7 +257,7 @@ def test_colab_conflict_shows_restart_button_and_note(tmp_path):  # Task 6 revie
             elif kind == "status" and content["execution_state"] == "idle":
                 break
     res = json.loads("".join(stdout).splitlines()[-1])
-    assert res["notes"] == [RESTART_NOTE], res
+    assert res["notes"] == [colab_restart_note("termcolor")], res
     # the note carries the restart advice, so the message doesn't repeat it (R1)
     message = res["msg"].splitlines()[0]
     assert message == (
@@ -353,7 +361,7 @@ def test_conflict_traceback_shows_the_restart_note_once(tmp_path, kernel):
     assert ("ImportedPackageConflictError: termcolor 2.4.0 is already imported; smuggling termcolor would change "
             "it to 2.3.0 (running this smuggle before termcolor is imported avoids this).") in shown, shown
     assert "Restart the interpreter" not in shown, shown
-    expected = RESTART_NOTE if kernel == KERNEL else JUPYTER_RESTART_NOTE
+    expected = colab_restart_note("termcolor") if kernel == KERNEL else JUPYTER_RESTART_NOTE
     assert shown.count(expected) == 1, shown
     # the note stays an exception note in every environment
     assert notes.strip() == repr([expected]), notes
@@ -404,7 +412,7 @@ def test_colab_dependency_conflict_names_the_smuggled_package_and_gives_the_rest
         )
     assert res["error"] is None, res
     out = json.loads(res["stdout"].splitlines()[-1])
-    assert out["notes"] == [RESTART_NOTE], out
+    assert out["notes"] == [colab_restart_note("termcolor")], out
     assert out["msg"].splitlines()[0] == (
         f"termcolor {_colab_pin('termcolor')} is already imported; smuggling yaspin would change it to 2.3.0 "
         "(running this smuggle before termcolor is imported avoids this)."
@@ -413,6 +421,46 @@ def test_colab_dependency_conflict_names_the_smuggled_package_and_gives_the_rest
     # the restart advice is in the note alone (IPython 7 appends notes to str(error): look at the message line)
     assert "estart" not in out["msg"].splitlines()[0], out
     assert [d["data"][COLAB_MIME]["pip_warning"] for d in _colab_outputs(res["displays"])] == [{"packages": ["termcolor"]}], res
+
+
+def test_colab_conflict_with_a_package_a_cell_imported_says_to_smuggle_it_first(tmp_path):
+    """O2: a cell imports termcolor (Colab ships it; its kernel doesn't import it at startup), then a later cell
+    smuggles another version. Nothing is installed (the conflict is found before installing), so restarting and
+    rerunning the cells in the same order would raise the same error again: the note says to restart and run the
+    smuggle before the cell that imports termcolor. Followed after a restart (Colab's restart button restarts the
+    kernel), that loads the smuggled version, in the smuggle's cell and in the cell that imports termcolor."""
+    _colab_spec_dir()
+    colab = _colab_pin("termcolor")
+    assert colab != "2.4.0"
+    env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
+    smuggle = "smuggle termcolor  # pip: termcolor==2.4.0"
+    with _started_kernel(KERNEL, env) as (manager, client):
+        _run_cells(client, ["import davos, json", "import termcolor"], 300)
+        res = _execute(
+            client,
+            "try:\n"
+            f"    {smuggle}\n"
+            "except davos.core.exceptions.ImportedPackageConflictError as e:\n"
+            "    print(json.dumps({'notes': getattr(e, '__notes__', []), 'msg': str(e)}))",
+        )
+        manager.restart_kernel(now=True)
+        client.wait_for_ready(timeout=120)
+        _run_cells(client, ["import davos", smuggle], 300)
+        after = _run_cells(client, ["import importlib.metadata, termcolor\n"
+                                    "print(importlib.metadata.version('termcolor'), termcolor.__file__)"], 300)
+    assert res["error"] is None, res
+    out = json.loads(res["stdout"].splitlines()[-1])
+    assert out["notes"] == [colab_restart_note("termcolor")], out
+    assert out["msg"].splitlines()[0] == (
+        f"termcolor {colab} is already imported; smuggling termcolor would change it to 2.4.0 "
+        "(running this smuggle before termcolor is imported avoids this)."
+    ), out
+    # the note doesn't promise that rerunning the cells (in the same order) resolves it
+    assert "run the cells again" not in out["msg"] and "run the cells again" not in out["notes"][0], out
+    assert [d["data"][COLAB_MIME]["pip_warning"] for d in _colab_outputs(res["displays"])] == [{"packages": ["termcolor"]}], res
+    version, where = after.split()
+    assert version == "2.4.0", after
+    assert Path(where).is_relative_to(tmp_path / "projects"), after
 
 
 def _colab_pin(dist: str) -> str:
@@ -528,7 +576,7 @@ def test_colab_conflict_with_a_package_colab_imports_at_startup(tmp_path):
     assert (f"Use numpy {version}, or change numpy in Colab's own environment (%pip install it, then "
             "Runtime > Restart session).") in shown, shown
     # nothing suggests a restart that would import numpy again
-    assert RESTART_NOTE not in shown and "import davos first" not in shown, shown
+    assert COLAB_NOTE_START not in shown and "import davos first" not in shown, shown
     assert _colab_outputs(res["displays"]) == [], res["displays"]
     assert not list((tmp_path / "projects").rglob(".davos-restart*.json"))
 
@@ -648,6 +696,43 @@ def test_colab_e9_server_without_this_kernels_session(tmp_path):
     assert f"localhost:{port}" in failed[0] and "no session for kernel" in failed[0], failed
     assert "get_ipynb" not in failed[0] and "front-end" not in failed[0], failed
     assert res["dt"] < 3.0, res
+
+
+@pytest.mark.parametrize("server", ["none", "without-this-kernels-session"])
+@pytest.mark.parametrize("notebook", ["exists", "missing"])
+def test_colab_subkernel_uses_the_notebook_jpy_session_name_names(tmp_path, server, notebook):
+    """F1 (hosted Colab, test_project.ipynb): a kernel started on a Colab VM by other code than Colab's front-end
+    (`jupyter nbconvert --execute other.ipynb`, nbclient, a test harness) runs Colab's kernel class, so davos
+    sees Colaboratory, but Colab's server has no session for it. Its JPY_SESSION_NAME names the notebook it runs:
+    if that is an existing `.ipynb` file, the notebook gets that file's Project, as it would outside Colab
+    ("exists"). Otherwise ("missing": a browser kernel's made-up `<cwd>/<session name>` when the server can't
+    tell) the lookup falls back as before. "none": an empty runtime dir; "without-this-kernels-session": a real,
+    tokenless Jupyter server (hosted Colab's) whose only session is another kernel's."""
+    spec_dir = _colab_spec_dir()
+    work = (tmp_path / "work").resolve()
+    work.mkdir()
+    nb = work / "other.ipynb"
+    if notebook == "exists":
+        nb.write_text(json.dumps({"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}))
+    cell = LOOKUP_CELL.replace("'warnings':", "'environment': davos.config.environment, 'warnings':")
+    kernel_env = _kernel_env(tmp_path) | {"JPY_SESSION_NAME": str(nb)}
+    if server == "none":
+        res = json.loads(run_in_kernel(cell, env=kernel_env, kernel_name=KERNEL, cwd=work))
+    else:
+        env = {"DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_PATH": str(spec_dir.parents[1])}
+        with start_jupyter_server("server", tmp_path / "root", env, token=None) as s:
+            other = open_session(s, "Other.ipynb", kernel_name=KERNEL)
+            assert [x["kernel"]["id"] for x in _api(s, "GET", "api/sessions")] == [other]
+            kernel_env |= {"JUPYTER_RUNTIME_DIR": str(s.runtime_dir)}
+            res = json.loads(run_in_kernel(cell, env=kernel_env, kernel_name=KERNEL, cwd=work))
+    assert res["environment"] == "Colaboratory", res
+    failed = [m for m in res["warnings"] if "notebook path" in m]
+    if notebook == "exists":
+        assert res["project"] == str(nb), res
+        assert failed == [], res
+    else:
+        assert res["project"] == "davos-fallback", res
+        assert len(failed) == 1 and f"JPY_SESSION_NAME (names no .ipynb file: {str(nb)!r})" in failed[0], res
 
 
 def test_colab_failure_names_only_the_steps_that_ran(tmp_path):

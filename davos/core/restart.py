@@ -3,15 +3,20 @@ What davos does when smuggling would change an imported package
 (spec §5.4, §7).
 
 An imported package can't be replaced in a running interpreter, so the
-smuggle raises `ImportedPackageConflictError`. In a notebook, restarting
-the kernel and running the cells again resolves the conflict, unless the
-package was already imported when `import davos` finished (a restart
+smuggle raises `ImportedPackageConflictError` (and installs nothing). In
+a notebook, restarting the kernel resolves the conflict if the smuggle
+then runs before the package is imported again (a cell above that
+imports it makes rerunning the cells in order fail the same way), unless
+the package was already imported when `import davos` finished (a restart
 imports it again first). `handle_conflict` decides what can be done and
 adds a note to the error saying what happened or what to do:
 
 - VS Code and PyCharm notebooks: restart by hand (davos's JavaScript
   can't restart their kernels).
-- Colab: Colab's restart button, and restart by hand.
+- Colab: Colab's restart button, and restart by hand; the smuggle must
+  then run before the cells that import the package (a cell imported it
+  after davos: rerunning the cells in the same order would import it
+  again first).
 - An IPython shell without a kernel (terminal, embedded): no note (no
   front-end can restart it, and there are no cells); the message keeps
   its own advice, as in plain Python.
@@ -84,8 +89,6 @@ _MARKER_GLOB: Final = ".davos-restart-*.json"
 _MARKER_MAX_AGE: Final = 24 * 60 * 60.0
 _KERNEL_ID_RE: Final = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
-# Colab calls it a session (its button and menu say "Restart session")
-_COLAB_NOTE: Final = "Restart the session (Runtime > Restart session), then run the cells again."
 _LOOP_NOTE: Final = (
     "Restarting the kernel did not resolve this conflict: a cell above imports the old "
     "version again. Change that cell, then restart the kernel and run the cells again."
@@ -106,6 +109,29 @@ _forget_pending: set[tuple[str, str | None]] = set()
 def _manual_note(ide: str | None) -> str:
     where = f" (in {ide}: the notebook toolbar's Restart button)" if ide is not None else ""
     return f"Restart the kernel, then run the cells again{where}."
+
+
+def _colab_note(dists: list[str]) -> str:
+    """
+    Colab's note for a conflict with `dists` (which code imported after davos was).
+
+    Colab calls it a session (its button and menu say "Restart
+    session"). Nothing was installed (the conflict is found before
+    installing), and Colab has no loop guard (it can't rerun the cells
+    itself), so the note doesn't say to run the cells again: in the same
+    order, the cell that imports the package would import the old
+    version again before the smuggle. (A package that Colab's kernel
+    imports when it starts gets no note: no restart can help, and the
+    message says so.)
+    """
+    if len(dists) == 1:
+        names = dists[0]
+    else:
+        names = f"{', '.join(dists[:-1])} or {dists[-1]}"
+    return (
+        "Restart the session (Runtime > Restart session), then run this smuggle before "
+        f"any cell that imports {names}."
+    )
 
 
 def _timeout_note(timeout: float) -> str:
@@ -389,7 +415,7 @@ def _restart_note(error: ImportedPackageConflictError) -> str | None:
     dists = sorted({dist for dist, _ in keys})
     if config.environment == "Colaboratory":
         implementations.prompt_restart_rerun_buttons(dists)
-        return _COLAB_NOTE
+        return _colab_note(dists)
     if getattr(config.ipython_shell, "kernel", None) is None:
         # an IPython shell without a kernel (terminal, embedded): no
         # front-end can show a button or restart it, and there are no cells

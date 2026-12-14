@@ -114,6 +114,29 @@ def test_running_servers_skips_unparsable_urls(tmp_path):
     assert [s.url for s in running_servers(runtime)] == ["http://127.0.0.1:8888/"]
 
 
+# M2: root directories (valid JSON strings) that no path can hold: `Path.resolve()` raises ValueError for them
+_MALFORMED_ROOT_DIRS = {"nul": "a\u0000b", "lone-surrogate": "a\ud800b"}
+
+
+@pytest.mark.parametrize("root_dir", list(_MALFORMED_ROOT_DIRS), ids=list(_MALFORMED_ROOT_DIRS))
+def test_malformed_root_dir_is_skipped_and_the_live_server_still_asked(tmp_path, root_dir):
+    """M2: the runtime dir holds a live server's file and one corrupt file whose `root_dir` can't be a path (valid
+    JSON, a live pid, no token). The corrupt file is skipped as malformed, and the notebook's own server is still
+    asked: `import davos` in the notebook's kernel gives the notebook's Project, with no warning."""
+    _require_servers()
+    root = tmp_path / "root"
+    nb = make_notebook(root / "nb.ipynb")
+    with start_jupyter_server("lab", root, env=_env(tmp_path)) as s:
+        bad = s.runtime_dir / "jpserver-corrupt.json"
+        bad.write_text(json.dumps({"url": "http://127.0.0.1:9/", "token": "", "pid": os.getpid(),
+                                   "root_dir": _MALFORMED_ROOT_DIRS[root_dir]}), encoding="utf-8")
+        res = _last_json(run_in_session_kernel(s, open_session(s, "nb.ipynb"), IMPORT_CELL))
+        listed = running_servers(s.runtime_dir)
+    assert res["project"] == str(nb.resolve()), res
+    assert _fallback_warnings(res) == [], res
+    assert [x.pid for x in listed] == [s.pid], listed
+
+
 def test_lookup_skips_dead_and_unauthorized_servers(tmp_path):
     """Review Focus 1: a stale file of a dead server and a password-only server are skipped within the budget."""
     _require_servers()
@@ -802,6 +825,51 @@ def test_text_notebook_renamed_before_import_davos(tmp_path, another_untitled):
         assert _fallback_warnings(other) == [], other
 
 
+@pytest.mark.parametrize("case", ["text-notebook", "text-notebook-renamed", "text-notebook-renamed-name-reused", "ipynb"])
+def test_notebook_moved_outside_jupyter_is_named_in_the_warning(tmp_path, case):
+    """M1: a notebook open in JupyterLab is moved (`mv` in a terminal, `git checkout`) before `import davos`. Its
+    session still names the old path. A text notebook's session (type "file", opened with the requests JupyterLab
+    sends: `_open_text_notebook_session`) is no console's, so davos must not call the kernel a console's: like a
+    `.ipynb` notebook's ("ipynb", the control), `import davos` warns that the notebook's file does not exist and
+    uses davos-fallback, with no console line. "text-notebook-renamed": `Untitled.py` was renamed to `model.py` in
+    JupyterLab first, so JPY_SESSION_NAME still names `Untitled.py`; the warning names the file the server's
+    session names, `model.py`. "text-notebook-renamed-name-reused": then a new `Untitled.py` exists too, which
+    JPY_SESSION_NAME names; it is another notebook, so its Project isn't used."""
+    _require_servers()
+    root = tmp_path / "root"
+    root.mkdir()
+    with start_jupyter_server("lab", root, env=_env(tmp_path)) as s:
+        if case == "ipynb":
+            name = "analysis.ipynb"
+            make_notebook(root / name)
+            kid = open_session(s, name)
+        else:
+            (root / "Untitled.py").write_text(TEXT_NOTEBOOK)
+            kid, sid = _open_text_notebook_session(s, "Untitled.py")
+            name = "Untitled.py"
+            if case.startswith("text-notebook-renamed"):
+                name = "model.py"
+                _api(s, "PATCH", "api/contents/Untitled.py", {"path": name})
+                _api(s, "PATCH", f"api/sessions/{sid}", {"path": name, "id": sid})
+                _api(s, "PATCH", f"api/sessions/{sid}", {"name": name, "id": sid})
+        # moved outside Jupyter: the server's session keeps the old path
+        (root / name).rename(root / f"moved{Path(name).suffix}")
+        if case == "text-notebook-renamed-name-reused":
+            (root / "Untitled.py").write_text(TEXT_NOTEBOOK)
+        session_type = "notebook" if case == "ipynb" else "file"
+        assert [(x["path"], x["type"]) for x in _api(s, "GET", "api/sessions")] == [(name, session_type)]
+        out = run_in_session_kernel(s, kid, IMPORT_CELL)
+    res = _last_json(out)
+    expected_jpy = "analysis.ipynb" if case == "ipynb" else "Untitled.py"
+    assert Path(str(res["jpy"])).name == expected_jpy, res
+    assert res["project"] == "davos-fallback", res
+    missing = str((root / name).resolve())
+    assert _fallback_warnings(res) == [
+        f"The file for the default project {missing!r} does not exist. Falling back to generic default project"
+    ], res
+    assert not [line for line in out.splitlines() if line.startswith("davos: ")], out  # no console line
+
+
 def test_vscode_notebook_on_a_jupyter_server(tmp_path):
     """X1: VS Code's Jupyter extension, with a kernel from a Jupyter server, opens the session with a made-up path
     and name (vscode-jupyter jupyterKernelSessionFactory.ts: `<name>-jvsc-<uuid><uuid>.ipynb`, `<name>-<uuid>.ipynb`),
@@ -1129,8 +1197,47 @@ def test_token_is_never_sent_for_another_users_process(tmp_path):
     assert res["project"] == "davos-fallback", res
     failed = [str(w) for w in res["warnings"] if FAILED in str(w)]
     assert len(failed) == 1, res
-    assert (f"Jupyter servers in {runtime} (none asked; skipped 1 server file as stale: its pid is not the process "
-            "that wrote it)") in failed[0], res
+    # O1: the message names the reason (the pid is another user's process), not a reused pid
+    assert (f"Jupyter servers in {runtime} (none asked; skipped 1 server file as stale: its pid is another user's "
+            "process)") in failed[0], res
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="the start-time check runs on Linux and macOS only")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: -1)() == 0,
+                    reason="run as root, os.kill(1, 0) succeeds: pid 1 is then this user's process, not another user's")
+def test_stale_server_files_are_counted_by_reason(tmp_path):
+    """O1: stale token files skipped for different reasons are counted by reason: two whose pid is another user's
+    process (pid 1, root's; with /proc mounted `hidepid`, such a process can't even be seen) and one whose pid was
+    reused (written an hour ago; the pid now names a process started just now). All point at a real HTTP listener
+    that records every request: none may arrive."""
+    with pytest.raises(PermissionError):
+        os.kill(1, 0)  # the premise: pid 1 is another user's process
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    listener = _RecordingServer()
+    reused = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    try:
+        for name in ("root-a", "root-b"):
+            _write_server_file(runtime / f"jpserver-{name}.json", url=f"{listener.url}{name}/",
+                               token=secrets.token_hex(16), root_dir=str(tmp_path), pid=1)
+        path = _write_server_file(runtime / "jpserver-reused.json", url=f"{listener.url}reused/",
+                                  token=secrets.token_hex(16), root_dir=str(tmp_path), pid=reused.pid)
+        back = time.time() - 3600
+        os.utime(path, (back, back))
+        env = {k: v for k, v in os.environ.items() if k != "JPY_SESSION_NAME"}
+        env |= {"DAVOS_HOME": str(tmp_path / "home"), "JUPYTER_RUNTIME_DIR": str(runtime)}
+        res = json.loads(run_in_kernel(LOOKUP_CELL.replace("_path = get_notebook_path(refresh=True)", "_path = None"),
+                                       env))
+    finally:
+        listener.close()
+        reused.kill()
+        reused.wait()
+    assert listener.requests == [], listener.requests
+    assert res["project"] == "davos-fallback", res
+    failed = [str(w) for w in res["warnings"] if FAILED in str(w)]
+    assert len(failed) == 1, res
+    assert (f"Jupyter servers in {runtime} (none asked; skipped 3 server files as stale: 2 whose pids are other "
+            "users' processes, 1 whose pid is not the process that wrote it)") in failed[0], res
 
 
 # Kernel code: import davos as a user's first cell does, recording every warning, then the lookup's message.

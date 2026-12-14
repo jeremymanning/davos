@@ -830,7 +830,8 @@ the namespace causes them to throw `NameError`.
   When `davos` finds that a smuggled package cannot replace an already-imported one (see
   [Smuggling packages with C-extensions](#notes-c-extensions)), the `smuggle` statement raises an error. Unless the
   package was imported before `davos` was (in which case the error says what to do instead), a restart of the kernel
-  followed by rerunning the cells resolves it. What `davos` does to help depends on where the notebook runs:
+  resolves it, provided that the `smuggle` then runs before any code that imports the package again. What `davos` does
+  to help depends on where the notebook runs:
   - **JupyterLab 4 and Notebook 7**, with `davos.config.auto_rerun = True` (and an active Project): `davos` prints a note
     and displays a JavaScript output that runs the notebook's "restart kernel and run up to selected cell" command;
     JupyterLab asks for confirmation first. If `davos` cannot find that command, it restarts the kernel through the
@@ -847,8 +848,11 @@ the namespace causes them to throw `NameError`.
     (the error is raised right away, without waiting for a click).
   - **Colaboratory**: `auto_rerun` cannot be set to `True`. `davos` displays Colab's own warning that the package was
     previously imported, with Colab's restart button (labelled by Colab), and the error's last line reads `Restart the
-    session (Runtime > Restart session), then run the cells again.` After the restart, rerunning the cells loads the
-    smuggled version from the Project.
+    session (Runtime > Restart session), then run this smuggle before any cell that imports <package>.` Nothing is
+    installed before the restart, so if a cell above the `smuggle` imports the package, rerunning the cells in order
+    raises the same error again. After the restart, a `smuggle` that runs before any cell that imports the package
+    loads the smuggled version from the Project (installing it first if needed), and the cells that import the package
+    after it get that version too.
   - **VS Code and PyCharm**: `davos` cannot restart these notebooks' kernels, and neither shows a button nor waits.
     The error's note reads `Restart the kernel, then run the cells again (in VS Code: the notebook toolbar's Restart
     button).` (or `in PyCharm`).

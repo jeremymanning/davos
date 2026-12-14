@@ -11,17 +11,19 @@ path. The kernel doesn't know that path for certain, so
        fails without asking further (see `non_notebook_session()`); if
        it names a missing file with a suffix other than `.ipynb` (a text
        notebook renamed since its kernel started, or a console), the
-       servers are asked (step 1) first: if the kernel's session names
-       no notebook file, the kernel has no notebook; if no server could
-       be asked or none had a session for this kernel, the lookup fails,
-       naming what was tried;
+       servers are asked (step 1) first: if the kernel's session is a
+       console's, the kernel has no notebook; if it is a notebook's
+       whose file is gone, see step 4; if no server could be asked or
+       none had a session for this kernel, the lookup fails, naming
+       what was tried;
     1. (in a kernel with a kernel id) the Jupyter servers listed in the
        user's Jupyter runtime directory (the `jpserver-*.json` /
        `nbserver-*.json` files that `jupyter server list` reads):
        `GET <server>/api/sessions` with the server's token, looking for
        the session whose kernel is this kernel. Its path is used only if
        it is an existing file that is a `.ipynb` file or the session's
-       type is "notebook" or "file" (never "console"): JupyterLab and
+       type is "notebook" or "file" (never "console"; such a path that
+       is no existing file is kept for step 4): JupyterLab and
        Notebook 7 open a session of type "file" for a text notebook (a
        `.py` or `.md` file opened as a notebook with Jupytext), as for
        any document that isn't a `.ipynb` file; a console's session has
@@ -37,15 +39,21 @@ path. The kernel doesn't know that path for certain, so
        kernel before the user renames it), and VS Code on a Jupyter
        server opens sessions with made-up names;
     2. `JPY_SESSION_NAME`, if it names an existing file (not if it
-       names a directory: nbclassic's sessions have no file name);
+       names a directory: nbclassic's sessions have no file name; not
+       if step 1 kept a notebook session's path whose file is gone: the
+       name is the one the notebook had when the kernel started);
     3. VS Code's `__vsc_ipynb_file__` variable in the user namespace,
        if it names an existing file;
-    4. failing those, `JPY_SESSION_NAME`'s path if it names a file that
+    4. failing those, the path of the kernel's notebook session from
+       step 1 if its file doesn't exist (moved or deleted outside
+       Jupyter), else `JPY_SESSION_NAME`'s path if it names a file that
        doesn't exist (davos then warns and uses its fallback Project),
        else the lookup fails, naming what was tried.
     (Colab, instead of 0-4) the notebook's *name*, from
     `colab_notebook_name()`: the Colab runtime's Jupyter server session
-    for this kernel.
+    for this kernel; without one (a kernel that Colab's front-end didn't
+    start, e.g. `jupyter nbconvert --execute other.ipynb` on the VM),
+    `JPY_SESSION_NAME`'s path if it names an existing `.ipynb` file.
 Every request is a read-only GET with a short timeout, and the whole
 lookup is bounded by `LOOKUP_BUDGET` seconds. The result (or the
 failure, including an unexpected error, which is reported as a failure
@@ -114,7 +122,7 @@ COLAB_LOOKUP_TIMEOUT = 1.0
 _SERVER_FILE_PATTERNS = ('jpserver-*.json', 'nbserver-*.json')
 # a sessions list bigger than this is not a Jupyter server's answer
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
-# the result of the last lookup: {'result': (found, path or message)}
+# the result of the last lookup: {'result': (found, path or message, no_notebook)}
 _CACHE = {}
 # a server file with a token is stale if its pid's process started more
 # than this many seconds after the file was written: the pid is another
@@ -340,8 +348,11 @@ def _read_server_file(path, stale=None):
     The `ServerInfo` in server info file `path`, or `None` to skip it.
 
     A file with a token skipped because its pid's process can't be the
-    server that wrote it (another user's process, a zombie, a reused
-    pid) is appended to `stale` (a list).
+    server that wrote it is counted in `stale` (a list), by its reason:
+    `'other-user'` (the pid is another user's process; on Linux with
+    `/proc` mounted `hidepid`, one this user can't see either) or
+    `'not-writer'` (a process that has exited but isn't reaped yet, or
+    one that started after the file was written: the pid was reused).
     """
     try:
         with open(path, encoding='utf-8') as f:
@@ -356,7 +367,7 @@ def _read_server_file(path, stale=None):
         return None
     token = info.get('token') or ''
     root_dir = info.get('root_dir') or info.get('notebook_dir')
-    if not isinstance(token, str) or not isinstance(root_dir, str):
+    if not isinstance(token, str) or not _usable_root_dir(root_dir):
         return None
     pid = info.get('pid')
     if pid is not None:
@@ -367,15 +378,36 @@ def _read_server_file(path, stale=None):
             return None
         # its port may be anyone's now: never send the token there (a
         # server that wrote into this user's runtime dir is this user's)
-        if token and not (
-                _pid_alive(pid, mine=True) and
-                _same_process(pid, _mtime(path), _url_port(url))
-        ):
-            if stale is not None:
-                stale.append(path)
-            return None
+        if token:
+            if not _pid_alive(pid, mine=True):
+                reason = 'other-user'
+            elif not _same_process(pid, _mtime(path), _url_port(url)):
+                reason = 'not-writer'
+            else:
+                reason = None
+            if reason is not None:
+                if stale is not None:
+                    stale.append(reason)
+                return None
     return ServerInfo(url=url, token=token, root_dir=Path(root_dir), pid=pid,
                       connect_host=_loopback_for(info.get('hostname')))
+
+
+def _usable_root_dir(root_dir):
+    """
+    Whether `root_dir` (a server file's value) can be a path.
+
+    Not if it isn't a string, or holds a NUL or a character the file
+    system's encoding can't encode (e.g. a lone surrogate): path
+    handling (`Path.resolve()`) raises `ValueError` for those.
+    """
+    if not isinstance(root_dir, str) or '\0' in root_dir:
+        return False
+    try:
+        os.fsencode(root_dir)
+    except ValueError:
+        return False
+    return True
 
 
 def _url_port(url):
@@ -423,12 +455,13 @@ def running_servers(runtime_dir=None):
 
     Reads the same files `jupyter server list --json` reads:
     `jpserver-*.json`, then `nbserver-*.json`, each newest first.
-    Unparsable files (including one whose URL can't be parsed, or whose
-    pid is no positive integer within the platform's range of process
-    ids), servers listening on a UNIX socket and servers whose process
-    no longer exists are skipped. So is a file with a token whose pid is
-    another user's process, or (on Linux and macOS) a process that has
-    exited but isn't reaped yet or that started more than
+    Unparsable files (including one whose URL can't be parsed, whose
+    root directory can't be a path, or whose pid is no positive integer
+    within the platform's range of process ids), servers listening on a
+    UNIX socket and servers whose process no longer exists are skipped.
+    So is a file with a token whose pid is another user's process, or
+    (on Linux and macOS) a process that has exited but isn't reaped yet
+    or that started more than
     `_START_SLACK` seconds after the file was written (on Linux, unless
     it is the kernel's parent and listens on the file's port: see
     `_same_process`): its server is gone and the pid is another
@@ -449,7 +482,7 @@ def running_servers(runtime_dir=None):
 
 
 def _running_servers(runtime_dir=None, stale=None):
-    """`running_servers`; the stale files skipped are appended to `stale` (a list)."""
+    """`running_servers`; why each stale file was skipped is appended to `stale` (a list)."""
     if runtime_dir is None:
         runtime_dir = _runtime_dir()
         if runtime_dir is None:
@@ -745,23 +778,44 @@ def _colab_name_from_servers(kernel_id, timeout, deadline, tried=None):
             if name:
                 return name
     if tried is not None:
-        tried.append(_servers_tried(runtime_dir, servers, asked, kernel_id, len(stale)))
+        tried.append(_servers_tried(runtime_dir, servers, asked, kernel_id, stale))
     return None
 
 
-def _servers_tried(runtime_dir, servers, asked, kernel_id, stale=0):
+# why a stale server file was skipped (`_read_server_file`), for one
+# file and for several
+_STALE_REASONS = {
+    'other-user': ("pid is another user's process",
+                   "pids are other users' processes"),
+    'not-writer': ("pid is not the process that wrote it",
+                   "pids are not the processes that wrote them"),
+}
+
+
+def _stale_note(stale):
+    """The part of the lookup's message that counts the `stale` files skipped, by reason."""
+    counts = {reason: stale.count(reason) for reason in _STALE_REASONS if reason in stale}
+    if len(counts) == 1:
+        ((reason, count),) = counts.items()
+        one, several = _STALE_REASONS[reason]
+        if count == 1:
+            return f"skipped 1 server file as stale: its {one}"
+        return f"skipped {count} server files as stale: their {several}"
+    parts = ', '.join(
+        f"{count} whose {_STALE_REASONS[reason][count != 1]}" for reason, count in counts.items()
+    )
+    return f"skipped {len(stale)} server files as stale: {parts}"
+
+
+def _servers_tried(runtime_dir, servers, asked, kernel_id, stale=()):
     """
     What asking `servers` (of which `asked`) in `runtime_dir` for `kernel_id` found: nothing.
 
-    `stale` server files were skipped as stale (see `running_servers`).
+    `stale` holds the reason each server file skipped as stale was
+    skipped for (see `_read_server_file`).
     """
     where = 'no Jupyter runtime directory' if runtime_dir is None else str(runtime_dir)
-    if stale == 1:
-        skipped = ("skipped 1 server file as stale: its pid is not the "
-                   "process that wrote it")
-    else:
-        skipped = (f"skipped {stale} server files as stale: their pids are "
-                   "not the processes that wrote them")
+    skipped = _stale_note(list(stale)) if stale else ''
     if not servers:
         found = f"none asked; {skipped}" if stale else "none running"
         return f"Jupyter servers in {where} ({found})"
@@ -835,7 +889,9 @@ def _serves_cwd(server):
     try:
         cwd = Path.cwd().resolve()
         root = server.root_dir.resolve()
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
+        # ValueError: a path no file system can hold (`_read_server_file`
+        # skips such a root, but one may get past any check)
         return False
     return root == cwd or root in cwd.parents
 
@@ -851,18 +907,21 @@ def _ask_servers(kernel_id, deadline, tried):
     (a kernel started by a server runs in its notebook's folder), then
     the rest, newest first in each group. So a listed server that never
     answers (e.g., one suspended in its terminal) doesn't delay the
-    lookup. A session path that is no existing file, or is one but
-    neither a `.ipynb` file nor the path of a session of type
-    "notebook" or "file" (a console's, also a console's for a file in
-    the editor; VS Code's made-up one), gives no path; kernel ids are
-    unique, so no other server is asked then.
+    lookup. Kernel ids are unique, so once a server has a session for
+    `kernel_id`, no other server is asked. That session names the
+    notebook if its path is a `.ipynb` file or its type is "notebook"
+    or "file": its path is returned as found if the file exists, else
+    as gone (the notebook was moved or deleted outside Jupyter, or it is
+    VS Code's made-up path). A console's session (type "console", also
+    for a file in the editor) names no notebook.
 
     Returns
     -------
-    tuple of (str or None, bool)
-        The notebook's path (or `None`), and whether a server had a
-        session for `kernel_id` (it answered: if it named no notebook
-        file, the kernel has none).
+    tuple of (str or None, str or None, bool)
+        The notebook's path if it exists (or `None`); the path of a
+        notebook session whose file doesn't exist (or `None`); and
+        whether a server had a session for `kernel_id` (it answered: if
+        it named neither, the kernel has no notebook).
     """
     runtime_dir = _runtime_dir()
     stale = []
@@ -882,23 +941,35 @@ def _ask_servers(kernel_id, deadline, tried):
         path = _session_path(server, session)
         if path is None:
             continue
-        path = str(Path(path).resolve())
+        try:
+            path = str(Path(path).resolve())
+        except (OSError, RuntimeError, ValueError):
+            # e.g. a NUL in the path: no file can have it
+            tried.append(
+                f"sessions of the Jupyter servers ({_display_url(server.url)}'s "
+                f"session for kernel {kernel_id} names no usable path)"
+            )
+            return None, None, True
         # a text notebook (e.g. a `.py` file opened with Jupytext) is a
         # session whose path is no `.ipynb`: of type "file" in JupyterLab
         # and Notebook 7 (they set "notebook" only for a `.ipynb` file),
         # "notebook" in the classic Notebook; a console's is "console"
-        if (
-                (path.endswith('.ipynb') or session.get('type') in ('notebook', 'file')) and
-                os.path.isfile(path)
-        ):
-            return path, True
+        if path.endswith('.ipynb') or session.get('type') in ('notebook', 'file'):
+            if os.path.isfile(path):
+                return path, None, True
+            tried.append(
+                f"sessions of the Jupyter servers ({_display_url(server.url)}'s "
+                f"session for kernel {kernel_id} names a notebook file that "
+                f"doesn't exist: {path!r})"
+            )
+            return None, path, True
         tried.append(
             f"sessions of the Jupyter servers ({_display_url(server.url)}'s "
             f"session for kernel {kernel_id} names no notebook file: {path!r})"
         )
-        return None, True
-    tried.append(_servers_tried(runtime_dir, servers, asked, kernel_id, len(stale)))
-    return None, False
+        return None, None, True
+    tried.append(_servers_tried(runtime_dir, servers, asked, kernel_id, stale))
+    return None, None, False
 
 
 def _session_name_kind(session_name):
@@ -976,6 +1047,26 @@ def non_notebook_session():
     return session_name if kind == 'none' else None
 
 
+def _colab_session_file(tried):
+    """
+    (Colab) `JPY_SESSION_NAME`'s path if it names an existing `.ipynb` file, else `None`.
+
+    Without one, what it names (if it is set) is appended to `tried`.
+    """
+    session_name = os.environ.get('JPY_SESSION_NAME')
+    if not session_name:
+        return None
+    try:
+        path = _from_session_name(session_name)
+    except (OSError, RuntimeError, ValueError) as e:
+        tried.append(f'JPY_SESSION_NAME (cannot be resolved: {type(e).__name__})')
+        return None
+    if path.endswith('.ipynb') and os.path.isfile(path):
+        return path
+    tried.append(f'JPY_SESSION_NAME (names no .ipynb file: {path!r})')
+    return None
+
+
 def _lookup():
     """
     One lookup: `(True, path, False)` or `(False, message, no_notebook)`.
@@ -994,6 +1085,14 @@ def _lookup():
         name = _colab_name(current_kernel_id(), COLAB_LOOKUP_TIMEOUT, deadline, tried)
         if name is not None:
             return True, name, False
+        # no session for this kernel: it wasn't started from Colab's
+        # front-end, but by code on the VM that runs a notebook file in
+        # Colab's kernel (`jupyter nbconvert --execute other.ipynb`,
+        # nbclient), whose JPY_SESSION_NAME names that file, as outside
+        # Colab
+        notebook = _colab_session_file(tried)
+        if notebook is not None:
+            return True, notebook, False
         return False, ("Could not find the notebook for this kernel. Tried: "
                        + '; '.join(tried)), False
     session_name = os.environ.get('JPY_SESSION_NAME')
@@ -1006,16 +1105,17 @@ def _lookup():
     # 1. the servers: they know the notebook's current path
     kernel_id = current_kernel_id()
     answered = False
+    gone = None
     if kernel_id is None:
         tried.append('Jupyter server sessions (not running in a Jupyter kernel)')
     else:
-        found, answered = _ask_servers(kernel_id, deadline, tried)
+        found, gone, answered = _ask_servers(kernel_id, deadline, tried)
         if found is not None:
             return True, found, False
-    if kind == 'ask':
+    if kind == 'ask' and gone is None:
         if answered:
-            # the kernel's session names no notebook file (a console's):
-            # the missing file is no renamed notebook
+            # the kernel's session names no notebook (a console's): the
+            # missing file is no renamed notebook
             return False, no_notebook, True
         # no server could tell (none asked, a stale file skipped, no
         # answer): say what was tried, not "no notebook"
@@ -1024,7 +1124,12 @@ def _lookup():
                        + '; '.join(tried)), False
     # 2. JPY_SESSION_NAME, if it names an existing file
     named = None
-    if not session_name:
+    if gone is not None:
+        # the server's session names the notebook's current path; this
+        # is the name the notebook had when the kernel started, and a
+        # file of that name now is another one (renamed, then reused)
+        pass
+    elif not session_name:
         tried.append('JPY_SESSION_NAME (not set)')
     elif session_name.endswith(('/', os.sep)):
         # a session opened without a file name (nbclassic sends an empty
@@ -1051,8 +1156,12 @@ def _lookup():
         tried.append(f"VS Code's __vsc_ipynb_file__ (names no file: {vsc_path!r})")
     else:
         tried.append("VS Code's __vsc_ipynb_file__ (not set)")
-    # 4. the session's name for a file that doesn't exist: the caller
-    # warns about that file and uses the fallback Project
+    # 4. the notebook file that doesn't exist (moved or deleted outside
+    # Jupyter): the caller warns about that file and uses the fallback
+    # Project. The server's session names its current path; the
+    # session's name, the one it had when the kernel started.
+    if gone is not None:
+        return True, gone, False
     if named is not None:
         return True, named, False
     return False, ("Could not find the notebook for this kernel. Tried: "
@@ -1064,7 +1173,8 @@ def get_notebook_path(*, refresh=False):
     Get the absolute path to the current notebook.
 
     In a Colab notebook, this is the notebook's name instead (Colab
-    notebooks aren't files on the VM). The first call looks the path up
+    notebooks aren't files on the VM; a notebook file that other code
+    runs in Colab's kernel on the VM has its path). The first call looks the path up
     (see the module docstring), within `LOOKUP_BUDGET` seconds; later
     calls return the cached result, or raise the cached failure again.
 
