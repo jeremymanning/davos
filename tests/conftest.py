@@ -13,11 +13,14 @@ Environment variables:
 - ``DAVOS_TEST_KERNEL_NAME``: the kernelspec the notebooks run in (default
   ``python3``; ``colab`` is the Colab-like kernel of tests/colab).
 - ``DAVOS_TEST_NOTEBOOK_TYPE``: ``$NOTEBOOK_TYPE$`` (default ``jupyter``).
-  With ``colab``, ``JPY_SESSION_NAME`` is not set for the kernel (Colab's
-  CLI sessions don't set it; browser Colab sets it to the Drive id or GitHub URL, and davos ignores it in Colab),
-  and there is no server session, so davos uses the fallback Project; each notebook
-  gets its own ``DAVOS_HOME`` (as in the hosted run); ``colab``-marked
-  tests run and ``jupyter``-marked tests are skipped.
+  ``colab`` needs ``DAVOS_TEST_KERNEL_NAME`` to name a kernelspec that
+  runs Colab's kernel class (``pytest_sessionstart`` stops the run
+  otherwise). With ``colab``, ``JPY_SESSION_NAME`` is not set for the
+  kernel (Colab's CLI sessions don't set it; browser Colab sets it to
+  the Drive id or GitHub URL, and davos ignores it in Colab), and there
+  is no server session, so davos uses the fallback Project; each
+  notebook gets its own ``DAVOS_HOME`` (as in the hosted run);
+  ``colab``-marked tests run and ``jupyter``-marked tests are skipped.
 - ``DAVOS_TEST_KERNEL_PYTHON`` is set for the kernel to the selected
   kernelspec's interpreter.
 ``$DAVOS_SOURCE$`` is always ``checkout``: davos comes from this checkout,
@@ -325,24 +328,28 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     if notebook_type() != "colab":
         return
     if "PYTEST_CURRENT_TEST" in os.environ:
-        # a session nested in a test (pytester), which tests the runner's colab mode itself
-        # (tests/engine/test_notebook_runner.py), not davos in Colab: the outer session was checked
+        # a session nested in a test (pytester): tests/engine/test_notebook_runner.py runs the
+        # runner's colab mode in a plain kernel on purpose (its notebook never imports davos)
         return
     from jupyter_client.kernelspec import KernelSpecManager, NoSuchKernel
 
     name = kernel_name()
+    source = (
+        "DAVOS_TEST_KERNEL_NAME" if "DAVOS_TEST_KERNEL_NAME" in os.environ
+        else "the default: DAVOS_TEST_KERNEL_NAME is not set"
+    )
     try:
         argv = KernelSpecManager().get_kernel_spec(name).argv
     except NoSuchKernel as e:
         raise pytest.UsageError(
             f"DAVOS_TEST_NOTEBOOK_TYPE=colab, but there is no kernelspec {name!r} "
-            f"(DAVOS_TEST_KERNEL_NAME, default 'python3'): set DAVOS_TEST_KERNEL_NAME to a kernelspec "
+            f"({source}): set DAVOS_TEST_KERNEL_NAME to a kernelspec "
             f"that runs Colab's kernel class (google.colab._kernel.Kernel), e.g. 'colab'"
         ) from e
     if not any("google.colab._kernel" in arg for arg in argv):
         raise pytest.UsageError(
-            f"DAVOS_TEST_NOTEBOOK_TYPE=colab, but DAVOS_TEST_KERNEL_NAME={name!r} (default 'python3') is "
-            f"a kernelspec that does not run Colab's kernel class (google.colab._kernel.Kernel; its "
+            f"DAVOS_TEST_NOTEBOOK_TYPE=colab, but the notebooks' kernelspec {name!r} ({source}) "
+            f"does not run Colab's kernel class (google.colab._kernel.Kernel; its "
             f"argv is {argv}): set DAVOS_TEST_KERNEL_NAME to a Colab-like kernelspec, e.g. 'colab'"
         )
 
@@ -355,7 +362,7 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
         pytest.skip("Test requires Jupyter notebooks")
 
 
-def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+def pytest_unconfigure(config: pytest.Config) -> None:
     # only remove a DAVOS_HOME this conftest created, never a user-provided one
     if _CREATED_DAVOS_HOME is not None and os.environ.get("DAVOS_HOME") == _CREATED_DAVOS_HOME:
         shutil.rmtree(_CREATED_DAVOS_HOME, ignore_errors=True)

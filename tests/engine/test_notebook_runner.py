@@ -237,7 +237,8 @@ def test_ci_lints_every_workflow():
 
 def test_runner_colab_mode(pytester, monkeypatch):
     """DAVOS_TEST_NOTEBOOK_TYPE=colab: `$NOTEBOOK_TYPE$` is colab, `$DAVOS_SOURCE$` is checkout (C6), no
-    JPY_SESSION_NAME, colab-marked tests run and jupyter-marked ones are skipped (also by pytest)."""
+    JPY_SESSION_NAME, colab-marked tests run and jupyter-marked ones are skipped (also by pytest).
+    The kernel is plain python3: the Colab-kernel check (conftest's pytest_sessionstart) leaves nested sessions alone."""
     monkeypatch.setenv("DAVOS_TEST_NOTEBOOK_TYPE", "colab")
     monkeypatch.setenv("JPY_SESSION_NAME", "/not/this/notebook.ipynb")
     pytester.makeconftest((TESTS_DIR / "conftest.py").read_text())
@@ -254,6 +255,19 @@ def test_runner_colab_mode(pytester, monkeypatch):
     result = pytester.runpytest("test_colabmode.ipynb", "-p", "no:cacheprovider", "-rs")
     result.assert_outcomes(passed=2, skipped=1)
     result.stdout.fnmatch_lines(["*Test requires Jupyter notebooks*"])
+
+
+def test_colab_type_needs_a_colab_kernel(pytester, monkeypatch):
+    """V1: DAVOS_TEST_NOTEBOOK_TYPE=colab with a kernelspec that isn't Colab's kernel class stops the run at once."""
+    pytester.makeconftest((TESTS_DIR / "conftest.py").read_text())
+    pytester.makepyfile("def test_x():\n    pass\n")
+    monkeypatch.setenv("DAVOS_TEST_NOTEBOOK_TYPE", "colab")
+    # this run stands for a top-level one, not one nested in a test
+    monkeypatch.delenv("PYTEST_CURRENT_TEST")
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
+    assert result.ret == pytest.ExitCode.USAGE_ERROR
+    result.stderr.fnmatch_lines(["ERROR: DAVOS_TEST_NOTEBOOK_TYPE=colab, but*python3*google.colab._kernel.Kernel*"])
+    assert "test_x" not in result.stdout.str()
 
 
 _KERNEL_FD_STDERR = "import sys\nprint('cell output')\nsys.__stderr__.write('kernel-process-stderr\\n')\nsys.__stderr__.flush()\n"
