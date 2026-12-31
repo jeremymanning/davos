@@ -256,7 +256,7 @@ def test_two_views_of_the_notebook_restart_once(notebook_page):  # review M1
 
 def test_restart_without_tab_activation_uses_rest_for_this_kernel(notebook_page):  # review M3
     """Without `tabsmenu:activate-by-id` (main menu plugin disabled), with two notebooks open, the running
-    notebook can't be made the current one (JupyterLab < 4.1 would restart the current one): the JS restarts
+    notebook can't be made the current one (JupyterLab < 4.4 would restart the current one): the JS restarts
     the running notebook's kernel through the REST API, and the other notebook's kernel is untouched.
     (Shift+Enter is bound through the main menu's Run menu: the cells are run with Ctrl+Enter.)"""
     page = notebook_page("lab", [c0, c1, c2], name="a.ipynb",
@@ -929,6 +929,136 @@ def test_selected_cells_of_a_notebook_in_the_background_stay_selected(notebook_p
     page.keyboard.press("ArrowUp")
     wait_for(lambda: selection(page, "b.ipynb") == ([0], [0]), 5, message=lambda: str(both()))
 
+
+# What the browser does to a page whose window (or tab) the user has left: no focus event reaches the page, although
+# `element.focus()` still changes `document.activeElement` (seen in a headed Chromium with another tab in front).
+# Playwright's headless Chromium keeps every page focused, whatever is in front and with its focus emulation off, so a
+# test can't take the focus away for real: it drops the browser's own focus events before the page's listeners get
+# them. Events made by JavaScript arrive in a real unfocused window too: "scripted" drops JavaScript's `focus` events
+# as well, for a notebook that can't be made the current one at all.
+LEAVE_WINDOW = """(scripted) => {
+    window.__left = {scripted: scripted, dropped: 0};
+    if (window.__leave_installed) return;
+    window.__leave_installed = true;
+    for (const type of ['focus', 'blur', 'focusin', 'focusout']) {
+        window.addEventListener(type, (e) => {
+            if (window.__left && (e.isTrusted || (window.__left.scripted && type === 'focus'))) {
+                window.__left.dropped++;
+                e.stopImmediatePropagation();
+            }
+        }, true);
+    }
+}"""
+
+def leave_window(page, scripted: bool = False) -> None:
+    """The user goes to another application."""
+    page.evaluate(LEAVE_WINDOW, scripted)
+
+def return_to_window(page) -> None:
+    page.evaluate("() => { window.__left = null; }")
+
+def acts_on_current_notebook(page) -> bool:
+    """Do JupyterLab's notebook commands act on the current notebook, whichever one they are given (before 4.4)?"""
+    version = page.evaluate("() => JSON.parse(document.getElementById('jupyter-config-data').textContent).appVersion")
+    return tuple(int(n) for n in version.split(".")[:2]) < (4, 4)
+
+def user_state(page, notebook: str) -> dict[str, object]:
+    """What must not change in the notebook the user is in."""
+    return {
+        "outputs": cell_outputs(page, notebook),
+        "prompts": prompts(page, notebook),
+        "sources": sources(page, notebook),
+        "selection": selection(page, notebook),
+        "shown": _cell(page, 0, notebook).is_visible(),
+        "focus": page.evaluate(
+            "(cells) => Array.from(document.querySelectorAll(cells)).map(c => c.contains(document.activeElement))",
+            _cells(page, notebook)),
+    }
+
+def wait_restart_log(page, text: str) -> None:
+    wait_for(lambda: [line for line in console_lines(page) if text in line], 60, message=lambda: page_log(page))
+
+@pytest.mark.parametrize("scripted", [False, True], ids=["left", "never-current"])
+@pytest.mark.parametrize("when", ["before the dialog", "during the restart"])
+def test_unfocused_window_restarts_and_reruns_only_its_own_notebook(notebook_page, when, scripted):  # review 18, F1
+    """The user starts the smuggle's cell in a.ipynb, goes to b.ipynb and then to another application: before davos's
+    request, or while the kernel restarts. Only a's kernel is restarted, only a's cells are run again, and b.ipynb is
+    as the user left it. (Before the fix, JupyterLab before 4.4 restarted b's kernel, or ran b's cells.)
+
+    "never-current": a.ipynb can't be made the current notebook at all. JupyterLab before 4.4 then restarts a's kernel
+    through the REST API (before the dialog), or doesn't run the cells again (after it)."""
+    page = notebook_page("lab", [c0, c1, c2], name="a.ipynb")
+    open_notebook(page, "b.ipynb", ["import os; print('PID', os.getpid())", "print('B1 RAN')"])
+    run_cell(page, 0, notebook="b.ipynb")
+    b_pid = wait_output(page, 0, "PID ", notebook="b.ipynb")
+    refused = scripted and acts_on_current_notebook(page)
+    a_kernel = kernel_id(page, "a.ipynb")
+    page.locator(".lm-TabBar-tab", has_text="a.ipynb").first.click()
+    url = KERNEL_STATE if when == "before the dialog" else KERNEL_RESTART
+    held = hold_requests(page, url)
+    pid1 = start_conflict(page, notebook="a.ipynb")
+    if when == "during the restart":
+        assert "a.ipynb" in accept_restart_dialog(page, timeout=60)
+    wait_held(page, held, 1)
+    page.locator(".lm-TabBar-tab", has_text="b.ipynb").first.click()
+    select_cell(page, 1, notebook="b.ipynb")
+    page.wait_for_timeout(700)  # JupyterLab 4.3 gives a notebook the focus again a moment after a click
+    before = user_state(page, "b.ipynb")
+    assert before["selection"] == ([1], [1]) and before["shown"], before
+    leave_window(page, scripted)
+    page.unroute(url)  # (lets the held request go on too)
+    if when == "before the dialog" and not refused:
+        dialog = page.locator(".jp-Dialog").first
+        wait_for(lambda: dialog.is_visible() or restart_requests(page), 60, message=lambda: page_log(page))
+        assert dialog.is_visible(), page_log(page)
+        assert "kernel of a.ipynb" in dialog.inner_text()
+        return_to_window(page)
+        accept_restart_dialog(page, timeout=5)
+    if refused:
+        if when == "before the dialog":
+            wait_restart_log(page, "this notebook can't be made the current one); restarting the kernel through the server")
+        else:
+            wait_restart_log(page, "its notebook can't be made the current one); run them yourself")
+        wait_kernel_reaches_page(page, "a.ipynb")
+        assert_no_dialog(page, 3)
+        assert RERUN_YOURSELF in cell_outputs(page, "a.ipynb")[1], page_log(page)
+    else:
+        wait_for(lambda: "TC 2.3.0" in cell_outputs(page, "a.ipynb")[1] or "B1 RAN" in cell_outputs(page, "b.ipynb")[1],
+                 180, message=lambda: f"{cell_outputs(page, 'a.ipynb')}\n{page_log(page)}")
+        assert "B1 RAN" not in cell_outputs(page, "b.ipynb")[1], page_log(page)
+        assert_restarted_and_reran(page, pid1, notebook="a.ipynb")
+    page.wait_for_timeout(1000)
+    assert restart_requests(page) == [f"POST /api/kernels/{a_kernel}/restart 200"], page_log(page)
+    assert user_state(page, "b.ipynb") == before, page_log(page)
+    return_to_window(page)
+    assert rerun_pid(page, "b.ipynb") == b_pid  # b's kernel was not restarted
+    page.locator(".lm-TabBar-tab", has_text="a.ipynb").first.click()
+    assert rerun_pid(page, "a.ipynb") != pid1  # a's kernel was
+
+def test_notebook_opened_in_an_unfocused_window_is_not_restarted(notebook_page):  # wave 18
+    """The user opens b.ipynb while a.ipynb installs, and goes to another application before it is there. JupyterLab's
+    notebook commands before 4.4 then act on b.ipynb, although a.ipynb is still the page's current tab: the dialog is
+    for a.ipynb all the same, and only a's cells run again."""
+    page = notebook_page("lab", [c0, c1, c2], name="a.ipynb")
+    a_kernel = kernel_id(page, "a.ipynb")
+    held = hold_requests(page, KERNEL_STATE)
+    pid1 = start_conflict(page, notebook="a.ipynb")
+    wait_held(page, held, 1)
+    # (the file browser has the focus: no notebook is active when b.ipynb arrives)
+    page.locator(".jp-DirListing-content").first.click(position={"x": 5, "y": 200})
+    page.evaluate("() => document.activeElement.blur()")
+    leave_window(page)
+    open_notebook(page, "b.ipynb", ["print('B0 RAN')", "print('B1 RAN')"])
+    page.unroute(KERNEL_STATE)  # (lets the held request go on too)
+    dialog = page.locator(".jp-Dialog").first
+    wait_for(lambda: dialog.is_visible() or restart_requests(page), 60, message=lambda: page_log(page))
+    assert dialog.is_visible(), page_log(page)
+    assert "kernel of a.ipynb" in dialog.inner_text()
+    accept_restart_dialog(page, timeout=5)
+    assert_restarted_and_reran(page, pid1, notebook="a.ipynb")
+    page.wait_for_timeout(1000)
+    assert restart_requests(page) == [f"POST /api/kernels/{a_kernel}/restart 200"], page_log(page)
+    assert "RAN" not in "".join(cell_outputs(page, "b.ipynb")), page_log(page)
 
 @pytest.mark.parametrize("app", ["lab", "notebook"])
 @pytest.mark.parametrize("change", ["added", "deleted"])

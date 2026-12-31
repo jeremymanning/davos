@@ -207,8 +207,11 @@ JS_FUNCTIONS = DotDict({
              *   command puts the notebook in command mode when it runs the cells, where
              *   those keys are shortcuts that insert, cut or change cells.)
              *   JupyterLab < 4.4 runs the commands on the current notebook, whatever
-             *   their `widgetId`: there, make this cell's notebook the current one first
-             *   (`tabsmenu:activate-by-id`).
+             *   their `widgetId`: there, make this cell's notebook the current one just
+             *   before the commands (without showing its tab), and the user's again just
+             *   after them. If it can't be made the current one, no command is run: the
+             *   kernel is restarted through the REST API (below), or, if that happens after
+             *   the restart, the cells are not rerun.
              *   If the running cell can't be selected, run only
              *   `notebook:restart-kernel`: the cells are not rerun (the note the
              *   kernel wrote before this output says to run them). That is so if the cell
@@ -217,7 +220,7 @@ JS_FUNCTIONS = DotDict({
              *   output collapsed before this ran, and for a conflict in a code console
              *   attached to a notebook's kernel.
              * - No registry found, no way to make this notebook the current one
-             *   (no `tabsmenu:activate-by-id` and more than one notebook in the
+             *   (e.g. no `tabsmenu:activate-by-id` and more than one notebook in the
              *   page), one of the commands missing (no JupyterLab 4 release so far), or no
              *   notebook in the page that is known to use this kernel (e.g. a code console
              *   with its own kernel): restart the kernel `kernelId` through the server's
@@ -410,24 +413,38 @@ JS_FUNCTIONS = DotDict({
                 const ACTIVATE = 'tabsmenu:activate-by-id';
                 // is the tab `id` the current one?
                 const isCurrent = (commands, id) => commands.hasCommand(ACTIVATE) && commands.isToggled(ACTIVATE, {id: id});
+                // Make the tab whose content is `node` the current one. JupyterLab learns which one that is from the
+                // focus events it gets; this one makes the change at once, moves neither the focus nor the shown tab,
+                // and also arrives while the browser window doesn't have the focus (`focus()` then sends no events)
+                const makeCurrent = (node) => node.dispatchEvent(new FocusEvent('focus'));
 
                 // JupyterLab < 4.4 runs the commands on the current notebook, whatever their `widgetId` (a page of
                 // Notebook 7, whose version is 7.x, has one notebook)
                 const [major, minor] = String(config.appVersion).split('.').map(Number);
                 const usesWidgetId = major > 4 || (major === 4 && minor >= 4);
 
-                // make the running cell's notebook the current one, if the commands need that and it isn't
-                const makeCurrent = async function(commands) {
-                    if (usesWidgetId || !commands.hasCommand(ACTIVATE) || isCurrent(commands, panel.id)) {
-                        return;
+                /*
+                 * Do the notebook commands act on the running cell's notebook? Make it the
+                 * current one if they need that and it isn't. Never run a command if this is
+                 * false, and never await anything between this and a command: it would act on
+                 * another notebook.
+                 */
+                const actsOnPanel = function(commands) {
+                    if (usesWidgetId) {
+                        return true;
                     }
-                    await commands.execute(ACTIVATE, {id: panel.id});
-                    // JupyterLab makes it current a moment later. The keys typed until then go to it, so look
-                    // often (and by the clock: a background tab's timers can take a second or more)
-                    const deadline = Date.now() + 1000;
-                    while (!isCurrent(commands, panel.id) && Date.now() < deadline) {
-                        await sleep(0);
+                    const panels = Array.from(document.querySelectorAll('.jp-NotebookPanel'));
+                    if (!commands.hasCommand(ACTIVATE)) {
+                        return panels.length === 1 && panels[0] === panel;
                     }
+                    // The commands act on the last notebook that was current or, if none had the focus then, was
+                    // opened since. They are enabled only if it is the page's current tab too
+                    const acts = () => isCurrent(commands, panel.id) && commands.isEnabled('notebook:run-cell');
+                    if (!acts()) {
+                        // (if another notebook was opened since, only a change of the current one counts)
+                        panels.filter((other) => other !== panel).slice(0, 1).concat(panel).forEach(makeCurrent);
+                    }
+                    return acts();
                 };
 
                 /*
@@ -436,9 +453,8 @@ JS_FUNCTIONS = DotDict({
                  * where the keys typed next would be notebook shortcuts on it (insert, cut or
                  * delete a cell). So: call `keepFocus` first, then change the selection and start
                  * the commands (they read it as they start), and call the function `keepFocus`
-                 * returned before anything is awaited: no key can come in between. (Only if
-                 * `makeCurrent` has to change the tab, before JupyterLab 4.4, can a key come in
-                 * between, during the few ms that takes.)
+                 * returned before anything is awaited: no key can come in between. It also makes
+                 * the tab that was the current one that again (see `actsOnPanel`).
                  */
                 const keepFocus = function(commands) {
                     const focused = document.activeElement;
@@ -457,9 +473,10 @@ JS_FUNCTIONS = DotDict({
                     return function() {
                         focus();
                         if (tab && !isCurrent(commands, tab.id)) {
-                            // (nothing in a hidden tab can take the focus)
-                            commands.execute(ACTIVATE, {id: tab.id});
-                            focus();
+                            makeCurrent(tab);
+                            if (!tab.contains(document.activeElement)) {
+                                tab.dispatchEvent(new FocusEvent('blur'));  // (current, but without the focus)
+                            }
                         }
                     };
                 };
@@ -537,9 +554,11 @@ JS_FUNCTIONS = DotDict({
                         const giveFocusBackAgain = keepFocus(commands);
                         let runs = [];
                         try {
-                            await makeCurrent(commands);
                             if (!canSelect()) {
                                 throw new Error('the cell can\\'t be selected');
+                            }
+                            if (!actsOnPanel(commands)) {
+                                throw new Error('its notebook can\\'t be made the current one');
                             }
                             const active = panel.querySelector('.jp-Cell.jp-mod-active');
                             const selected = Array.from(panel.querySelectorAll('.jp-Cell.jp-mod-selected'));
@@ -636,12 +655,16 @@ JS_FUNCTIONS = DotDict({
                             return;
                         }
                         if (!commands.hasCommand(ACTIVATE) && document.querySelectorAll('.jp-NotebookPanel').length !== 1) {
-                            // JupyterLab < 4.4 would restart the current notebook's kernel
+                            // (also from JupyterLab 4.4 on, where the commands would not need that)
                             throw new Error('this notebook can\\'t be made the current one');
                         }
                         const kernel = findKernel(panel) || findKernel(document);
                         const giveFocusBack = keepFocus(commands);
-                        await makeCurrent(commands);
+                        if (!actsOnPanel(commands)) {
+                            giveFocusBack();
+                            // the command would restart another notebook's kernel
+                            throw new Error('this notebook can\\'t be made the current one');
+                        }
                         commandRun = true;
                         restarted[processId] = Infinity;
                         const wasRestarted = await restartWaitAndRun(commands, kernel, giveFocusBack);
