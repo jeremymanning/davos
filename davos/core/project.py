@@ -149,7 +149,13 @@ def _davos_config_dir():
     """
     davos_home = os.environ.get('DAVOS_HOME')
     if davos_home:
-        return Path(davos_home)
+        try:
+            # a relative one is meant from where davos was imported, also
+            # after the notebook or script changes its working directory
+            return Path(davos_home).absolute()
+        except OSError:
+            # (the working directory was deleted)
+            return Path(davos_home)
     try:
         return Path.home() / '.davos'
     except (RuntimeError, KeyError, OSError) as e:
@@ -169,8 +175,16 @@ PATHSEP = os.sep               # '/' for Unix, '\' for Windows
 PATHSEP_REPLACEMENT = "___"    # safe replacement for os.sep in dir name
 ENV_DIRNAME = 'env'
 METADATA_FILENAME = 'davos-project.json'
-# held (exclusively) while a Project's environment is created
+# held (exclusively) while a Project's environment is created, or its
+# directory moved or deleted
 LOCK_FILENAME = '.davos-project.lock'
+# how often `ensure_env()` creates a Project directory that other processes
+# delete before it is locked
+_LOCK_TRIES = 100
+# what creating a file or directory can fail with when another process deletes
+# the directory in the same moment: `mkdir(exist_ok=True)` finds it, then
+# doesn't (EEXIST); macOS opens no file in a directory being deleted (EINVAL)
+_DELETED_ERRNOS = frozenset({errno.ENOENT, errno.EEXIST, errno.EINVAL})
 RUNNING_PYTHON = f'{sys.version_info.major}.{sys.version_info.minor}'
 # removed from the environment of `python -m venv` (which also runs
 # with `-I`): on macOS it changes the interpreter the venv points to
@@ -263,29 +277,42 @@ def _create_name_metadata(metadata_file, name):
 
 
 @contextlib.contextmanager
-def _exclusive_lock(lock_path):
+def _exclusive_lock(lock_path, wait=True):
     """
-    Hold an exclusive lock on `lock_path` (waiting for other holders).
+    Hold the exclusive lock of a Project directory, the file `lock_path` in it.
 
-    The file is created if missing, never through a link. The operating
-    system releases the lock when its holder exits, so a crashed process
-    never leaves a stale lock behind.
+    It is held while the Project's environment is created and while its
+    directory is moved or deleted. The file is created if missing, never
+    through a link. The operating system releases the lock when its
+    holder exits, so a crashed process never leaves a stale lock behind
+    (only the file, which means nothing by itself).
+
+    A directory is deleted together with its lock file, so the lock
+    counts only if the file is still at `lock_path` once it is locked:
+    two processes never hold the locks of two different files there.
+
+    Raises
+    ------
+    BlockingIOError
+        If `wait` is `False` and another process holds the lock.
+    FileNotFoundError
+        If the directory is not there, or was deleted or moved while
+        this process waited.
+    OSError
+        If the file can't be opened or locked.
     """
     flags = os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0)
-    try:
-        fd = os.open(lock_path, flags, 0o644)
-    except OSError as e:
-        raise ProjectEnvironmentError(
-            f"can't open the lock file {lock_path} ({type(e).__name__}: {e})"
-        ) from e
+    fd = os.open(lock_path, flags, 0o644)
     try:
         if os.name == 'nt':
             import msvcrt    # pylint: disable=import-error
             while True:
                 try:
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    msvcrt.locking(fd, msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
                     break
-                except OSError:
+                except OSError as e:
+                    if not wait:
+                        raise BlockingIOError(errno.EAGAIN, 'locked', str(lock_path)) from e
                     # LK_LOCK gives up after ~10 seconds; keep waiting
                     continue
             try:
@@ -295,8 +322,11 @@ def _exclusive_lock(lock_path):
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:
             import fcntl
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
+                # (raises `FileNotFoundError` if nothing is there)
+                if not os.path.samestat(os.fstat(fd), os.lstat(lock_path)):
+                    raise FileNotFoundError(errno.ENOENT, 'replaced while waiting', str(lock_path))
                 yield
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
@@ -335,27 +365,103 @@ def _check_project_location(project_dir, safe_name):
         )
 
 
+def _delete_path(path):
+    """Delete the file, link (not its target) or directory tree at `path`."""
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _delete_project_dir(project_dir, only_unused=False):
+    """
+    Delete a Project directory, never while another process holds its lock.
+
+    With `only_unused`, only if nothing in it has to be kept (see
+    `_dir_is_unused()`), which is checked with the lock held. The
+    metadata goes after everything else, so a deletion that fails or is
+    interrupted leaves a directory that is still known by its name.
+    Another process may start to use the directory again as soon as its
+    lock file is gone: then the directory stays, with its name.
+
+    The caller has made sure that `project_dir` is a real directory in
+    `DAVOS_PROJECT_DIR` (`_check_project_location()`) and not the running
+    interpreter's (`_holds_running_python()`).
+
+    Raises
+    ------
+    BlockingIOError
+        If another process holds the lock (nothing is deleted).
+    OSError
+        If something can't be deleted (`FileNotFoundError` if the
+        directory is not there).
+    """
+    metadata_file = project_dir.joinpath(METADATA_FILENAME)
+    lock_path = project_dir.joinpath(LOCK_FILENAME)
+    if not only_unused and os.path.lexists(lock_path) and not _is_regular_file(lock_path):
+        # nobody can hold that one
+        _delete_path(lock_path)
+    with _exclusive_lock(lock_path, wait=False):
+        if only_unused:
+            if not _dir_is_unused(project_dir):
+                return
+            entries = [project_dir.joinpath('.DS_Store')]
+        else:
+            entries = [
+                entry for entry in project_dir.iterdir()
+                if entry.name not in (METADATA_FILENAME, LOCK_FILENAME)
+            ]
+        for entry in entries:
+            _delete_path(entry)
+        name = _metadata_name(project_dir)
+        _delete_path(metadata_file)
+        if os.name != 'nt':
+            lock_path.unlink()
+    if os.name == 'nt':
+        # an open file can't be deleted there (nor one another process
+        # has opened meanwhile)
+        with contextlib.suppress(PermissionError):
+            lock_path.unlink(missing_ok=True)
+    try:
+        project_dir.rmdir()
+    except OSError as e:
+        # another process put something there meanwhile: the directory
+        # keeps its name (unless that process wrote one)
+        if name is not None:
+            with contextlib.suppress(OSError):
+                _create_name_metadata(metadata_file, name)
+        if e.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+            raise
+
+
 def _remove_dir_if_empty(dirpath):
     """
     Remove `dirpath` if it is an unused real Project directory.
 
-    Unused: nothing in it but a `.DS_Store` file and metadata holding
-    only the Project's name (see `_dir_is_unused()`).
+    Unused: nothing in it but a `.DS_Store` file, metadata holding only
+    the Project's name and a lock file that no process holds (see
+    `_dir_is_unused()`).
     """
     if dirpath.is_symlink() or not dirpath.is_dir() or not _dir_is_unused(dirpath):
         return
-    name = _metadata_name(dirpath)
+    # (e.g. another process is creating the environment)
     with contextlib.suppress(OSError):
-        dirpath.joinpath('.DS_Store').unlink(missing_ok=True)
-        dirpath.joinpath(METADATA_FILENAME).unlink(missing_ok=True)
-        try:
-            dirpath.rmdir()
-        except OSError:
-            # another process put something there meanwhile: the
-            # directory keeps its name (unless that process wrote one)
-            if name is not None:
-                with contextlib.suppress(OSError):
-                    _create_name_metadata(dirpath.joinpath(METADATA_FILENAME), name)
+        _delete_project_dir(dirpath, only_unused=True)
+
+
+def _holds_running_python(directory):
+    """
+    Whether the environment of the interpreter running davos is `directory` or inside it.
+
+    Its environment (`sys.prefix`) and the one that was made from
+    (`sys.base_prefix`, e.g. a conda Project's for a venv made with the
+    Project's Python): davos never deletes, moves or rebuilds either.
+    """
+    for prefix in (sys.prefix, sys.exec_prefix, sys.base_prefix, sys.base_exec_prefix):
+        path = Path(prefix).resolve()
+        if any(same_path(parent, directory) for parent in (path, *path.parents)):
+            return True
+    return False
 
 
 def _conda_creator():
@@ -706,8 +812,7 @@ class Project(metaclass=ProjectChecker):
                     "its installed packages; remove the Project with "
                     f"davos.get_project({self.name!r}).remove() and smuggle again."
                 )
-            self._prepare_project_dir()
-            with _exclusive_lock(self.project_dir / LOCK_FILENAME):
+            with self._creation_lock():
                 # another process may have created it while this one waited
                 if self.kind is None:
                     self._create_env()
@@ -787,8 +892,36 @@ class Project(metaclass=ProjectChecker):
                 ) from e
         return target
 
+    @contextlib.contextmanager
+    def _creation_lock(self):
+        """
+        Hold the Project directory's lock, creating the directory if needed.
+
+        Another process can delete the directory (unused so far) between
+        its creation and the moment this process has the lock, e.g. when
+        it exits: then it is created again.
+        """
+        lock_path = self.project_dir / LOCK_FILENAME
+        with contextlib.ExitStack() as stack:
+            for tries_left in reversed(range(_LOCK_TRIES)):
+                try:
+                    self._prepare_project_dir()
+                    stack.enter_context(_exclusive_lock(lock_path))
+                    break
+                except ProjectEnvironmentError as e:
+                    if getattr(e.__cause__, 'errno', None) not in _DELETED_ERRNOS or not tries_left:
+                        raise
+                except OSError as e:
+                    if e.errno not in _DELETED_ERRNOS or not tries_left:
+                        raise ProjectEnvironmentError(
+                            f"can't open the lock file {lock_path} ({type(e).__name__}: {e})"
+                        ) from e
+            # (that process may have deleted the metadata only)
+            self._prepare_project_dir()
+            yield
+
     def _prepare_project_dir(self):
-        """Make sure the Project directory exists and is writable."""
+        """Make sure the Project directory exists, is writable and has metadata."""
         if DAVOS_CONFIG_DIR == NO_HOME_DIR:
             raise ProjectEnvironmentError(
                 _unusable_home_message(self.project_dir, None)
@@ -800,9 +933,12 @@ class Project(metaclass=ProjectChecker):
                 _unusable_home_message(self.project_dir, e)
             ) from e
         if not os.access(self.project_dir, os.W_OK | os.X_OK):
-            raise ProjectEnvironmentError(_unusable_home_message(
-                self.project_dir, PermissionError("directory is not writable")
-            ))
+            error = PermissionError("directory is not writable")
+            if not self.project_dir.exists() or os.access(self.project_dir, os.W_OK | os.X_OK):
+                error = FileNotFoundError(errno.ENOENT, "directory was deleted")
+            raise ProjectEnvironmentError(
+                _unusable_home_message(self.project_dir, error)
+            ) from error
         if not self.metadata_file.exists():
             # the directory is identified by its name from the start, also
             # if creating the environment is interrupted; never replaces
@@ -895,7 +1031,7 @@ class Project(metaclass=ProjectChecker):
         # links were refused by `_check_location()`
         if not env_dir.exists():
             return
-        if any(same_path(env_dir, p) for p in (sys.prefix, sys.base_prefix)):
+        if _holds_running_python(env_dir):
             raise ProjectEnvironmentError(
                 f"{env_dir} is the running interpreter's environment; davos "
                 "never creates or changes a Project environment there"
@@ -965,6 +1101,12 @@ class Project(metaclass=ProjectChecker):
                 f"can't create the environment of Project {self.name!r} in "
                 f"{self.env_dir} ({type(e).__name__}: {e})"
             ) from e
+        except BaseException:
+            # e.g. interrupted by the user (the tool was stopped): nothing
+            # half-built stays, unless it was complete by then
+            if self.kind is None:
+                shutil.rmtree(self.env_dir, ignore_errors=True)
+            raise
 
     # ------------------------------------------------------------------
     # activation
@@ -1114,6 +1256,26 @@ class Project(metaclass=ProjectChecker):
         """Return pip-freeze-like output for the Project."""
         return '\n'.join('=='.join(pkg) for pkg in self.installed_packages)
 
+    def _refuse_if_running_here(self, action):
+        """
+        Refuse to delete or move the environment of the interpreter running davos.
+
+        Raises
+        ------
+        davos.core.exceptions.ProjectEnvironmentError
+            If that environment is in the Project's directory. The
+            message says to do it from another Python.
+        """
+        if not _holds_running_python(self.project_dir):
+            return
+        parent = self._read_metadata().get('parent_executable')
+        example = f" (e.g., {parent})" if isinstance(parent, str) and Path(parent).is_file() else ""
+        raise ProjectEnvironmentError(
+            f"davos is running in the environment of Project {self.name!r} "
+            f"({sys.executable}) and never {action} the environment it runs in. "
+            f"Do this in davos run by another Python{example}."
+        )
+
     def remove(self, yes=False):
         """
         Delete the project and all installed packages.
@@ -1143,8 +1305,13 @@ class Project(metaclass=ProjectChecker):
         *must* be explicitly passed to delete the project. This serves
         as a safeguard against unintentionally deleting a project, since
         non-interactive mode disables all user input and confirmation.
+
+        A Project can't be removed by davos running in the Project's own
+        Python, or while another process is creating its environment
+        (`ProjectEnvironmentError`).
         """
         _check_project_location(self.project_dir, self.safe_name)
+        self._refuse_if_running_here('removes')
         if not yes:
             if config.noninteractive:
                 raise DavosProjectError(
@@ -1161,17 +1328,25 @@ class Project(metaclass=ProjectChecker):
         # the environment's paths go away with it
         self.deactivate()
         try:
-            shutil.rmtree(self.project_dir)
-        except BaseException:
+            _delete_project_dir(self.project_dir)
+        except BaseException as e:
             # still `config.project`: keep using what is left
             if was_active:
                 self.activate()
+            if isinstance(e, BlockingIOError):
+                raise ProjectEnvironmentError(self._busy_message()) from e
             raise
-        if self == config.project:
-            self._claim_dir()
         # still the active Project: a new environment is added to
         # `sys.path` when `ensure_env()` creates it
         self._active = was_active
+        if self == config.project:
+            self._claim_dir()
+
+    def _busy_message(self):
+        return (
+            f"another process is creating, moving or deleting the environment of "
+            f"Project {self.name!r} ({self.project_dir}). Try again when it is done."
+        )
 
     def rename(self, new_name):
         """
@@ -1219,6 +1394,10 @@ class Project(metaclass=ProjectChecker):
         inside it (console-script entry points) keep the old path in
         their shebang lines, so they may stop working; imports from the
         environment are unaffected.
+
+        A Project can't be renamed by davos running in the Project's own
+        Python, or while another process is creating its environment
+        (`ProjectEnvironmentError`).
         """
         new_project_name, new_project_type = _get_project_name_type(new_name)
         if new_project_name == self.name:
@@ -1227,6 +1406,7 @@ class Project(metaclass=ProjectChecker):
         new_safe_name = _project_folder(new_project_name)
         new_project_dir = DAVOS_PROJECT_DIR.joinpath(new_safe_name)
         _check_project_location(self.project_dir, self.safe_name)
+        self._refuse_if_running_here('moves')
         _check_project_location(new_project_dir, new_safe_name)
         _check_folder_owner(new_project_name, new_safe_name, own_folder=self.safe_name)
         moving = new_project_dir != self.project_dir
@@ -1243,26 +1423,40 @@ class Project(metaclass=ProjectChecker):
                "is non-empty. To use this name for another project, first "
                "`.remove()` the existing project."
             )
+        if moving and not respelling:
+            # an unused directory there (at most a name) makes way
+            _remove_dir_if_empty(new_project_dir)
+            if new_project_dir.exists():
+                raise DavosProjectError(
+                    f"another process has just started to use a Project named "
+                    f"{new_project_name!r}. Use another name, or `.remove()` that "
+                    "project first."
+                )
         was_active = self._active
         # the old paths stop existing once the directory is moved
         self.deactivate()
         try:
-            if moving:
-                if not respelling:
-                    # an unused directory there (only a name) makes way
-                    _remove_dir_if_empty(new_project_dir)
-                # rename the project directory
-                self.project_dir.rename(new_project_dir)
-            try:
-                _set_metadata_name(new_project_dir, new_project_name)
-            except OSError:
-                # the directory must not keep the old name in its new place
+            # (Windows moves no directory with an open file in it: neither
+            # with this lock held nor while another process holds it)
+            with (
+                    _exclusive_lock(self.project_dir / LOCK_FILENAME, wait=False)
+                    if os.name != 'nt' else contextlib.nullcontext()
+            ):
                 if moving:
-                    new_project_dir.rename(self.project_dir)
-                raise
-        except OSError:
+                    # rename the project directory
+                    self.project_dir.rename(new_project_dir)
+                try:
+                    _set_metadata_name(new_project_dir, new_project_name)
+                except BaseException:
+                    # the directory must not keep the old name in its new place
+                    if moving:
+                        new_project_dir.rename(self.project_dir)
+                    raise
+        except BaseException as e:
             if was_active:
                 self.activate()
+            if isinstance(e, BlockingIOError):
+                raise ProjectEnvironmentError(self._busy_message()) from e
             raise
         # reload self with new name and type. Note: don't really *need*
         # to do this if `isinstance(self, new_project_type)`, but this
@@ -1413,13 +1607,20 @@ def _metadata_is_name_only(metadata_file):
     return isinstance(document, dict) and set(document) <= {'name'}
 
 
+def _is_regular_file(path):
+    """Whether `path` is a regular file itself (no link to one)."""
+    return path.is_file() and not path.is_symlink()
+
+
 def _dir_is_unused(path):
     """
     Whether a Project directory holds nothing davos has to keep.
 
-    It may contain a `.DS_Store` file and metadata holding only the
+    It may contain a `.DS_Store` file, metadata holding only the
     Project's name (written when a notebook/script Project's directory
-    is created), nothing else.
+    is created) and the lock file (left by a creation that failed),
+    nothing else. Another process may hold that lock, and so be about to
+    use the directory: `_delete_project_dir()` checks that.
     """
     try:
         entries = list(path.iterdir())
@@ -1429,6 +1630,8 @@ def _dir_is_unused(path):
         if entry.name == '.DS_Store':
             continue
         if entry.name == METADATA_FILENAME and _metadata_is_name_only(entry):
+            continue
+        if entry.name == LOCK_FILENAME and _is_regular_file(entry):
             continue
         return False
     return True
@@ -1804,9 +2007,24 @@ class _FoundPath(str):
     The current notebook's path (from the notebook lookup) or script's
     path (from `__main__.__file__`): `_get_project_name_type` expands
     neither `$NAME` nor `~` in it, since they are part of the file's
-    real name (`we ird$HOME.ipynb`). Names a user types are expanded.
+    real name (`we ird$HOME.ipynb`), and accepts `:` and a backslash in it
+    (except on Windows). Names a user types are expanded, and may contain
+    neither, unless they are an existing Project's (`_names_known_file`).
     """
     __slots__ = ()
+
+
+def _names_known_file(name):
+    """
+    Whether `name` is, letter for letter, the name of a notebook/script Project that exists.
+
+    Such a name (`davos.project.name`, or one from `davos.all_projects`)
+    is a file's real path, as davos found it: `get_project(name)` must
+    lead to that Project, whatever characters the path has.
+    """
+    if not (os.path.isabs(name) and name.endswith(('.ipynb', '.py'))) or '\0' in name:
+        return False
+    return _metadata_name(DAVOS_PROJECT_DIR.joinpath(project_dirname(name))) == name
 
 
 def _expanded(project_name, found):
@@ -1848,7 +2066,8 @@ def _get_project_name_type(project_name):
         will be `AbstractProject`. Otherwise, it will be
         `ConcreteProject`.
     """
-    # a path davos found (the notebook's or script's), not one to expand
+    # a path davos found (the notebook's or script's), now or when it made
+    # that file's Project: taken as it is
     found = isinstance(project_name, _FoundPath)
     if isinstance(project_name, (Path, _FoundPath)):
         # if user passed a pathlib.Path, convert it to a str so it can
@@ -1870,16 +2089,20 @@ def _get_project_name_type(project_name):
         # name (a simple name, a path to a file on the VM, a Project
         # directory name) is handled as in Jupyter below.
         return project_name, ConcreteProject
-    if (
-            project_name == '' or
-            ':' in project_name or
-            # disallow backslash on non-Windows systems only
-            ('\\' in project_name and os.name != 'nt')
-    ):
+    found = found or _names_known_file(project_name)
+    if os.name == 'nt':
+        # (there, a backslash separates the parts of a path)
+        invalid_chars = ':'
+    else:
+        invalid_chars = '' if found else ':\\'
+    if project_name == '' or any(char in project_name for char in invalid_chars):
         raise DavosProjectError(
-            f"Invalid project name: '{project_name}'. Names for both Jupyter "
-            "notebooks and davos Projects must be at least one character and "
-            "may not contain ':' or '\\'."
+            f"Invalid project name: '{project_name}'. A project name (or "
+            "notebook or script path) you give davos must be at least one "
+            "character and may not contain ':' or '\\'. A notebook or script "
+            "whose own path contains one gets its Project when it imports "
+            "davos; while that Project exists, its full name (the file's "
+            "absolute path) is accepted."
         )
     if '\0' in project_name:
         raise DavosProjectError(
@@ -2159,6 +2382,18 @@ def get_project(project_name, create=False):
     return None
 
 
+def _prune_dir(dirname):
+    """Delete the Project directory `dirname`; no error if another process has just done so."""
+    project_dir = DAVOS_PROJECT_DIR.joinpath(dirname)
+    # (again: the user may have taken a while to confirm)
+    _check_project_location(project_dir, dirname)
+    try:
+        _delete_project_dir(project_dir)
+    except FileNotFoundError:
+        if project_dir.exists():
+            raise
+
+
 def prune_projects(yes=False):
     """
     Remove unused local projects.
@@ -2188,6 +2423,10 @@ def prune_projects(yes=False):
        behavior is for empty projects to be removed automatically when
        the interpreter is shut down -- they're only checked for and
        dealt with here as a fallback in case one somehow sneaks through.
+    3. A project whose environment the running interpreter belongs to is
+       never removed, nor one whose environment another process is
+       creating: with a warning, it is skipped (or, when confirming each
+       removal, the latter is shown as "failed to remove").
     """
     if config.noninteractive and not yes:
         raise DavosProjectError(
@@ -2223,20 +2462,40 @@ def prune_projects(yes=False):
             # the project is notebook-specific and the associated
             # notebook does not exist (i.e., it's an "AbstractProject"):
             # mark it for removal
+            if _holds_running_python(project_dir):
+                # never delete the environment davos runs in
+                warnings.warn(
+                    f"Skipping {project_dir}: davos is running in the environment "
+                    f"of Project {name!r} ({sys.executable}). To remove it, do "
+                    "this in davos run by another Python.",
+                    category=UserWarning
+                )
+                continue
             to_remove[project_dir.name] = name
             continue
         if _dir_is_unused(project_dir):
             # if the project directory is somehow unused (empty, or only
-            # its name), clean it up (see "Notes" section of docstring).
-            # Uses `shutil.rmtree()` rather than `Path.rmdir()` to
-            # account for potential `.DS_Store` files if the project
-            # directory was ever opened in Finder on a Mac
-            shutil.rmtree(project_dir, ignore_errors=True)
+            # its name), clean it up (see "Notes" section of docstring)
+            _remove_dir_if_empty(project_dir)
 
     if yes:
         # don't list to-be-removed projects or prompt for confirmation
         for dirname in to_remove:
-            shutil.rmtree(DAVOS_PROJECT_DIR.joinpath(dirname))
+            try:
+                _prune_dir(dirname)
+            except BlockingIOError:
+                warnings.warn(
+                    f"Skipping {DAVOS_PROJECT_DIR.joinpath(dirname)}: another "
+                    "process is using it",
+                    category=UserWarning
+                )
+            except (OSError, ProjectEnvironmentError) as e:
+                # go on with the others
+                warnings.warn(
+                    f"Could not remove {DAVOS_PROJECT_DIR.joinpath(dirname)} "
+                    f"({type(e).__name__}: {e})",
+                    category=UserWarning
+                )
     elif to_remove:
         # escape codes for styled output
         ansi_bold = '\033[1m'
@@ -2262,8 +2521,8 @@ def prune_projects(yes=False):
             remove = prompt_input(prompt, default='y')
             if remove:
                 try:
-                    shutil.rmtree(DAVOS_PROJECT_DIR.joinpath(dirname))
-                except OSError:
+                    _prune_dir(dirname)
+                except (OSError, ProjectEnvironmentError):
                     statuses[i] = f"{ansi_bold}{ansi_yellow}failed to remove{ansi_reset}"
                 else:
                     statuses[i] = f"{ansi_bold}{ansi_red}removed{ansi_reset}"

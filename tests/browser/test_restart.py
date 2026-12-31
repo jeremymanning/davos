@@ -1144,6 +1144,252 @@ def test_notebook_opened_in_an_unfocused_window_is_not_restarted(notebook_page):
     assert restart_requests(page) == [f"POST /api/kernels/{a_kernel}/restart 200"], page_log(page)
     assert "RAN" not in "".join(cell_outputs(page, "b.ipynb")), page_log(page)
 
+def rename_in_file_browser(page, name: str) -> None:
+    """Start renaming the file `name` in the file browser (its inline editor; the old name's stem is selected)."""
+    page.locator(".jp-DirListing-itemText", has_text=name).first.click()
+    page.keyboard.press("F2")
+    page.locator(".jp-DirListing-editor").wait_for(state="visible", timeout=10_000)
+
+
+def files(page) -> list[str]:
+    return sorted(p.name for p in info(page).root.iterdir() if p.suffix == ".txt")
+
+
+@pytest.mark.parametrize("asks", [True, False])
+def test_renaming_a_file_during_the_rerun_is_not_disturbed(notebook_page, asks):  # review 19, F1
+    """The user is typing a file's new name in the file browser when davos runs the cells again: the editor stays open
+    with the text, the file isn't renamed yet, and the next keys go there. (Before the fix, davos took the focus away
+    from it, which renames the file to what was typed so far, and the next keys went to the list of files.) `asks`
+    false: JupyterLab restarts the kernel without its dialog ("Do not ask me again."), so davos's JavaScript acts
+    twice while the editor is open, before the restart too."""
+    page = notebook_page("lab", [c0, c1, c2], name="a.ipynb")
+    (info(page).root / "keep.txt").write_text("x\n")
+    page.locator("[data-command='filebrowser:refresh'], [title='Refresh the file browser']").first.click()
+    page.locator(".jp-DirListing-itemText", has_text="keep.txt").first.wait_for(timeout=20_000)
+    if not asks:
+        tick_do_not_ask_again(page)
+        wait_kernel_reaches_page(page, "a.ipynb")
+    before = len(restart_requests(page))
+    states = [] if asks else hold_requests(page, KERNEL_STATE)
+    restarts = hold_requests(page, KERNEL_RESTART)
+    pid1 = start_conflict(page, notebook="a.ipynb")
+    editor = page.locator(".jp-DirListing-editor")
+    if asks:
+        assert "a.ipynb" in accept_restart_dialog(page, timeout=60)
+        wait_held(page, restarts, 1)
+        rename_in_file_browser(page, "keep.txt")
+        page.keyboard.type("zz")
+    else:
+        wait_held(page, states, 1)
+        rename_in_file_browser(page, "keep.txt")
+        page.keyboard.type("z")
+        for n in (1, 2):
+            wait_held(page, states, n)
+            states[n - 1].continue_()
+        dialog = page.locator(".jp-Dialog").first
+        wait_for(lambda: page.wait_for_timeout(1) or restarts or dialog.is_visible(), 60, message=lambda: page_log(page))
+        if dialog.is_visible():  # (JupyterLab before 4.3 always asks, and the dialog takes the focus)
+            assert acts_on_current_notebook(page), page_log(page)
+            accept_restart_dialog(page, timeout=5)
+            wait_held(page, restarts, 1)
+            (info(page).root / "z.txt").rename(info(page).root / "keep.txt")
+            page.locator("[data-command='filebrowser:refresh'], [title='Refresh the file browser']").first.click()
+            page.locator(".jp-DirListing-itemText", has_text="keep.txt").first.wait_for(timeout=20_000)
+            rename_in_file_browser(page, "keep.txt")
+            page.keyboard.type("z")
+        assert editor.is_visible() and files(page) == ["keep.txt"], (files(page), page_log(page))
+        page.keyboard.type("z")
+    assert editor.input_value() == "zz.txt" and files(page) == ["keep.txt"], page_log(page)
+    restarts[0].continue_()
+    assert_restarted_and_reran(page, pid1, "a.ipynb")
+    page.wait_for_timeout(1000)
+    assert editor.is_visible() and files(page) == ["keep.txt"], (files(page), page_log(page))
+    page.keyboard.type("final")
+    assert editor.input_value() == "zzfinal.txt", page_log(page)
+    page.keyboard.press("Enter")
+    wait_for(lambda: files(page) == ["zzfinal.txt"], 10, message=lambda: f"{files(page)}\n{page_log(page)}")
+    assert page.locator(".lm-DockPanel-tabBar .lm-TabBar-tab").count() == 1  # (Enter didn't open a file)
+    assert len(restart_requests(page)) == before + 1, page_log(page)
+
+
+def open_dialog(page, menu: str, item: str) -> None:
+    page.locator(".lm-MenuBar-item", has_text=menu).first.click()
+    page.locator(".lm-Menu-itemLabel", has_text=item).first.click()
+    page.locator(".jp-Dialog").first.wait_for(state="visible", timeout=10_000)
+
+
+def restart_log(page) -> list[str]:
+    """What davos's restart JavaScript wrote to the console about a restart or rerun it did not do as usual."""
+    return [line for line in console_lines(page) if "davos: " in line and "restart" in line]
+
+
+B_CELLS = ["import os; print('PID', os.getpid())", "print('B1 RAN')"]
+
+
+@pytest.mark.parametrize("dialog", ["about", "rename"])
+@pytest.mark.parametrize("when", ["before the dialog", "during the restart"])
+def test_open_dialog_delays_the_restart_and_the_rerun(notebook_page, when, dialog):  # review 19, F2
+    """The user is in b.ipynb with a JupyterLab dialog open when davos's JavaScript acts for a.ipynb. JupyterLab before
+    4.4 can't act on a.ipynb then: davos waits until the dialog is closed, and goes on as usual (later releases show
+    the restart dialog after it, or run the cells at once). Keys typed in the dialog go there. (Before the fix, a's
+    kernel was restarted without a question, or its cells were not run again.)"""
+    page = notebook_page("lab", [c0, c1, c2], name="a.ipynb")
+    open_notebook(page, "b.ipynb", B_CELLS)
+    run_cell(page, 0, notebook="b.ipynb")
+    b_pid = wait_output(page, 0, "PID ", notebook="b.ipynb")
+    waits = acts_on_current_notebook(page)
+    a_kernel = kernel_id(page, "a.ipynb")
+    page.locator(".lm-TabBar-tab", has_text="a.ipynb").first.click()
+    url = KERNEL_STATE if when == "before the dialog" else KERNEL_RESTART
+    held = hold_requests(page, url)
+    pid1 = start_conflict(page, notebook="a.ipynb")
+    if when == "during the restart":
+        assert "a.ipynb" in accept_restart_dialog(page, timeout=60)
+    wait_held(page, held, 1)
+    go_to_cell(page, 1, "b.ipynb")
+    before = user_state(page, "b.ipynb")
+    del before["focus"]  # (choosing from the menu takes it out of the cell)
+    if dialog == "about":
+        open_dialog(page, "Help", "About JupyterLab")
+    else:
+        open_dialog(page, "File", "Rename Notebook")
+        page.locator(".jp-Dialog input").first.fill("")
+    page.unroute(url)  # (lets the held request go on too)
+    typed_name = ""
+    ends = time.monotonic() + 6
+    while time.monotonic() < ends:  # davos's JavaScript has long asked the server, or the new kernel is there
+        if dialog == "rename" and len(typed_name) < 40:
+            page.keyboard.press("c")
+            typed_name += "c"
+        page.wait_for_timeout(100)
+    assert page.locator(".jp-Dialog").count() == 1 and restart_log(page) == [], page_log(page)
+    if when == "before the dialog":
+        assert restart_requests(page) == [], page_log(page)
+    elif waits:
+        wait_kernel_reaches_page(page, "a.ipynb")
+        assert "TC 2.3.0" not in cell_outputs(page, "a.ipynb")[1], page_log(page)
+    else:
+        wait_for(lambda: "TC 2.3.0" in cell_outputs(page, "a.ipynb")[1], 180, message=lambda: page_log(page))
+    if dialog == "about":
+        page.keyboard.press("Escape")
+        b_name = "b.ipynb"
+    else:
+        assert page.locator(".jp-Dialog input").first.input_value() == typed_name, page_log(page)
+        page.keyboard.type(".ipynb")
+        page.keyboard.press("Enter")
+        b_name = f"{typed_name}.ipynb"
+        wait_for(lambda: (info(page).root / b_name).exists(), 10, message=lambda: page_log(page))
+    if when == "before the dialog":
+        wait_for(lambda: "Restart" in "".join(page.locator(".jp-Dialog").all_inner_texts()), 20,
+                 message=lambda: page_log(page))
+        assert restart_requests(page) == [], page_log(page)
+        assert "kernel of a.ipynb" in accept_restart_dialog(page, timeout=5)
+    assert_restarted_and_reran(page, pid1, notebook="a.ipynb")
+    page.wait_for_timeout(1000)
+    assert restart_requests(page) == [f"POST /api/kernels/{a_kernel}/restart 200"], page_log(page)
+    assert restart_log(page) == [], page_log(page)
+    after = user_state(page, b_name)
+    del after["focus"]
+    assert after == before, page_log(page)
+    assert rerun_pid(page, b_name) == b_pid  # b's kernel was not restarted
+
+
+@pytest.mark.parametrize("when", ["before the dialog", "during the restart"])
+def test_two_notebooks_with_a_conflict_each_ask_and_rerun(notebook_page, when):  # review 19, F2
+    """Two notebooks hit a conflict. b's restart confirmation is open when a's request arrives, or when a's kernel has
+    restarted. Each kernel is restarted once, after its own confirmation, and each notebook's cells run again."""
+    page = notebook_page("lab", [c0, c1, c2], name="a.ipynb")
+    open_notebook(page, "b.ipynb", [c0, c1, c2])
+    waits = acts_on_current_notebook(page)
+    kernels = {name: kernel_id(page, name) for name in ("a.ipynb", "b.ipynb")}
+    # b is ready for its conflict
+    for i in (0, 1):
+        run_cell(page, i, notebook="b.ipynb")
+    wait_output(page, 1, "TC 2.4.0", notebook="b.ipynb")
+    b_pid = wait_output(page, 0, "PID ", notebook="b.ipynb")
+    edit_cell(page, 1, c1_new, notebook="b.ipynb")
+    page.locator(".lm-TabBar-tab", has_text="a.ipynb").first.click()
+    url = re.compile(rf"/api/kernels/{kernels['a.ipynb']}" + ("$" if when == "before the dialog" else r"/restart(\?.*)?$"))
+    held = hold_requests(page, url)
+    a_pid = start_conflict(page, notebook="a.ipynb")
+    if when == "during the restart":
+        assert "kernel of a.ipynb" in accept_restart_dialog(page, timeout=60)
+    wait_held(page, held, 1)
+    go_to_cell(page, 1, "b.ipynb")
+    run_cell(page, 1, wait=False, notebook="b.ipynb")
+    dialog = page.locator(".jp-Dialog").first
+    dialog.wait_for(state="visible", timeout=60_000)
+    assert "kernel of b.ipynb" in dialog.inner_text()
+    page.unroute(url)  # (lets the held request go on too)
+    page.wait_for_timeout(5000)
+    assert page.locator(".jp-Dialog").count() == 1 and "kernel of b.ipynb" in dialog.inner_text(), page_log(page)
+    assert restart_log(page) == [], page_log(page)
+    a_restart, b_restart = (f"POST /api/kernels/{kernels[name]}/restart 200" for name in ("a.ipynb", "b.ipynb"))
+    assert restart_requests(page) == ([] if when == "before the dialog" else [a_restart]), page_log(page)
+    if when == "during the restart" and waits:
+        assert "TC 2.3.0" not in cell_outputs(page, "a.ipynb")[1], page_log(page)
+    # (not `accept_restart_dialog()`: a's dialog can take the place of b's at once)
+    dialog.locator("button.jp-mod-accept").click()
+    if when == "before the dialog":
+        wait_for(lambda: "kernel of a.ipynb" in "".join(page.locator(".jp-Dialog").all_inner_texts()), 20,
+                 message=lambda: page_log(page))
+        assert a_restart not in restart_requests(page), page_log(page)
+        accept_restart_dialog(page, timeout=5)
+    assert_restarted_and_reran(page, a_pid, notebook="a.ipynb")
+    assert_restarted_and_reran(page, b_pid, notebook="b.ipynb")
+    assert_no_dialog(page, 3)
+    assert sorted(restart_requests(page)) == sorted([a_restart, b_restart]), page_log(page)
+    assert restart_log(page) == [], page_log(page)
+
+
+def test_request_that_ends_behind_an_open_dialog_restarts_nothing(notebook_page):  # review 19, F2
+    """The kernel stops waiting while another dialog is open: no kernel is restarted, then or when the dialog is
+    closed. (JupyterLab from 4.4 on has queued its restart dialog by then: it is shown, and cancelled here.)"""
+    page = notebook_page("lab", [c0 + "\ndavos.config.restart_timeout = 12", c1, c2], name="a.ipynb")
+    open_notebook(page, "b.ipynb", B_CELLS)
+    waits = acts_on_current_notebook(page)
+    page.locator(".lm-TabBar-tab", has_text="a.ipynb").first.click()
+    held = hold_requests(page, KERNEL_STATE)
+    start_conflict(page, notebook="a.ipynb")
+    wait_held(page, held, 1)
+    go_to_cell(page, 1, "b.ipynb")
+    open_dialog(page, "Help", "About JupyterLab")
+    page.unroute(KERNEL_STATE)  # (lets the held request go on too)
+    wait_for(lambda: "not restarted" in cell_outputs(page, "a.ipynb")[1], 60,
+             message=lambda: f"{cell_outputs(page, 'a.ipynb')}\n{page_log(page)}")
+    if waits:
+        wait_restart_log(page, "davos: not restarting the kernel (this request is not live")
+    page.keyboard.press("Escape")
+    if not waits:
+        assert "a.ipynb" in reject_restart_dialog(page, timeout=20)
+    assert_no_dialog(page, 3)
+    assert restart_requests(page) == [], page_log(page)
+
+
+def test_dialog_left_open_after_the_restart_gives_up_the_rerun(notebook_page):  # review 19, F2
+    """A dialog that stays open longer than davos waits after the restart (10 minutes; 3 s here): JupyterLab before 4.4
+    doesn't run the cells again, also not when the dialog is closed later, and davos says so."""
+    page = notebook_page("lab", [c0, c1, c2], name="a.ipynb", test_options={"dialogWait": 3000})
+    open_notebook(page, "b.ipynb", B_CELLS)
+    page.locator(".lm-TabBar-tab", has_text="a.ipynb").first.click()
+    held = hold_requests(page, KERNEL_RESTART)
+    pid1 = start_conflict(page, notebook="a.ipynb")
+    accept_restart_dialog(page, timeout=60)
+    wait_held(page, held, 1)
+    go_to_cell(page, 1, "b.ipynb")
+    open_dialog(page, "Help", "About JupyterLab")
+    page.unroute(KERNEL_RESTART)  # (lets the held request go on too)
+    if acts_on_current_notebook(page):
+        wait_restart_log(page, "its notebook can't be made the current one); run them yourself")
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(3000)
+        assert "TC 2.3.0" not in cell_outputs(page, "a.ipynb")[1], page_log(page)
+        assert RERUN_YOURSELF in cell_outputs(page, "a.ipynb")[1], page_log(page)
+    else:
+        assert_restarted_and_reran(page, pid1, notebook="a.ipynb")
+    assert len(restart_requests(page)) == 1 and "RAN" not in "".join(cell_outputs(page, "b.ipynb")), page_log(page)
+
+
 @pytest.mark.parametrize("app", ["lab", "notebook"])
 @pytest.mark.parametrize("change", ["added", "deleted"])
 def test_rerun_follows_cells_changed_during_the_restart(notebook_page, app, change):  # wave 17

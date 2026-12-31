@@ -209,9 +209,15 @@ JS_FUNCTIONS = DotDict({
              *   JupyterLab < 4.4 runs the commands on the current notebook, whatever
              *   their `widgetId`: there, make this cell's notebook the current one just
              *   before the commands (without showing its tab), and the user's again just
-             *   after them. If it can't be made the current one, no command is run: the
-             *   kernel is restarted through the REST API (below), or, if that happens after
-             *   the restart, the cells are not rerun.
+             *   after them. That can't be done while a JupyterLab dialog is open (it keeps the
+             *   focus events from the notebooks), unless this notebook is the current one
+             *   already: wait until the dialog is closed. Before the restart, as long as the
+             *   request is live (below); after it, for at most 10 minutes (the kernel no
+             *   longer waits; while the dialog is open the user can't run cells in this page,
+             *   so a late rerun repeats nothing, but after that long they have probably left,
+             *   or use the kernel from elsewhere). If the notebook can't be made the current
+             *   one all the same, no command is run: the kernel is restarted through the REST
+             *   API (below), or, if that happens after the restart, the cells are not rerun.
              *   If the running cell can't be selected, run only
              *   `notebook:restart-kernel`: the cells are not rerun (the note the
              *   kernel wrote before this output says to run them). That is so if the cell
@@ -266,9 +272,10 @@ JS_FUNCTIONS = DotDict({
              * this restart) and the request is younger than `maxAge` seconds by the
              * server's clock. If the state can't be read, nothing is done.
              *
-             * Test-only: `window.__davos_test_options__ = {skipRegistry: true}`, set
-             * by davos's browser tests before the page loads, skips the registry
-             * lookup so the REST fallback runs. davos never sets it.
+             * Test-only: `window.__davos_test_options__`, set by davos's browser tests
+             * before the page loads. `{skipRegistry: true}` skips the registry lookup so the
+             * REST fallback runs; `{dialogWait: <ms>}` replaces the 10 minutes above. davos
+             * never sets it.
              *
              * @param {Object} element - the output element (jQuery object in classic).
              * @param {String} kernelId - the kernel to restart.
@@ -423,6 +430,16 @@ JS_FUNCTIONS = DotDict({
                 const [major, minor] = String(config.appVersion).split('.').map(Number);
                 const usesWidgetId = major > 4 || (major === 4 && minor >= 4);
 
+                // (a dialog is taken out of the page when it is closed)
+                const dialogIsOpen = () => document.querySelector('.jp-Dialog') !== null;
+                // resolves when no JupyterLab dialog is open, at the latest after `atMost` ms
+                const dialogClosed = async function(atMost) {
+                    const deadline = Date.now() + atMost;
+                    while (dialogIsOpen() && Date.now() < deadline) {
+                        await sleep(50);
+                    }
+                };
+
                 /*
                  * Do the notebook commands act on the running cell's notebook? Make it the
                  * current one if they need that and it isn't. Never run a command if this is
@@ -440,7 +457,8 @@ JS_FUNCTIONS = DotDict({
                     // The commands act on the last notebook that was current or, if none had the focus then, was
                     // opened since. They are enabled only if it is the page's current tab too
                     const acts = () => isCurrent(commands, panel.id) && commands.isEnabled('notebook:run-cell');
-                    if (!acts()) {
+                    // (an open dialog would stop the events, and move the focus to its default button)
+                    if (!acts() && !dialogIsOpen()) {
                         // (if another notebook was opened since, only a change of the current one counts)
                         panels.filter((other) => other !== panel).slice(0, 1).concat(panel).forEach(makeCurrent);
                     }
@@ -551,7 +569,13 @@ JS_FUNCTIONS = DotDict({
                                 '120 s; running the cells anyway (the first output of the first cell may be missing)');
                         }
                         // the user may have gone to another cell or notebook since the restart
-                        const giveFocusBackAgain = keepFocus(commands);
+                        let giveFocusBackAgain = keepFocus(commands);
+                        const closedBy = Date.now() + (testOptions.dialogWait || 600000);
+                        while (canSelect() && !actsOnPanel(commands) && dialogIsOpen() && Date.now() < closedBy) {
+                            giveFocusBackAgain();
+                            await dialogClosed(closedBy - Date.now());
+                            giveFocusBackAgain = keepFocus(commands);
+                        }
                         let runs = [];
                         try {
                             if (!canSelect()) {
@@ -565,7 +589,11 @@ JS_FUNCTIONS = DotDict({
                             select(run, [cell], cell);
                             // (a notebook that has the focus when its cells are run takes it again a moment
                             // later; and an editor that keeps it doesn't put the notebook back in edit mode)
-                            document.activeElement.blur();
+                            // Only there: elsewhere the user may be editing something that is done when it
+                            // loses the focus (e.g. a file's new name in the file browser)
+                            if (panel.contains(document.activeElement)) {
+                                document.activeElement.blur();
+                            }
                             // (the first does nothing on the notebook's first cell.) Both are queued at once, as
                             // "Run All" does: if a cell above fails, the kernel skips the cells queued after it
                             runs = [run('notebook:run-all-above'), run('notebook:run-cell')];
@@ -645,25 +673,35 @@ JS_FUNCTIONS = DotDict({
                             .every((command) => commands.hasCommand('notebook:' + command))) {
                             throw new Error('JupyterLab has no such command');
                         }
-                        // the kernel may have stopped waiting since the first check
-                        if (!(await isLive())) {
-                            return;
-                        }
-                        if (!panel.isConnected) {
-                            // the commands could act on another notebook
-                            console.log('davos: not restarting the kernel (its notebook was closed)');
-                            return;
-                        }
-                        if (!commands.hasCommand(ACTIVATE) && document.querySelectorAll('.jp-NotebookPanel').length !== 1) {
-                            // (also from JupyterLab 4.4 on, where the commands would not need that)
-                            throw new Error('this notebook can\\'t be made the current one');
-                        }
-                        const kernel = findKernel(panel) || findKernel(document);
-                        const giveFocusBack = keepFocus(commands);
-                        if (!actsOnPanel(commands)) {
+                        let kernel = null;
+                        let giveFocusBack = null;
+                        for (;;) {
+                            // the kernel may have stopped waiting since the last check
+                            if (!(await isLive())) {
+                                return;
+                            }
+                            if (!panel.isConnected) {
+                                // the commands could act on another notebook
+                                console.log('davos: not restarting the kernel (its notebook was closed)');
+                                return;
+                            }
+                            if (!commands.hasCommand(ACTIVATE) &&
+                                document.querySelectorAll('.jp-NotebookPanel').length !== 1) {
+                                // (also from JupyterLab 4.4 on, where the commands would not need that)
+                                throw new Error('this notebook can\\'t be made the current one');
+                            }
+                            kernel = findKernel(panel) || findKernel(document);
+                            giveFocusBack = keepFocus(commands);
+                            if (actsOnPanel(commands)) {
+                                break;
+                            }
                             giveFocusBack();
-                            // the command would restart another notebook's kernel
-                            throw new Error('this notebook can\\'t be made the current one');
+                            if (!dialogIsOpen()) {
+                                // the command would restart another notebook's kernel
+                                throw new Error('this notebook can\\'t be made the current one');
+                            }
+                            // ask the server again every second: the kernel may stop waiting
+                            await dialogClosed(1000);
                         }
                         commandRun = true;
                         restarted[processId] = Infinity;

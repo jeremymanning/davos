@@ -160,7 +160,7 @@ be installed, not when `davos` is imported. `davos` installs smuggled packages
 only into the active Project; `davos` itself is the one package installed
 outside of the Project. However, a notebook's virtual environment may be customized by setting
 `davos.project` to any string that can be used as a valid folder name in the
-user's operating system. This is useful for multi-notebook projects that share
+user's operating system and contains no `:` or `\`. This is useful for multi-notebook projects that share
 dependencies (without needing to duplicate each package installation for each
 notebook).
 
@@ -839,8 +839,11 @@ the namespace causes them to throw `NameError`.
     `davos` cannot select the running cell in the notebook, it only runs the "restart kernel" command. This can happen
     if the cell is scrolled out of view and JupyterLab has taken it out of the page (its "Full" windowing mode does), if
     the cell was moved or deleted or its output was collapsed while it was running, or if the `smuggle` was run in a
-    code console attached to the notebook's kernel. In both cases the cells are _not_ rerun: the note `davos` printed
-    says
+    code console attached to the notebook's kernel. JupyterLab 4.0 to 4.3 can run these commands only on the current
+    notebook, and `davos` cannot make the `smuggle`'s notebook the current one while a JupyterLab dialog is open (e.g.,
+    another notebook's restart confirmation): it then waits until the dialog is closed, before the restart and, for up
+    to 10 minutes, after it. If the dialog is still open then, only the kernel has been restarted. In these cases, and
+    if JupyterLab's commands fail after the restart, the cells are _not_ rerun: the note `davos` printed says
     `davos asked the notebook to restart the kernel and rerun the cells up to this one (needed for <packages>). If the kernel restarts but the cells don't run again, run them yourself.`
     `davos` does not install anything into JupyterLab or the Jupyter server for this. The kernel waits for the restart
     for `davos.config.restart_timeout` seconds (30 by default). If the kernel has not been restarted by then (e.g., the

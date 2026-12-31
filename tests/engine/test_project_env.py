@@ -9,9 +9,11 @@ import os
 import platform
 import re
 import shutil
+import signal
 import site
 import subprocess
 import sys
+import time
 import unicodedata
 from importlib import metadata
 from pathlib import Path
@@ -1182,3 +1184,319 @@ def test_removing_the_current_notebook_project_keeps_its_name(tmp_path):
         config.project = old
         if p.project_dir.exists():
             p.remove(yes=True)
+
+
+# ----------------------------------------------------------------------
+# Final review 19: davos run by a Project's own Python (F3), failed or
+# interrupted creations and concurrent removal (F4), paths with ':' (F5)
+# ----------------------------------------------------------------------
+_REFUSALS = """
+import os, sys, warnings, davos
+from davos.core.exceptions import DavosProjectError, ProjectEnvironmentError
+
+name = os.environ['TEST_PROJECT']
+p = davos.get_project(name)
+before = sorted(os.listdir(p.project_dir))
+for call in (
+    lambda: p.remove(yes=True),
+    lambda: p.remove(),  # (stdin is closed: asking first would fail)
+    lambda: p.rename('renamed'),
+):
+    try:
+        call()
+    except ProjectEnvironmentError as e:
+        print('REFUSED', e)
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter('always')
+    davos.prune_projects(yes=True)
+print('PRUNE', [str(w.message) for w in caught])
+print('KEPT', sorted(os.listdir(p.project_dir)) == before, os.path.exists(sys.prefix), os.path.exists(sys.base_prefix))
+print('NAME', p.name == name, davos.get_project('renamed'))
+"""
+
+
+def _assert_refused(r, python, parent):
+    assert r.returncode == 0, r.stdout + r.stderr
+    refused = [line for line in r.stdout.splitlines() if line.startswith("REFUSED")]
+    assert len(refused) == 3, r.stdout
+    assert [re.search(r"never (\w+)", line)[1] for line in refused] == ["removes", "removes", "moves"], refused
+    for line in refused:
+        assert f"({python})" in line and f"davos run by another Python (e.g., {parent})." in line, line
+    prune = next(line for line in r.stdout.splitlines() if line.startswith("PRUNE"))
+    assert "Skipping" in prune and "davos is running in the environment of Project" in prune, prune
+    assert "KEPT True True True" in r.stdout and "NAME True None" in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("linked_home", [False, True])
+def test_own_python_never_deletes_or_moves_its_environment(run_script, tmp_path, linked_home):  # F3
+    """davos run by a Project's own Python refuses `remove()` and `rename()`, before it asks, and `prune_projects()`
+    skips the Project (whose notebook is gone) with a warning; another Python can remove it."""
+    nb = make_notebook(tmp_path / "gone.ipynb")
+    r = run_script(f"import davos\np = davos.Project({str(nb)!r})\np.ensure_env()\nprint(p.python)")
+    assert r.returncode == 0, r.stderr
+    project_python = r.stdout.split()[-1]
+    nb.unlink()
+    home = tmp_path / "davos-home"
+    if linked_home:
+        (tmp_path / "link").symlink_to(home, target_is_directory=True)
+        home = tmp_path / "link"
+    env = {"PYTHONPATH": str(REPO), "TEST_PROJECT": str(nb), "DAVOS_HOME": str(home)}
+    r = run_script(_REFUSALS, python=project_python, env=env)
+    _assert_refused(r, project_python, sys.executable)
+    r = run_script("import os, davos\ndavos.prune_projects(yes=True)\n"
+                   "print(davos.get_project(os.environ['TEST_PROJECT']))", env=env)
+    assert r.returncode == 0 and r.stdout.strip() == "None", r.stdout + r.stderr
+    assert not Path(project_python).exists()
+
+
+def test_venv_made_from_a_conda_project_keeps_that_project(conda_exe, conda_target, run_script, tmp_path):  # F3
+    """The same for a conda Project's Python, and for a venv made with it (its `sys.base_prefix` is the Project)."""
+    parent = conda_target("conda").python
+    _pip_install_davos(parent)
+    nb = make_notebook(tmp_path / "gone.ipynb")
+    r = run_script(f"import davos\np = davos.Project({str(nb)!r})\np.ensure_env()\nprint(p.kind, p.python)",
+                   python=parent, env={"CONDA_EXE": str(conda_exe)})
+    assert r.returncode == 0, r.stderr
+    kind, project_python = r.stdout.split()[-2:]
+    assert kind == "conda"
+    nb.unlink()
+    venv = tmp_path / "venv"
+    subprocess.run([project_python, "-m", "venv", "--without-pip", str(venv)], check=True)
+    pythonpath = os.pathsep.join([str(REPO), *(
+        subprocess.run([str(parent), "-c", "import site; print(*site.getsitepackages(), sep=chr(10))"],
+                       capture_output=True, text=True, check=True).stdout.split("\n")[:-1])])
+    for python in (project_python, str(venv / "bin" / "python")):
+        r = run_script(_REFUSALS, python=python, env={"PYTHONPATH": pythonpath, "TEST_PROJECT": str(nb)})
+        _assert_refused(r, python, parent)
+
+
+def _uv_wrapper(folder: Path, uv_exe: Path, venv_lines: str) -> str:
+    """A PATH whose `uv` is the real one, except that `uv venv` (`"$REAL" "$@"`) runs as `venv_lines` say."""
+    folder.mkdir()
+    wrapper = folder / "uv"
+    wrapper.write_text(f'#!/bin/sh\nREAL={str(uv_exe)!r}\nif [ "$1" = venv ]; then\n{venv_lines}\nfi\nexec "$REAL" "$@"\n')
+    wrapper.chmod(0o755)
+    return f"{folder}{os.pathsep}{os.environ.get('PATH', '')}"
+
+
+def _wait_for_file(path: Path, proc: subprocess.Popen) -> None:
+    deadline = time.monotonic() + 60
+    while not path.exists():
+        assert proc.poll() is None and time.monotonic() < deadline, proc.communicate()
+        time.sleep(0.02)
+
+
+def test_failed_creation_leaves_no_used_folder(uv_exe, plain_venv, run_script, tmp_path):  # F4
+    """After `uv venv` really failed, the Project's folder holds its lock file and name only: it doesn't block
+    `rename()`, `prune_projects()` removes it, and so does the end of the session."""
+    env = {"PATH": f"{uv_exe.parent}{os.pathsep}{os.environ.get('PATH', '')}", "UV_LINK_MODE": "no-such-mode"}
+    r = run_script(
+        "import os, davos\nfrom davos.core.exceptions import ProjectEnvironmentError\n"
+        "projects = {n: davos.Project(n) for n in ('bar', 'baz', 'qux', 'pruned')}\n"
+        "for n in ('bar', 'baz', 'pruned'):\n"
+        "    try:\n        projects[n].ensure_env()\n"
+        "    except ProjectEnvironmentError:\n        print('FAILED', sorted(os.listdir(projects[n].project_dir)))\n"
+        "projects['qux'].rename('bar')\n"
+        "print('RENAMED', projects['qux'].name, projects['qux'].project_dir.name)\n"
+        "davos.prune_projects(yes=True)\n"
+        "print('PRUNED', not projects['pruned'].project_dir.exists())\n"
+        "try:\n    projects['baz'].ensure_env()\nexcept ProjectEnvironmentError:\n    print('AGAIN')\n",
+        python=plain_venv, env=env,
+    )
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines() == [
+        *["FAILED ['.davos-project.lock', 'davos-project.json']"] * 3, "RENAMED bar bar", "PRUNED True", "AGAIN",
+    ], r.stdout + r.stderr
+    assert os.listdir(tmp_path / "davos-home" / "projects") == []
+
+
+def test_interrupted_creation_leaves_nothing(uv_exe, plain_venv, tmp_path):  # F4
+    """Ctrl-C while the environment is created: the half-built environment is removed, and the folder at exit."""
+    made = tmp_path / "made"
+    path = _uv_wrapper(tmp_path / "bin", uv_exe, f'"$REAL" "$@"; touch {str(made)!r}; exec sleep 60')
+    code = ("import davos\np = davos.Project('interrupted')\n"
+            "try:\n    p.ensure_env()\n"
+            "except KeyboardInterrupt:\n    print('INTERRUPTED', p.env_dir.exists(), p.project_dir.exists(), flush=True)\n")
+    proc = subprocess.Popen(
+        [str(plain_venv), "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env={**os.environ, "DAVOS_HOME": str(tmp_path / "home"), "PATH": path}, start_new_session=True,
+        # (a test run in the background of a shell ignores Ctrl-C, and its children inherit that)
+        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+    )
+    _wait_for_file(made, proc)
+    assert (tmp_path / "home" / "projects" / "interrupted" / "env" / "pyvenv.cfg").is_file()
+    os.killpg(proc.pid, signal.SIGINT)
+    out, err = proc.communicate(timeout=60)
+    assert out.strip() == "INTERRUPTED False True", out + err
+    assert os.listdir(tmp_path / "home" / "projects") == []
+
+
+def test_folder_another_process_is_creating_is_never_deleted_or_moved(uv_exe, plain_venv, run_script, tmp_path):  # F4
+    """While one process creates a Project's environment (it holds the lock), another one's exit, `prune_projects()`,
+    `remove()` and `rename()` (of it, and onto its name) leave the folder alone; the environment is then complete."""
+    nb = tmp_path / "gone.ipynb"  # doesn't exist: a Project that prune would delete
+    home = tmp_path / "davos-home"
+    started, go = tmp_path / "started", tmp_path / "go"
+    path = _uv_wrapper(tmp_path / "bin", uv_exe,
+                       f"touch {str(started)!r}; while [ ! -e {str(go)!r} ]; do sleep 0.05; done")
+    creator = subprocess.Popen(
+        [str(plain_venv), "-c", f"import davos\np = davos.Project({str(nb)!r})\np.ensure_env()\nprint(p.env_exists())"],
+        env={**os.environ, "DAVOS_HOME": str(home), "PATH": path},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        _wait_for_file(started, creator)
+        folder = home / "projects" / project_dirname(str(nb))
+        inside = sorted(os.listdir(folder))
+        r = run_script(
+            "import warnings, davos\nfrom davos.core.exceptions import DavosProjectError, ProjectEnvironmentError\n"
+            f"p = davos.Project({str(nb)!r})\nother = davos.Project('other')\n"
+            "for call in (lambda: p.remove(yes=True), lambda: p.rename('new'), lambda: other.rename(p.name)):\n"
+            "    try:\n        call()\n"
+            "    except DavosProjectError as e:\n        print(type(e).__name__, e)\n"
+            "with warnings.catch_warnings(record=True) as caught:\n"
+            "    warnings.simplefilter('always')\n    davos.prune_projects(yes=True)\n"
+            "print(*[w.message for w in caught])\n",
+            python=plain_venv,
+        )
+        assert r.returncode == 0, r.stderr
+        removing, renaming, onto, pruning = r.stdout.splitlines()
+        for line in (removing, renaming):
+            assert line.startswith("ProjectEnvironmentError another process is creating, moving or deleting"), r.stdout
+        assert onto.startswith("DavosProjectError another process has just started to use a Project named"), onto
+        assert pruning == f"Skipping {folder}: another process is using it", pruning
+        assert sorted(os.listdir(folder)) == inside
+    finally:
+        go.touch()
+        out, err = creator.communicate(timeout=120)
+    assert out.strip() == "True", err
+    assert (folder / "env" / "pyvenv.cfg").is_file()
+
+
+def test_no_race_between_cleanup_and_creation_loses_a_folder(tmp_path):  # F4
+    """Two processes delete unused folders as fast as they can (the clean-up at exit, `prune_projects()` and an unused
+    Project's `remove()`), while two others create Projects there: every environment is complete and stays."""
+    home = tmp_path / "home"
+    names = [f"race-{i}" for i in range(12)]
+    stop = tmp_path / "stop"
+    deleter = (
+        "import os, sys\nfrom davos.core.project import DAVOS_PROJECT_DIR, _remove_dir_if_empty\n"
+        "n = 0\nprint('ready', flush=True)\n"
+        f"while not os.path.exists({str(stop)!r}):\n"
+        f"    for name in {names!r}:\n"
+        "        d = DAVOS_PROJECT_DIR / name\n"
+        "        there = d.is_dir()\n"
+        "        _remove_dir_if_empty(d)\n"
+        "        n += there and not d.is_dir()\n"
+        "print('deleted', n)\n"
+    )
+    # each folder is offered to the deleters as an unused one before its environment is created
+    creator = (
+        "import json\nfrom davos.core.project import Project\n"
+        f"for name in {names!r}:\n"
+        "    for _ in range(200):\n"
+        "        p = Project(name)\n"
+        "    t = p.ensure_env()\n"
+        "    print(name, p.env_exists(), json.loads(p.metadata_file.read_text())['name'], flush=True)\n"
+    )
+    env = {**os.environ, "DAVOS_HOME": str(home)}
+    def start(code: str) -> subprocess.Popen:
+        return subprocess.Popen([sys.executable, "-c", code], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True)
+    deleters = [start(deleter) for _ in range(2)]
+    try:
+        for proc in deleters:
+            assert proc.stdout.readline() == "ready\n", proc.stderr.read()
+        creators = [start(creator) for _ in range(2)]
+        for proc in creators:
+            out, err = proc.communicate(timeout=1200)
+            assert proc.returncode == 0, err
+            assert out.splitlines() == [f"{name} True {name}" for name in names], err
+    finally:
+        stop.touch()
+        results = [(*proc.communicate(timeout=60), proc.returncode) for proc in deleters]
+    for out, err, returncode in results:
+        assert returncode == 0, err
+    assert sum(int(out.split()[-1]) for out, _, _ in results) > 0, results  # (they did delete unused folders)
+    for name in names:
+        folder = home / "projects" / name
+        assert sorted(os.listdir(folder)) == [".davos-project.lock", "davos-project.json", "env"]
+        assert json.loads((folder / "davos-project.json").read_text())["kind"] == KIND
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permissions, not root")
+def test_failed_removal_keeps_the_name_and_prune_goes_on(run_script, tmp_path):
+    """A file that can't be deleted: the Project is still known by its (path) name, and a later removal works;
+    `prune_projects()` reports it and removes the others."""
+    nbs = [str(tmp_path / f"gone{i}.ipynb") for i in range(3)]
+    r = run_script(
+        "import os, warnings, davos\n"
+        f"ps = [davos.Project(n) for n in {nbs!r}]\n"
+        "for p in ps:\n"
+        "    (p.env_dir / 'sub').mkdir(parents=True)\n    (p.env_dir / 'sub' / 'f').touch()\n"
+        "    os.chmod(p.env_dir / 'sub', 0o555 if p is ps[1] else 0o755)\n"
+        "try:\n    ps[1].remove(yes=True)\nexcept PermissionError:\n    print('failed')\n"
+        "print(ps[1] in davos.all_projects)\n"
+        "with warnings.catch_warnings(record=True) as caught:\n"
+        "    warnings.simplefilter('always')\n    davos.prune_projects(yes=True)\n"
+        "print([str(w.message).split(' (')[0] for w in caught] == [f'Could not remove {ps[1].project_dir}'])\n"
+        "print([p.project_dir.exists() for p in ps])\n"
+        "os.chmod(ps[1].env_dir / 'sub', 0o755)\n"
+        "davos.prune_projects(yes=True)\nprint(ps[1].project_dir.exists())\n"
+    )
+    assert r.stdout.splitlines() == ["failed", "True", "True", "[False, True, False]", "False"], r.stdout + r.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="':' and a backslash can't be in a Windows file name")
+def test_paths_with_a_colon_or_backslash_get_their_own_project(tmp_path):  # F5
+    """A script and a notebook below folders named `week 1: in\\tro` and `$HOME` get their own Projects, which install,
+    are listed, found by name, renamed and pruned like any other; a name typed with these characters is still refused."""
+    folder = tmp_path / "week 1: in\\tro" / "$HOME"
+    script = folder / "s:1.py"
+    nb = make_notebook(folder / "n:b.ipynb")
+    home = tmp_path / "h"
+    script.write_text(
+        "import json, sys, davos\nfrom davos.core.exceptions import DavosProjectError\n"
+        "p = davos.project\nname = p.name\n"
+        "print(name == __file__, davos.get_project(name) is not None)\n"
+        "p.ensure_env()\nprint(p.site_packages_dir.is_dir(), str(p.site_packages_dir) == sys.path[0])\n"
+        "print(p in davos.all_projects, davos.get_project(name) == p)\n"
+        "davos.project = name\nprint(davos.project == p)\n"
+        "davos.project = 'other'\n"
+        "p.rename('simple')\nq = davos.Project('simple')\nprint(q.kind is not None, davos.all_projects.count(q))\n"
+        "for typed in (name, '/no/such: folder/x.py', 'a:b', 'a\\\\b'):\n"
+        "    try:\n        davos.get_project(typed)\n        print('accepted', typed)\n"
+        "    except DavosProjectError as e:\n        print('refused', \"may not contain ':'\" in str(e))\n"
+    )
+    env = {**{k: v for k, v in os.environ.items() if k not in IDE_ENV_VARS}, "DAVOS_HOME": str(home)}
+    run = lambda path: subprocess.run([sys.executable, str(path)], capture_output=True, text=True, env=env)  # noqa: E731
+    r = run(script)
+    assert r.returncode == 0, r.stderr
+    assert "Warning" not in r.stderr, r.stderr
+    assert r.stdout.splitlines() == ["True True", "True True", "True True", "True", "True 1", *["refused True"] * 4]
+    # the moved script takes its Project along, from there; when it is gone, prune removes the Project
+    script.write_text("import davos\ndavos.get_project('simple').rename(davos.project.name)\n"
+                      "p = davos.get_project(davos.project.name)\nprint(p.name == __file__, p.kind is not None)\n")
+    r = run(script)
+    assert r.stdout.splitlines() == ["True True"], r.stdout + r.stderr
+    out = run_in_kernel("import davos\nprint(davos.project.name)", {**env, "JPY_SESSION_NAME": str(nb)}, cwd=folder)
+    assert out.strip() == str(nb.resolve()), out
+    script.unlink()
+    other = tmp_path / "prune.py"
+    other.write_text("import davos\nprint([p.name for p in davos.all_projects if 's:1' in p.name])\n"
+                     "davos.prune_projects(yes=True)\nprint([p.name for p in davos.all_projects if 's:1' in p.name])\n")
+    r = run(other)
+    assert r.stdout.splitlines() == [repr([str(script.resolve())]), "[]"], r.stdout + r.stderr
+
+
+def test_relative_davos_home_is_meant_from_the_first_directory(tmp_path):
+    """`DAVOS_HOME=rel`: Projects stay in the directory it named when davos was imported, after `os.chdir()` too."""
+    (tmp_path / "sub").mkdir()
+    code = ("import os, davos\nos.chdir('sub')\np = davos.Project('p')\np.ensure_env()\n"
+            "davos.project = p\nprint(p.env_dir, davos.get_project('p') == p)")
+    r = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True,
+                       env={**os.environ, "DAVOS_HOME": "rel"})
+    assert r.returncode == 0, r.stderr
+    env_dir, found = r.stdout.split()
+    assert Path(env_dir).resolve() == (tmp_path / "rel" / "projects" / "p" / "env").resolve() and found == "True"
+    assert os.listdir(tmp_path / "sub") == []
