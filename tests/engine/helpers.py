@@ -422,14 +422,20 @@ def ipython_script(cell: str, epilogue: str = "") -> str:
 def installer_command(tool: str, *args: str) -> list[str] | None:
     """The argv for running `tool` with `args`, or `None` if `tool` is not installed.
 
-    pip is always the dev environment's (`sys.executable -m pip`).
+    pip is always the dev environment's (`sys.executable -m pip`), and uv the
+    one davos itself runs (`find_uv`: the dev environment's, else `PATH`'s).
     """
     if tool == "pip":
         return [sys.executable, "-m", "pip", *args]
+    if tool == "uv":
+        from davos.core.installers.uv import find_uv
+
+        uv = find_uv()
+        return None if uv is None else [str(uv), "pip", *args]
     exe = shutil.which(tool) or os.environ.get({"conda": "CONDA_EXE", "mamba": "MAMBA_EXE"}.get(tool, ""))
     if exe is None:
         return None
-    return [exe, *(("pip", *args) if tool == "uv" else args)]
+    return [exe, *args]
 
 
 def installer_version(tool: str) -> str | None:

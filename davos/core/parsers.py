@@ -396,9 +396,9 @@ class ReservedAction(Action):
 # requirement can never be swallowed as an extra value.
 PINNED_VERSIONS = {
     'pip': '26.3',
-    'uv': '0.13.13',
+    'uv': '0.14.0',
     'conda': '26.9.4',
-    'mamba': '2.9.0'
+    'mamba': '2.10.0'
 }
 
 _OPTIONS = {
@@ -444,13 +444,13 @@ _OPTIONS = {
             '--cert --torch-backend --default-index -i/--index-url '
             '--index-strategy --keyring-provider --resolution --prerelease '
             '--fork-strategy --exclude-newer --link-mode --cache-dir '
-            '--color'
+            '--color --tls-ca-store'
         ),
         'multi': (
             '--no-editable-package -c/--constraints --overrides --excludes '
             '-b/--build-constraints --extra --no-binary --only-binary '
             '--index --extra-index-url -f/--find-links '
-            '-P/--upgrade-package --upgrade-group --prerelease-package '
+            '-P/--upgrade-package --prerelease-package '
             '--exclude-newer-package --no-sources-package '
             '--reinstall-package -C/--config-setting '
             '--config-settings-package --no-build-isolation-package '
@@ -487,7 +487,7 @@ _OPTIONS = {
             '--no-allow-softlinks --always-softlink --no-always-softlink '
             '--always-copy/--copy --no-always-copy --shortcuts '
             '--no-shortcuts --extra-safety-checks '
-            '--no-extra-safety-checks --verify-artifacts '
+            '--no-extra-safety-checks '
             '--mamba-repodata-parsing --no-mamba-repodata-parsing '
             '--no-deps --freeze-installed --force-reinstall --no-rc '
             '--no-env -q/--quiet -y/--yes --offline --use-uv '
@@ -496,9 +496,11 @@ _OPTIONS = {
         'value': (
             '--channel-priority --channel-alias --lock-timeout '
             '--safety-checks --log-level --ssl-verify --cacert-path '
-            '--repodata-ttl'
+            '--repodata-ttl --exclude-newer'
         ),
-        'multi': '-c/--channel --trusted-channels --category --rc-file',
+        'multi': (
+            '-c/--channel --category --rc-file --exclude-newer-package'
+        ),
         'count': '-v/--verbose',
     },
 }

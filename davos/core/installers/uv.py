@@ -24,14 +24,16 @@ MIN_UV_VERSION: Final = Version("0.13.0")  # first uv with `pip install --output
 
 # Variables that could move an install out of the target environment (or choose
 # another config/project/working directory). Sources: the `[env: ...]` entries
-# of `uv pip install --help` (uv 0.13.13): UV_SYSTEM_PYTHON (`--system`),
-# UV_PYTHON (`--python`), UV_BREAK_SYSTEM_PACKAGES, UV_CONFIG_FILE,
-# UV_PROJECT, UV_WORKING_DIR; plus UV_PROJECT_ENVIRONMENT (uv's environment
-# variable reference: the project environment path) and the virtual
-# environment variables uv consults when it has no `--python`. `--target`,
-# `--prefix` and `--user` have no environment variable.
+# of `uv pip install --help` (uv 0.14.0): UV_PIP_SYSTEM_PYTHON (`--system`;
+# UV_SYSTEM_PYTHON before 0.14, which 0.14 still reads), UV_PYTHON
+# (`--python`), UV_BREAK_SYSTEM_PACKAGES, UV_CONFIG_FILE, UV_PROJECT,
+# UV_WORKING_DIR; plus UV_PROJECT_ENVIRONMENT (uv's environment variable
+# reference: the project environment path) and the virtual environment
+# variables uv consults when it has no `--python`. `--target`, `--prefix`
+# and `--user` have no environment variable.
 UV_LOCATION_ENV: Final[tuple[str, ...]] = (
     "UV_SYSTEM_PYTHON",
+    "UV_PIP_SYSTEM_PYTHON",
     "UV_PYTHON",
     "UV_BREAK_SYSTEM_PACKAGES",
     "UV_CONFIG_FILE",

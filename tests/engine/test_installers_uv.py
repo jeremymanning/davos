@@ -104,6 +104,7 @@ def test_uv_ignores_location_env_vars(uv_exe, venv_target, tmp_path, monkeypatch
     other = tmp_path / "other-venv"
     subprocess.run([str(uv_exe), "venv", "--quiet", str(other)], check=True)
     monkeypatch.setenv("UV_SYSTEM_PYTHON", "1")
+    monkeypatch.setenv("UV_PIP_SYSTEM_PYTHON", "1")  # its name since uv 0.14
     monkeypatch.setenv("UV_PYTHON", str(other))
     monkeypatch.setenv("UV_BREAK_SYSTEM_PACKAGES", "1")
     monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(decoy))
@@ -159,7 +160,11 @@ def test_uv_location_env_list_covers_real_help(uv_exe):
         n for n in names - ignored
         if re.search(r"(^UV_PYTHON$|SYSTEM|BREAK|CONFIG_FILE|PROJECT|WORKING_DIR|TARGET|PREFIX|USER)", n)
     }
-    assert {"UV_PYTHON", "UV_SYSTEM_PYTHON", "UV_CONFIG_FILE", "UV_BREAK_SYSTEM_PACKAGES"} <= relevant
+    version = parse_uv_version(
+        subprocess.run([str(uv_exe), "--version"], capture_output=True, text=True, check=True).stdout
+    )
+    system_python = "UV_PIP_SYSTEM_PYTHON" if version >= Version("0.14.0") else "UV_SYSTEM_PYTHON"
+    assert {"UV_PYTHON", system_python, "UV_CONFIG_FILE", "UV_BREAK_SYSTEM_PACKAGES"} <= relevant
     assert relevant <= set(UV_LOCATION_ENV)
 
 
