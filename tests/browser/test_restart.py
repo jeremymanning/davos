@@ -5,11 +5,13 @@ installs of termcolor 2.4.0 / 2.3.0 into the notebook's Project. The
 conflict: termcolor 2.4.0 is imported, then the cell is edited to smuggle
 2.3.0 and run again. With `davos.auto_rerun`, JupyterLab / Notebook 7 show
 their "Restart Kernel?" dialog (davos's JavaScript runs the notebook's
-`restart-and-run-to-selected` command); after Restart the cells up to the
+`restart-and-run-to-selected` command, or before JupyterLab 4.6.6 /
+Notebook 7.6.5 the commands it consists of); after Restart the cells up to the
 running one run again in a new kernel (new PID) and the cell below doesn't.
 """
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import os
 import re
@@ -18,6 +20,7 @@ import subprocess
 import time
 
 import pytest
+from packaging.version import Version
 
 from davos.implementations.jupyter import _REQUEST_MARGIN
 from engine.helpers import require_or_skip
@@ -104,6 +107,26 @@ def test_auto_rerun_restarts_and_reruns_up_to_running_cell(notebook_page, app, k
     assert "nb.ipynb" in accept_restart_dialog(page, timeout=30)
     assert_restarted_and_reran(page, pid1)
     assert_no_dialog(page, 5)  # the rerun doesn't ask again
+
+
+@pytest.mark.parametrize("app", ["lab", "notebook"])
+def test_auto_rerun_reruns_the_first_cell(notebook_page, app):
+    """The conflict is in the notebook's first cell: there are no cells above to run before it.
+
+    The cell imports davos itself, so it calls `davos.smuggle` (davos isn't active yet when IPython reads it)."""
+    only = c0 + "\ntermcolor = davos.smuggle('termcolor', 'pip: termcolor==2.4.0')\n" + c1.split("\n", 1)[1]
+    page = notebook_page(app, [only, c2])
+    run_cell(page, 0)
+    pid1 = wait_output(page, 0, "TC 2.4.0").splitlines()[0]
+    edit_cell(page, 0, only.replace("2.4.0", "2.3.0"))
+    run_cell(page, 0, wait=False)
+    assert "nb.ipynb" in accept_restart_dialog(page, timeout=30)
+    wait_for(lambda: "TC 2.3.0" in cell_outputs(page)[0], 180,
+             message=lambda: f"{prompts(page)} {cell_outputs(page)}\n{page_log(page)}")
+    outs = cell_outputs(page)
+    assert outs[0].startswith("PID ") and outs[0].splitlines()[0] != pid1, (pid1, outs)
+    assert "C2 RAN" not in outs[1], outs
+    assert_no_dialog(page, 5)
 
 
 def test_restart_targets_the_running_notebook_not_the_focused_one(notebook_page):
@@ -417,9 +440,12 @@ def test_caught_conflicts_restart_once_and_the_rerun_keeps_its_output(notebook_p
     so the first rerun cell's early output could be lost. Checked from the page's websocket frames: after the
     restart, no execute_request is sent before the page has received an IOPub message of the new kernel (a
     session other than the old kernel's). JupyterLab and Notebook 7 run the cells with their own
-    `restart-and-run-to-selected` command, which holds execute requests during a restart until their kernel_info
-    request is done (its IOPub idle reached the page) or 3 s have passed: there the check is that no
-    execute_request is sent before the new kernel's kernel_info_reply."""
+    `restart-and-run-to-selected` command. From JupyterLab 4.6.6 and Notebook 7.6.5 on, their kernel connection
+    holds execute requests during a restart until its kernel_info request is done (its IOPub idle reached the
+    page) or 3 s have passed: there the check is that no execute_request is sent before the new kernel's
+    kernel_info_reply. Earlier releases hold them only until any message reaches the page, which the old
+    kernel's last messages (here: the second conflict's) do; there davos's JavaScript waits for IOPub itself,
+    and the check is the classic Notebook's."""
     uv = shutil.which("uv")
     if uv is None:
         require_or_skip("uv", "the parent copies are installed with `uv pip install --target`")
@@ -460,17 +486,22 @@ def test_caught_conflicts_restart_once_and_the_rerun_keeps_its_output(notebook_p
     sent = [i for i, f in enumerate(frames) if f[0] == "sent" and f[2] == "execute_request"]
     assert len(sent) >= 2, frames
     new_kernel = [i for i, f in enumerate(frames) if f[0] == "received" and f[3] not in old_sessions]
-    if app == "nbclassic":
-        # davos's JavaScript queues the cells once the IOPub status of its kernel_info request has arrived
-        new_kernel_iopub = [i for i in new_kernel if frames[i][1] == "iopub"]
+    holds_cells = {"lab": ("jupyterlab", "4.6.6"), "notebook": ("notebook", "7.6.5")}.get(app)
+    if holds_cells is None or Version(importlib.metadata.version(holds_cells[0])) < Version(holds_cells[1]):
+        # davos's JavaScript runs the cells once the IOPub status of a kernel_info request of the reconnected page
+        # has arrived (IOPub messages before that request came over the connection to the old kernel's ports)
+        info_requests = [i for i in range(sent[0], sent[1]) if frames[i][:3] == ("sent", "shell", "kernel_info_request")]
+        new_kernel_iopub = [i for i in new_kernel if frames[i][1] == "iopub" and i > min(info_requests, default=sent[1])]
         assert new_kernel_iopub and new_kernel_iopub[0] < sent[1], (
             f"the rerun's first execute_request (frame {sent[1]}) was sent before any IOPub message of the new "
-            f"kernel reached the page (first at {new_kernel_iopub[:1]}): {frames}"
+            f"kernel reached the reconnected page (kernel_info requests at {info_requests}, first IOPub message at "
+            f"{new_kernel_iopub[:1]}): {frames}"
         )
     else:
-        # JupyterLab / Notebook 7 (@jupyterlab/services KernelConnection) hold every message but kernel_info during
-        # a restart: they send the cells once their kernel_info request is done (its reply and its IOPub idle),
-        # or 3 s after it was sent (DEFAULT_KERNEL_INFO_TIMEOUT) if the idle is lost; never before the reply
+        # JupyterLab / Notebook 7 (@jupyterlab/services KernelConnection, `_isRestarting`) hold every message but
+        # kernel_info during a restart: they send the cells once their kernel_info request is done (its reply and
+        # its IOPub idle), or 3 s after it was sent (DEFAULT_KERNEL_INFO_TIMEOUT) if the idle is lost; never before
+        # the reply
         info_reply = [i for i in new_kernel if frames[i][1] == "shell" and frames[i][2] == "kernel_info_reply"]
         assert info_reply and info_reply[0] < sent[1], (
             f"the rerun's first execute_request (frame {sent[1]}) was sent before the new kernel's "
