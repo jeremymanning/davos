@@ -10,6 +10,7 @@ one run again in a new kernel (new PID) and the cell below doesn't.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -25,6 +26,7 @@ from engine.helpers import _api, require_or_skip
 from .conftest import (
     _cell,
     _cells,
+    _scope,
     accept_restart_dialog,
     assert_no_dialog,
     cell_outputs,
@@ -440,14 +442,29 @@ CATCH_BOTH = (
 LOOP_START = "Restarting the kernel did not resolve this conflict"
 
 
+def asked_restart_for(tmp_path) -> set[str]:
+    """The distributions in the kernel's restart marker: the conflicts davos asked for a restart for, in this kernel
+    process (it writes them just before each request)."""
+    names: set[str] = set()
+    for marker in (tmp_path / "davos-home").rglob(".davos-restart*.json"):
+        with contextlib.suppress(ValueError, OSError):  # (being written, or just read by a new kernel)
+            names.update(dist for dist, _ in json.loads(marker.read_text(encoding="utf-8"))["conflicts"])
+    return names
+
+
 @pytest.mark.parametrize("app", ["nbclassic", "lab", "notebook"])
 def test_caught_conflicts_restart_once_and_the_rerun_keeps_its_output(notebook_page, tmp_path, app):
     """Review 12, I1, and flake investigation F2, with `auto_rerun` and a real restart of a busy kernel.
 
     A cell above imports termcolor and tabulate (both shipped on PYTHONPATH); the next cell catches the error
     around `smuggle termcolor` (2.3.0) and around `smuggle tabulate` (0.8.10). davos asks for a restart at the
-    first conflict; the restart interrupts the cell, which catches the error and goes on to the second conflict,
-    which waits too: the kernel is shut down while busy, as a real auto_rerun restart always finds it.
+    first conflict; the cell is interrupted, catches the error and goes on to the second conflict, which waits too:
+    the kernel is shut down while busy, as a real auto_rerun restart always finds it.
+
+    The restart interrupts the cell itself, but then gives it only about 2.5 s before it ends the process (Jupyter's
+    `shutdown_wait_time`), and davos looks up what `smuggle tabulate` would install first: whether the cell gets to the
+    second conflict in time depends on the machine. So the restart request is held until it has. (If it doesn't:
+    `test_conflict_the_restarted_kernel_did_not_reach_asks_once_more`.)
 
     I1: one restart, then the rerun gives the loop note for both conflicts, and no second restart or dialog
     follows (before the fix the classic Notebook restarted the kernel every few seconds, without end).
@@ -477,9 +494,15 @@ def test_caught_conflicts_restart_once_and_the_rerun_keeps_its_output(notebook_p
     old_sessions = {f[3] for f in ws_frames(page) if f[0] == "received" and f[1] == "iopub"}
     assert old_sessions, ws_frames(page)
     start = len(ws_frames(page))
+    held = hold_requests(page, KERNEL_RESTART)
     run_cell(page, 2, wait=False)
     if app != "nbclassic":
         assert "nb.ipynb" in accept_restart_dialog(page, timeout=60)
+    wait_held(page, held, 1)
+    assert asked_restart_for(tmp_path) == {"termcolor"}, page_log(page)
+    _api(info(page).server, "POST", f"api/kernels/{kernel_id(page)}/interrupt")  # (as the restart does first)
+    wait_for(lambda: asked_restart_for(tmp_path) == {"termcolor", "tabulate"}, 60, message=lambda: page_log(page))
+    held[0].continue_()
 
     def both_loop_notes() -> bool:
         out = cell_outputs(page)[2]
@@ -516,6 +539,45 @@ def test_caught_conflicts_restart_once_and_the_rerun_keeps_its_output(notebook_p
         f"the rerun's first execute_request (frame {sent[1]}) was sent before the new kernel's "
         f"kernel_info_reply (first at {info_reply[:1]}): {frames}"
     )
+
+
+@pytest.mark.parametrize("app", ["nbclassic", "lab", "notebook"])
+def test_conflict_the_restarted_kernel_did_not_reach_asks_once_more(notebook_page, tmp_path, app):  # wave 18
+    """The same cell, but the restart ends the old kernel before the cell gets to its second conflict. That conflict
+    is new to davos in the rerun, so davos asks for a restart once more (in JupyterLab and Notebook 7 with the dialog),
+    and then both have their loop note: two restarts for two conflicts, and no third."""
+    uv = shutil.which("uv")
+    if uv is None:
+        require_or_skip("uv", "the parent copies are installed with `uv pip install --target`")
+    parent = tmp_path / "parent"
+    subprocess.run([uv, "pip", "install", "--quiet", "--target", str(parent), "termcolor==2.4.0", "tabulate==0.9.0"],
+                   check=True, capture_output=True, text=True)
+    pythonpath = os.pathsep.join(p for p in (str(parent), os.environ.get("PYTHONPATH", "")) if p)
+    # longer than Jupyter waits for a kernel to end (5 s), then it kills it
+    slow_second = CATCH_BOTH.replace("\ntry:\n    smuggle tab", "\nimport time; time.sleep(8)\ntry:\n    smuggle tab")
+    assert slow_second != CATCH_BOTH
+    page = notebook_page(app, [c0, "import termcolor, tabulate\nprint('IMPORTED')", slow_second, c2],
+                         env={"PYTHONPATH": pythonpath})
+    run_cell(page, 0)
+    run_cell(page, 1)
+    wait_output(page, 1, "IMPORTED")
+    run_cell(page, 2, wait=False)
+
+    def shows(*texts: str):
+        return lambda: all(text in cell_outputs(page)[2] for text in texts)
+
+    def log() -> str:
+        return f"{prompts(page)} {cell_outputs(page)}\n{page_log(page)}"
+
+    if app != "nbclassic":
+        accept_restart_dialog(page, timeout=60)
+        wait_for(shows(f"TERMCOLOR: {LOOP_START}"), 120, message=log)
+        assert len(restart_requests(page)) == 1, page_log(page)
+        accept_restart_dialog(page, timeout=60)
+    wait_for(shows(f"TERMCOLOR: {LOOP_START}", f"TABULATE: {LOOP_START}"), 180, message=log)
+    assert_no_dialog(page, 15)
+    assert restart_requests(page) == [f"POST /api/kernels/{kernel_id(page)}/restart 200"] * 2, page_log(page)
+    assert "C2 RAN" not in cell_outputs(page)[3], cell_outputs(page)
 
 
 def parent_termcolor(tmp_path) -> str:
@@ -737,6 +799,25 @@ def start_typing(page, i: int, notebook=None) -> None:
     page.evaluate(RECORD_KEYS)
 
 
+def go_to_cell(page, i: int, notebook: str) -> None:
+    """Click the notebook's tab and cell `i`'s editor, and make sure that the focus stays in that notebook.
+
+    JupyterLab 4.3 and 4.4.0 give the notebook whose cell was just run with Shift+Enter the focus once more when it
+    has scrolled to its next cell (`_ensureFocus`, about 0.1 s after the key, without davos too), also if the user has
+    clicked in another notebook in between. Then click again, as a user would. Only for a moment in which davos's
+    JavaScript can't act yet (its first request to the server is held): it must never take the focus."""
+    panel = _scope(page, notebook)
+    for _ in range(3):
+        page.locator(".lm-TabBar-tab", has_text=notebook).first.click()
+        _cell(page, i, notebook).locator(".cm-content").first.click()
+        stays_until = time.monotonic() + 0.6
+        while page.evaluate("(panel) => document.querySelector(panel).contains(document.activeElement)", panel):
+            if time.monotonic() > stays_until:
+                return
+            page.wait_for_timeout(20)
+    pytest.fail(f"the focus doesn't stay in {notebook}")
+
+
 def typed(page) -> str:
     return "".join(page.evaluate("() => window.__typed"))
 
@@ -805,11 +886,14 @@ def test_typing_in_another_notebook_is_not_disturbed(notebook_page, side_by_side
     if side_by_side:
         move_tab_to_the_right(page, "b.ipynb")
     page.locator(".lm-TabBar-tab", has_text="a.ipynb").first.click()
+    states = hold_requests(page, KERNEL_STATE)
     pid1 = start_conflict(page, notebook="a.ipynb")
-    page.locator(".lm-TabBar-tab", has_text="b.ipynb").first.click()
+    go_to_cell(page, 1, "b.ipynb")
     start_typing(page, 1, "b.ipynb")
+    type_until(page, 0, lambda: states, "b.ipynb")
+    page.unroute(KERNEL_STATE)  # (lets the held request go on too)
     dialog = page.locator(".jp-Dialog").first
-    type_until(page, 0, dialog.is_visible, "b.ipynb")
+    type_until(page, len(typed(page)), dialog.is_visible, "b.ipynb")
     first = typed(page)
     assert first and sources(page, "b.ipynb") == [("code", "x = 0"), ("code", NOTES + first)], page_log(page)
     assert "a.ipynb" in accept_restart_dialog(page, timeout=5)
@@ -1000,9 +1084,9 @@ def test_unfocused_window_restarts_and_reruns_only_its_own_notebook(notebook_pag
     if when == "during the restart":
         assert "a.ipynb" in accept_restart_dialog(page, timeout=60)
     wait_held(page, held, 1)
-    page.locator(".lm-TabBar-tab", has_text="b.ipynb").first.click()
+    go_to_cell(page, 1, "b.ipynb")
     select_cell(page, 1, notebook="b.ipynb")
-    page.wait_for_timeout(700)  # JupyterLab 4.3 gives a notebook the focus again a moment after a click
+    wait_for(lambda: selection(page, "b.ipynb") == ([1], [1]), 5, message=lambda: str(selection(page, "b.ipynb")))
     before = user_state(page, "b.ipynb")
     assert before["selection"] == ([1], [1]) and before["shown"], before
     leave_window(page, scripted)
@@ -1368,6 +1452,22 @@ def kernel_name_in_panels(page) -> int:
     return page.locator(".jp-NotebookPanel .jp-Toolbar-kernelName").count()
 
 
+def wait_toolbars_settled(page) -> None:
+    """Wait until the notebooks' toolbars have not changed for a second. JupyterLab 4.3 and 4.4.0 lay out a toolbar in
+    steps, up to 0.5 s after a change of its width; another change in between can leave an item in the toolbar for
+    which there is no room, until the next one."""
+    toolbars = "() => Array.from(document.querySelectorAll('.jp-NotebookPanel-toolbar')).map(t => t.innerHTML).join('\\n')"
+    last, since = page.evaluate(toolbars), time.monotonic()
+
+    def settled() -> bool:
+        nonlocal last, since
+        now = page.evaluate(toolbars)
+        if now != last:
+            last, since = now, time.monotonic()
+        return time.monotonic() - since > 1
+    wait_for(settled, 30, interval=0.05)
+
+
 @pytest.mark.parametrize("width", [1400, 900])
 def test_conflict_in_a_console_reruns_no_notebook_cell(notebook_page, width):  # wave 15; review 17, F3
     """The conflict is in a code console attached to the notebook's kernel: JupyterLab's dialog and the restart, but the
@@ -1405,7 +1505,9 @@ def test_conflict_in_a_console_next_to_narrow_notebooks(notebook_page, own_kerne
     page = notebook_page("lab", [c0, c1], name="a.ipynb")
     open_notebook(page, "b.ipynb", ["import os; print('PID', os.getpid())"])
     move_tab_to_the_right(page, "b.ipynb")
+    wait_toolbars_settled(page)
     page.set_viewport_size({"width": 1280, "height": 1000})
+    wait_for(lambda: kernel_name_in_panels(page) == 0, 10, message=lambda: str(kernel_name_in_panels(page)))
     run_cell(page, 0, notebook="b.ipynb")
     b_pid = wait_output(page, 0, "PID ", notebook="b.ipynb")
     page.locator(".lm-TabBar-tab", has_text="a.ipynb").first.click()
