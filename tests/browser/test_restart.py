@@ -4,14 +4,12 @@ Real Jupyter servers, a real Chromium (Playwright), real kernels, real
 installs of termcolor 2.4.0 / 2.3.0 into the notebook's Project. The
 conflict: termcolor 2.4.0 is imported, then the cell is edited to smuggle
 2.3.0 and run again. With `davos.auto_rerun`, JupyterLab / Notebook 7 show
-their "Restart Kernel?" dialog (davos's JavaScript runs the notebook's
-`restart-and-run-to-selected` command, or before JupyterLab 4.6.6 /
-Notebook 7.6.5 the commands it consists of); after Restart the cells up to the
-running one run again in a new kernel (new PID) and the cell below doesn't.
+their "Restart Kernel?" dialog (davos's JavaScript runs JupyterLab's
+`notebook:restart-kernel` command); after Restart the cells up to the running
+one run again in a new kernel (new PID) and the cell below doesn't.
 """
 from __future__ import annotations
 
-import importlib.metadata
 import json
 import os
 import re
@@ -20,7 +18,6 @@ import subprocess
 import time
 
 import pytest
-from packaging.version import Version
 
 from davos.implementations.jupyter import JS_SETTLE, _REQUEST_MARGIN
 from engine.helpers import _api, require_or_skip
@@ -66,13 +63,6 @@ NOT_LIVE_ANY = "log: davos: not restarting the kernel (this request is not live"
 
 def logged(page, text: str) -> list[str]:
     return [line for line in console_lines(page) if line.startswith(text)]
-
-
-def runs_the_cells_itself(app: str) -> bool:
-    """Does this release run the cells after the restart with its own command (JupyterLab >= 4.6.6, Notebook >= 7.6.5)?
-    In earlier ones and in the classic Notebook davos's JavaScript runs them."""
-    since = {"lab": ("jupyterlab", "4.6.6"), "notebook": ("notebook", "7.6.5")}.get(app)
-    return since is not None and Version(importlib.metadata.version(since[0])) >= Version(since[1])
 
 
 def start_conflict(page, key: str = "Shift+Enter", notebook=None) -> str:
@@ -467,13 +457,10 @@ def test_caught_conflicts_restart_once_and_the_rerun_keeps_its_output(notebook_p
     callback (which davos's restart JavaScript used to run the cells from) is called before the new kernel runs,
     so the first rerun cell's early output could be lost. Checked from the page's websocket frames: after the
     restart, no execute_request is sent before the page has received an IOPub message of the new kernel (a
-    session other than the old kernel's). JupyterLab and Notebook 7 run the cells with their own
-    `restart-and-run-to-selected` command. From JupyterLab 4.6.6 and Notebook 7.6.5 on, their kernel connection
-    holds execute requests during a restart until its kernel_info request is done (its IOPub idle reached the
-    page) or 3 s have passed: there the check is that no execute_request is sent before the new kernel's
-    kernel_info_reply. Earlier releases hold them only until any message reaches the page, which the old
-    kernel's last messages (here: the second conflict's) do; there davos's JavaScript waits for IOPub itself,
-    and the check is the classic Notebook's."""
+    session other than the old kernel's). JupyterLab and Notebook 7 hold execute requests during a restart
+    themselves, but before JupyterLab 4.6.6 / Notebook 7.6.5 only until any message reaches the page, which the
+    old kernel's last messages (here: the second conflict's) do, and later for at most 3 s: davos's JavaScript
+    waits for IOPub itself in every release, and the check is the classic Notebook's."""
     uv = shutil.which("uv")
     if uv is None:
         require_or_skip("uv", "the parent copies are installed with `uv pip install --target`")
@@ -514,26 +501,21 @@ def test_caught_conflicts_restart_once_and_the_rerun_keeps_its_output(notebook_p
     sent = [i for i, f in enumerate(frames) if f[0] == "sent" and f[2] == "execute_request"]
     assert len(sent) >= 2, frames
     new_kernel = [i for i, f in enumerate(frames) if f[0] == "received" and f[3] not in old_sessions]
-    if not runs_the_cells_itself(app):
-        # davos's JavaScript runs the cells once the IOPub status of a kernel_info request of the reconnected page
-        # has arrived (IOPub messages before that request came over the connection to the old kernel's ports)
-        info_requests = [i for i in range(sent[0], sent[1]) if frames[i][:3] == ("sent", "shell", "kernel_info_request")]
-        new_kernel_iopub = [i for i in new_kernel if frames[i][1] == "iopub" and i > min(info_requests, default=sent[1])]
-        assert new_kernel_iopub and new_kernel_iopub[0] < sent[1], (
-            f"the rerun's first execute_request (frame {sent[1]}) was sent before any IOPub message of the new "
-            f"kernel reached the reconnected page (kernel_info requests at {info_requests}, first IOPub message at "
-            f"{new_kernel_iopub[:1]}): {frames}"
-        )
-    else:
-        # JupyterLab / Notebook 7 (@jupyterlab/services KernelConnection, `_isRestarting`) hold every message but
-        # kernel_info during a restart: they send the cells once their kernel_info request is done (its reply and
-        # its IOPub idle), or 3 s after it was sent (DEFAULT_KERNEL_INFO_TIMEOUT) if the idle is lost; never before
-        # the reply
-        info_reply = [i for i in new_kernel if frames[i][1] == "shell" and frames[i][2] == "kernel_info_reply"]
-        assert info_reply and info_reply[0] < sent[1], (
-            f"the rerun's first execute_request (frame {sent[1]}) was sent before the new kernel's "
-            f"kernel_info_reply (first at {info_reply[:1]}): {frames}"
-        )
+    # davos's JavaScript runs the cells once the IOPub status of a kernel_info request of the reconnected page
+    # has arrived (IOPub messages before that request came over the connection to the old kernel's ports)
+    info_requests = [i for i in range(sent[0], sent[1]) if frames[i][:3] == ("sent", "shell", "kernel_info_request")]
+    new_kernel_iopub = [i for i in new_kernel if frames[i][1] == "iopub" and i > min(info_requests, default=sent[1])]
+    assert new_kernel_iopub and new_kernel_iopub[0] < sent[1], (
+        f"the rerun's first execute_request (frame {sent[1]}) was sent before any IOPub message of the new "
+        f"kernel reached the reconnected page (kernel_info requests at {info_requests}, first IOPub message at "
+        f"{new_kernel_iopub[:1]}): {frames}"
+    )
+    # and once its reply has
+    info_reply = [i for i in new_kernel if frames[i][1] == "shell" and frames[i][2] == "kernel_info_reply"]
+    assert info_reply and info_reply[0] < sent[1], (
+        f"the rerun's first execute_request (frame {sent[1]}) was sent before the new kernel's "
+        f"kernel_info_reply (first at {info_reply[:1]}): {frames}"
+    )
 
 
 def parent_termcolor(tmp_path) -> str:
@@ -769,9 +751,8 @@ def test_typing_in_another_cell_is_not_disturbed(notebook_page, app, asks):  # r
     shortcuts on it.) `asks` false: nothing takes the keyboard in between (the classic Notebook; JupyterLab after "Do
     not ask me again.").
 
-    Where davos's JavaScript runs the cells after the restart, the typing goes on until they have run. JupyterLab 4.6.6
-    and Notebook 7.6.5 run them with their own command, which puts the notebook in command mode, whoever started it
-    (`NotebookActions.runCells`): there the typing ends with the restart request."""
+    The typing goes on until the cells have run, in every release (review 17, F1: running them puts the notebook in
+    command mode, and davos's JavaScript puts it back in edit mode at once)."""
     page = notebook_page(app, [c0, c1, c2, NOTES])
     if app != "nbclassic" and not asks:
         tick_do_not_ask_again(page)
@@ -792,15 +773,26 @@ def test_typing_in_another_cell_is_not_disturbed(notebook_page, app, asks):  # r
     else:
         assert not asks, page_log(page)
     held[0].continue_()
-    if not runs_the_cells_itself(app):
-        type_until(page, len(typed(page)), lambda: "TC 2.3.0" in cell_outputs(page)[1])
-        ends = time.monotonic() + 2
-        type_until(page, len(typed(page)), lambda: time.monotonic() > ends)
+    type_until(page, len(typed(page)), lambda: "TC 2.3.0" in cell_outputs(page)[1])
+    ends = time.monotonic() + 2
+    type_until(page, len(typed(page)), lambda: time.monotonic() > ends)
     assert_restarted_and_reran(page, pid1)
     assert sources(page) == [*expected, ("code", NOTES + typed(page))], page_log(page)
     assert len(held) == 1, page_log(page)
     kid = kernel_id(page)
     assert restart_requests(page)[before:] == [f"POST /api/kernels/{kid}/restart 200"], page_log(page)
+
+
+def move_tab_to_the_right(page, name: str) -> None:
+    """Drag a notebook's tab to the right edge: it is shown side by side with the other one."""
+    area = page.locator(".jp-NotebookPanel:visible").first.bounding_box()
+    middle = area["y"] + area["height"] / 2
+    page.locator(".lm-TabBar-tab", has_text=name).first.hover()
+    page.mouse.down()
+    page.mouse.move(area["x"] + area["width"] / 2, middle, steps=5)
+    page.mouse.move(area["x"] + area["width"] - 15, middle, steps=5)
+    page.mouse.up()
+    wait_for(lambda: page.locator(".jp-NotebookPanel:visible").count() == 2, 10, message=lambda: page_log(page))
 
 
 @pytest.mark.parametrize("side_by_side", [False, True])
@@ -809,15 +801,8 @@ def test_typing_in_another_notebook_is_not_disturbed(notebook_page, side_by_side
     before the dialog and after it, and that notebook is still shown."""
     page = notebook_page("lab", [c0, c1, c2], name="a.ipynb")
     open_notebook(page, "b.ipynb", ["x = 0", NOTES])
-    if side_by_side:  # drag the tab to the right edge
-        area = page.locator(".jp-NotebookPanel:visible").first.bounding_box()
-        middle = area["y"] + area["height"] / 2
-        page.locator(".lm-TabBar-tab", has_text="b.ipynb").first.hover()
-        page.mouse.down()
-        page.mouse.move(area["x"] + area["width"] / 2, middle, steps=5)
-        page.mouse.move(area["x"] + area["width"] - 15, middle, steps=5)
-        page.mouse.up()
-        wait_for(lambda: page.locator(".jp-NotebookPanel:visible").count() == 2, 10, message=lambda: page_log(page))
+    if side_by_side:
+        move_tab_to_the_right(page, "b.ipynb")
     page.locator(".lm-TabBar-tab", has_text="a.ipynb").first.click()
     pid1 = start_conflict(page, notebook="a.ipynb")
     page.locator(".lm-TabBar-tab", has_text="b.ipynb").first.click()
@@ -834,6 +819,148 @@ def test_typing_in_another_notebook_is_not_disturbed(notebook_page, side_by_side
     assert sources(page, "b.ipynb") == [("code", "x = 0"), ("code", NOTES + typed(page))], page_log(page)
     assert sources(page, "a.ipynb") == [("code", c0), ("code", c1_new), ("code", c2)], page_log(page)
     assert _cell(page, 1, "b.ipynb").is_visible()
+
+
+def selection(page, notebook=None) -> tuple[list[int], list[int]]:
+    """The active cell (the one a command-mode key acts on) and the selected cells."""
+    if info(page).app == "nbclassic":
+        active, selected = page.evaluate(
+            "() => [[Jupyter.notebook.get_selected_index()], Jupyter.notebook.get_selected_cells_indices()]")
+        return active, selected
+    active, selected = page.evaluate(
+        """(cells) => ['jp-mod-active', 'jp-mod-selected'].map((name) => Array.from(document.querySelectorAll(cells))
+            .flatMap((cell, i) => cell.classList.contains(name) ? [i] : []))""", _cells(page, notebook))
+    return active, selected
+
+
+# keys pressed after a click on cell 3's prompt, and the active and selected cells then
+SELECTIONS = {
+    "one": ([], ([3], [3])),
+    "down": (["Shift+ArrowDown"], ([4], [3, 4])),
+    "up": (["Shift+ArrowUp"] * 3, ([0], [0, 1, 2, 3])),
+    "all": (["ControlOrMeta+a"], ([3], [0, 1, 2, 3, 4])),
+}
+
+
+@pytest.mark.parametrize(("app", "keys", "elsewhere"), [
+    *((app, keys, elsewhere) for elsewhere in (False, True)
+      for app, keys in (("lab", "one"), ("lab", "down"), ("lab", "up"), ("lab", "all"), ("notebook", "one"), ("notebook", "down"))),
+    ("nbclassic", "one", False), ("nbclassic", "down", False),  # (its shortcuts also take the keys typed in such a field)
+])
+def test_selected_cells_stay_selected(notebook_page, app, keys, elsewhere):  # review 17, F2
+    """The user starts the smuggle's cell and then selects other cells, in command mode: the active cell and the selected
+    ones are the same when the dialog is open, after Restart, and after the rerun, and the next key acts on them.
+    `elsewhere`: the user then goes on in a text field of the page, outside the notebook."""
+    page = notebook_page(app, [c0, c1, c2, "z = 0", "w = 0"])
+    states = hold_requests(page, KERNEL_STATE)
+    pid1 = start_conflict(page)
+    wait_held(page, states, 1)
+    pressed, expected = SELECTIONS[keys]
+    select_cell(page, 3)
+    for key in pressed:
+        page.keyboard.press(key)
+    wait_for(lambda: selection(page) == expected, 5, message=lambda: str(selection(page)))
+    if elsewhere:
+        page.wait_for_timeout(500)  # JupyterLab gives the notebook the focus again a moment after Shift+Arrow
+        page.evaluate("""() => {
+            const field = document.createElement('input');
+            field.id = 'field';
+            document.body.append(field);
+            field.focus();
+        }""")
+        page.keyboard.press("p")
+    restarts = hold_requests(page, KERNEL_RESTART)
+    states[0].continue_()
+    wait_held(page, states, 2)
+    states[1].continue_()
+    if app != "nbclassic":
+        page.locator(".jp-Dialog").first.wait_for(state="visible", timeout=30_000)
+        assert selection(page) == expected, page_log(page)
+        accept_restart_dialog(page, timeout=5)
+    wait_held(page, restarts, 1)
+    page.wait_for_timeout(500)
+    assert selection(page) == expected, page_log(page)
+    restarts[0].continue_()
+    assert_restarted_and_reran(page, pid1)
+    page.wait_for_timeout(1000)
+    assert selection(page) == expected, page_log(page)
+    assert [source for _, source in sources(page)] == [c0, c1_new, c2, "z = 0", "w = 0"]
+    if elsewhere:
+        page.keyboard.press("q")
+        assert page.evaluate("() => document.getElementById('field').value") == "pq"
+        assert selection(page) == expected
+    else:
+        page.keyboard.press("ArrowUp" if expected[0][0] else "ArrowDown")
+        now = expected[0][0] - 1 if expected[0][0] else 1
+        wait_for(lambda: selection(page) == ([now], [now]), 5, message=lambda: str(selection(page)))
+
+
+def test_selected_cells_of_a_notebook_in_the_background_stay_selected(notebook_page):  # review 17, F2
+    """The user selects two cells in the smuggle's notebook and goes to another notebook, where two are selected too:
+    both notebooks' selections are the same after the rerun, and the other notebook is still shown."""
+    page = notebook_page("lab", [c0, c1, c2, "z = 0"], name="a.ipynb")
+    open_notebook(page, "b.ipynb", ["x = 0", "y = 0", "v = 0"])
+    page.locator(".lm-TabBar-tab", has_text="a.ipynb").first.click()
+    states = hold_requests(page, KERNEL_STATE)
+    pid1 = start_conflict(page, notebook="a.ipynb")
+    wait_held(page, states, 1)
+    select_cell(page, 2, "a.ipynb")
+    page.keyboard.press("Shift+ArrowDown")
+    page.locator(".lm-TabBar-tab", has_text="b.ipynb").first.click()
+    select_cell(page, 2, "b.ipynb")
+    page.keyboard.press("Shift+ArrowUp")
+
+    def both() -> list:
+        return [selection(page, "a.ipynb"), selection(page, "b.ipynb")]
+
+    expected = [([3], [2, 3]), ([1], [1, 2])]
+    wait_for(lambda: both() == expected, 5, message=lambda: str(both()))
+    states[0].continue_()
+    wait_held(page, states, 2)
+    states[1].continue_()
+    page.locator(".jp-Dialog").first.wait_for(state="visible", timeout=30_000)
+    assert both() == expected, page_log(page)
+    assert "a.ipynb" in accept_restart_dialog(page, timeout=5)
+    assert_restarted_and_reran(page, pid1, "a.ipynb")
+    page.wait_for_timeout(1000)
+    assert both() == expected, page_log(page)
+    assert _cell(page, 1, "b.ipynb").is_visible()
+    page.keyboard.press("ArrowUp")
+    wait_for(lambda: selection(page, "b.ipynb") == ([0], [0]), 5, message=lambda: str(both()))
+
+
+@pytest.mark.parametrize("app", ["lab", "notebook"])
+@pytest.mark.parametrize("change", ["added", "deleted"])
+def test_rerun_follows_cells_changed_during_the_restart(notebook_page, app, change):  # wave 17
+    """While the restart request is on its way, the user adds a cell above the running one (the cells up to the running
+    one are rerun), or deletes the running one (no cell is run, and the page's console says so)."""
+    page = notebook_page(app, [c0, c1, c2])
+    pid1 = start_conflict(page)
+    held = hold_requests(page, KERNEL_RESTART)
+    assert "nb.ipynb" in accept_restart_dialog(page, timeout=30)
+    wait_held(page, held, 1)
+    if change == "added":
+        select_cell(page, 0)
+        page.keyboard.press("a")
+        wait_for(lambda: len(prompts(page)) == 4, 10, message=lambda: str(prompts(page)))
+        held[0].continue_()
+        wait_for(lambda: "TC 2.3.0" in cell_outputs(page)[2], 180,
+                 message=lambda: f"{prompts(page)} {cell_outputs(page)}\n{page_log(page)}")
+        outs = cell_outputs(page)
+        assert outs[1].startswith("PID ") and outs[1] != pid1, (pid1, outs)
+        assert "C2 RAN" not in outs[3], outs
+    else:
+        select_cell(page, 1)
+        page.keyboard.press("d")
+        page.keyboard.press("d")
+        wait_for(lambda: len(prompts(page)) == 2, 10, message=lambda: str(prompts(page)))
+        held[0].continue_()
+        wait_for(lambda: logged(page, "warning: davos: the kernel was restarted, but running the cells failed ("), 60,
+                 message=lambda: page_log(page))
+        assert_no_dialog(page, 3)
+        assert cell_outputs(page) == [pid1, ""], page_log(page)
+        assert rerun_pid(page) != pid1
+    assert len(held) == 1, page_log(page)
 
 
 @pytest.mark.parametrize("app", ["lab", "notebook"])
@@ -1092,10 +1219,32 @@ def test_rest_restart_whose_answer_is_lost_is_not_repeated(notebook_page, tmp_pa
     wait_output(page, 3, "NOT INTERRUPTED")
 
 
-def test_conflict_in_a_console_reruns_no_notebook_cell(notebook_page):  # wave 15
+def smuggle_in_console(page, source: str) -> None:
+    prompt = page.locator(".jp-CodeConsole-promptCell .cm-content").first
+    prompt.wait_for(state="visible", timeout=60_000)
+    wait_for(lambda: page.locator(".jp-CodeConsole-banner").count() == 1, 60, message=lambda: page_log(page))
+    # the status bar shows the current tab's kernel; a new console's is idle a moment after its banner is there
+    wait_for(lambda: page.locator("#jp-main-statusbar")
+             .filter(has_text=re.compile("Idle")).count(), 60, message=lambda: page_log(page))
+    prompt.click()
+    page.keyboard.insert_text(source)
+    page.keyboard.press("Shift+Enter")
+
+
+def kernel_name_in_panels(page) -> int:
+    """How many notebooks show their kernel's name in their own toolbar (JupyterLab moves it to a popup of the page when
+    the notebook is narrow)."""
+    return page.locator(".jp-NotebookPanel .jp-Toolbar-kernelName").count()
+
+
+@pytest.mark.parametrize("width", [1400, 900])
+def test_conflict_in_a_console_reruns_no_notebook_cell(notebook_page, width):  # wave 15; review 17, F3
     """The conflict is in a code console attached to the notebook's kernel: JupyterLab's dialog and the restart, but the
-    notebook's cells (up to whichever is selected) are not run."""
+    notebook's cells (up to whichever is selected) are not run. The same in a narrow window (before the fix: no dialog,
+    a restart through the REST API)."""
     page = notebook_page("lab", [c0, c1, c2])
+    page.set_viewport_size({"width": width, "height": 1000})
+    wait_for(lambda: kernel_name_in_panels(page) == (width == 1400), 10, message=lambda: str(kernel_name_in_panels(page)))
     run_cell(page, 0)
     run_cell(page, 1)
     wait_output(page, 1, "TC 2.4.0")
@@ -1103,12 +1252,7 @@ def test_conflict_in_a_console_reruns_no_notebook_cell(notebook_page):  # wave 1
     select_cell(page, 2)
     page.locator(".jp-Notebook .jp-Cell").nth(2).click(button="right")
     page.locator(".lm-Menu-itemLabel", has_text="New Console for Notebook").first.click()
-    prompt = page.locator(".jp-CodeConsole-promptCell .cm-content").first
-    prompt.wait_for(state="visible", timeout=60_000)
-    wait_for(lambda: page.locator(".jp-CodeConsole-banner").count() == 1, 60, message=lambda: page_log(page))
-    prompt.click()
-    page.keyboard.insert_text(c1_new)
-    page.keyboard.press("Shift+Enter")
+    smuggle_in_console(page, c1_new)
     assert "Restart" in accept_restart_dialog(page, timeout=60)
     wait_for(lambda: restart_requests(page), 30, message=lambda: page_log(page))
     kid = kernel_id(page)
@@ -1119,6 +1263,62 @@ def test_conflict_in_a_console_reruns_no_notebook_cell(notebook_page):  # wave 1
     assert outs[0] == pid1 and "TC 2.4.0" in outs[1] and outs[2] == "", outs
     assert RERUN_YOURSELF in " ".join((page.locator(".jp-CodeConsole-content").inner_text()).split())
     assert rerun_pid(page) != pid1
+
+
+@pytest.mark.parametrize("own_kernel", [False, True])
+def test_conflict_in_a_console_next_to_narrow_notebooks(notebook_page, own_kernel):  # review 17, F3
+    """Two notebooks side by side, both too narrow to show their kernel's name, and a conflict in a code console. If it
+    is attached to a.ipynb's kernel, JupyterLab's dialog asks about a.ipynb, and only that kernel is restarted. If the
+    console has a kernel of its own, no notebook uses it: that kernel is restarted, through the REST API, and no
+    notebook's is."""
+    page = notebook_page("lab", [c0, c1], name="a.ipynb")
+    open_notebook(page, "b.ipynb", ["import os; print('PID', os.getpid())"])
+    move_tab_to_the_right(page, "b.ipynb")
+    page.set_viewport_size({"width": 1280, "height": 1000})
+    run_cell(page, 0, notebook="b.ipynb")
+    b_pid = wait_output(page, 0, "PID ", notebook="b.ipynb")
+    page.locator(".lm-TabBar-tab", has_text="a.ipynb").first.click()
+    run_cell(page, 0, notebook="a.ipynb")
+    run_cell(page, 1, notebook="a.ipynb")
+    wait_output(page, 1, "TC 2.4.0", notebook="a.ipynb")
+    a_pid = wait_output(page, 0, "PID ", notebook="a.ipynb")
+    server = info(page).server
+    kernels = {k["id"] for k in _api(server, "GET", "api/kernels")}
+    if own_kernel:
+        page.locator(".lm-MenuBar-itemLabel", has_text=re.compile("^File$")).first.click()
+        page.locator(".lm-Menu-itemLabel", has_text=re.compile("^New$")).first.click()
+        page.locator(".lm-Menu-itemLabel", has_text=re.compile("^Console$")).first.click()
+        dialog = page.locator(".jp-Dialog").first  # "Select Kernel": the default one
+        dialog.wait_for(state="visible", timeout=30_000)
+        dialog.locator(".jp-mod-accept").first.click()
+        dialog.wait_for(state="detached", timeout=10_000)
+        smuggle_in_console(page, "import davos; davos.auto_rerun = True")
+        # davos is active once its note about this kernel's Project is there
+        wait_for(lambda: "shared project" in page.locator(".jp-CodeConsole-content").inner_text(), 60,
+                 message=lambda: page_log(page))
+        smuggle_in_console(page, c1)
+        wait_for(lambda: "TC 2.4.0" in page.locator(".jp-CodeConsole-content").inner_text(), 180,
+                 message=lambda: page_log(page))
+    else:
+        _cell(page, 1, "a.ipynb").click(button="right")
+        page.locator(".lm-Menu-itemLabel", has_text="New Console for Notebook").first.click()
+        page.locator(".jp-CodeConsole").first.wait_for(state="visible", timeout=60_000)
+    assert kernel_name_in_panels(page) == 0  # precondition
+    smuggle_in_console(page, c1_new)
+    if own_kernel:
+        wait_for(lambda: restart_requests(page), 120, message=lambda: page_log(page))
+        assert_no_dialog(page, 5)
+        (kid,) = {k["id"] for k in _api(server, "GET", "api/kernels")} - kernels
+    else:
+        assert "a.ipynb" in accept_restart_dialog(page, timeout=60)
+        wait_for(lambda: restart_requests(page), 30, message=lambda: page_log(page))
+        kid = kernel_id(page, "a.ipynb")
+        wait_kernel_reaches_page(page, "a.ipynb")
+    page.wait_for_timeout(3000)
+    assert restart_requests(page) == [f"POST /api/kernels/{kid}/restart 200"], page_log(page)
+    assert rerun_pid(page, "b.ipynb") == b_pid
+    page.locator(".lm-TabBar-tab", has_text="a.ipynb").first.click()
+    assert (rerun_pid(page, "a.ipynb") == a_pid) is own_kernel
 
 
 @pytest.mark.parametrize("first", [0, 1])

@@ -49,11 +49,11 @@ def auto_restart_rerun(pkgs, timeout, on_request):
     `davos.suppress_stdout`: it stays in the cell if the cells aren't
     rerun), then displays a JavaScript output
     (`JS_FUNCTIONS.jupyter.requestRestart`): in JupyterLab and Notebook
-    7 it runs the notebook's "restart kernel and run up to selected
-    cell" command on this cell (JupyterLab asks first), or, where it
-    can't find that command, restarts the kernel through the Jupyter
-    server's REST API; in the classic Notebook it restarts the kernel
-    and reruns the cells. After `JS_SETTLE` seconds the JavaScript
+    7 it runs JupyterLab's "restart kernel" command (JupyterLab asks
+    first) and then the ones that run the cells up to this one, or,
+    where it can't find those commands, restarts the kernel through the
+    Jupyter server's REST API; in the classic Notebook it restarts the
+    kernel and reruns the cells. After `JS_SETTLE` seconds the JavaScript
     output is replaced by empty text, so a saved notebook doesn't
     contain it; the JavaScript also refuses to act when it is not run
     for this live request (a saved output in a reopened notebook).
