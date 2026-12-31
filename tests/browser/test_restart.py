@@ -624,6 +624,7 @@ def test_request_the_kernel_gave_up_on_restarts_nothing(notebook_page, app):  # 
     wait_for(lambda: "was not restarted within 3 s" in cell_outputs(page)[1], 60,
              message=lambda: f"{cell_outputs(page)}\n{page_log(page)}")
     assert not logged(page, NOT_LIVE), page_log(page)  # the first check found the kernel waiting
+    wait_idle(page)  # the note reaches the page a moment before the server hears that the cell has ended
     held[1].continue_()
     wait_for(lambda: logged(page, NOT_LIVE), 30, message=lambda: page_log(page))
     assert_no_dialog(page, 5)
