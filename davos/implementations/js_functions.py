@@ -38,7 +38,9 @@ whose values are function definitions:
     It acts only on a live request (checked first, and again just before
     the restart), never when a saved notebook replays the output or the
     kernel has stopped waiting, and at most once per request in a
-    browser (however many views of the notebook run the output). It
+    browser (however many views of the notebook run the output). If the
+    running cell can't be selected in the notebook (e.g. it is out of
+    the page), the kernel is restarted and the cells are not rerun. It
     reads one test-only switch, `window.__davos_test_options__ =
     {skipRegistry: true}`, which only davos's browser tests set (to run
     the REST fallback); davos never sets it.
@@ -195,15 +197,17 @@ JS_FUNCTIONS = DotDict({
              *   `restartWaitAndRun`), which can lose the first output of the first
              *   cell; there, run the three commands it consists of, and wait for
              *   that connection after the first one (the restart).
-             *   If the running cell can't be selected (JupyterLab takes a cell that is
-             *   scrolled out of view out of the page if its `windowingMode` setting is
-             *   "full"), run `notebook:restart-kernel` instead: JupyterLab asks too,
-             *   and the cells are not rerun (the note the kernel wrote before this
-             *   output says to run them).
+             *   If the running cell can't be selected, run `notebook:restart-kernel`
+             *   instead: JupyterLab asks too, and the cells are not rerun (the note the
+             *   kernel wrote before this output says to run them). That is so if the cell
+             *   is scrolled out of view (JupyterLab takes it out of the page if its
+             *   `windowingMode` setting is "full"), was deleted or moved, or had its
+             *   output collapsed before this ran, and for a conflict in a code console
+             *   attached to a notebook's kernel.
              * - No registry found, no way to make this notebook the current one
              *   (no `tabsmenu:activate-by-id` and more than one notebook in the
              *   page), no such command, or no notebook in the page that uses this
-             *   kernel (e.g. a code console): restart the kernel `kernelId` through the
+             *   kernel (e.g. a code console with its own kernel): restart the kernel `kernelId` through the
              *   server's REST API. Only then is it restarted without a dialog (on
              *   purpose: `davos.auto_rerun` asked for it), and the cells are not rerun.
              *   Never once a restart command was run: it asked the user, and the kernel
@@ -220,7 +224,9 @@ JS_FUNCTIONS = DotDict({
              * output to get here records `nonce` in localStorage (in a page
              * global where localStorage can't be used); any other view of it (a
              * second tab, JupyterLab's "New View for Notebook") and any later run
-             * of it (reloading a saved notebook) does nothing.
+             * of it (reloading a saved notebook) does nothing. A view that isn't in a
+             * notebook cell waits a moment first, so that the cell's own output, which
+             * can rerun the cells, is the one that acts.
              *
              * The kernel waits for `maxAge` seconds minus a margin and then raises its
              * error, so the same check (below) is repeated just before anything is
@@ -233,8 +239,9 @@ JS_FUNCTIONS = DotDict({
              * conflict and make a second request. It can reach the page only after the
              * restart (Jupyter Server replays such messages), when the new kernel is
              * busy with the rerun: a request made by a process that this page has
-             * already asked to restart does nothing (unless that restart was cancelled
-             * or failed).
+             * already asked to restart does nothing, unless that restart was cancelled
+             * or the process made the request more than 10 s after the restart ended or
+             * failed (so it was not restarted).
              *
              * Replay guard: a saved notebook keeps this output, and a trusted one
              * runs it again when it is opened (also in another browser). Before
@@ -351,7 +358,8 @@ JS_FUNCTIONS = DotDict({
                 // (what was found is kept: `element` is taken out of the page after `JS_SETTLE`)
                 const lookUpCell = function() {
                     if (!classic && element.closest) {
-                        cell = cell || element.closest('.jp-Cell');
+                        // (a code console's cells are `.jp-Cell`s too)
+                        cell = cell || element.closest('.jp-NotebookPanel .jp-Cell');
                         panel = panel || element.closest('.jp-NotebookPanel');
                     }
                 };
@@ -381,9 +389,11 @@ JS_FUNCTIONS = DotDict({
                         ? kernel : null;
                 });
 
-                // select the running cell; false if it can't be (it isn't in the page)
+                // select the running cell; false if it can't be (not known, or not in the page)
                 const selectCell = function() {
-                    const prompt = cell && cell.isConnected ? cell.querySelector('.jp-InputArea-prompt') : null;
+                    // (collapsed code has a placeholder with its own prompt; a 'click' would expand it)
+                    const prompt = cell && cell.isConnected ?
+                        cell.querySelector('.jp-InputArea-prompt, .jp-InputPlaceholder .jp-InputPrompt') : null;
                     if (!prompt) {
                         return false;
                     }
@@ -392,7 +402,7 @@ JS_FUNCTIONS = DotDict({
                         bubbles: true, cancelable: true, view: window, button: 0,
                         clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
                     };
-                    for (const type of ['mousedown', 'mouseup', 'click']) {
+                    for (const type of ['mousedown', 'mouseup']) {
                         prompt.dispatchEvent(new MouseEvent(type, init));
                     }
                     return true;
@@ -447,7 +457,7 @@ JS_FUNCTIONS = DotDict({
                         // the user may have selected another cell or notebook since the restart
                         await makeCurrent(commands);
                         if (!selectCell()) {
-                            throw new Error('the cell is not in the page');
+                            throw new Error('the cell can\\'t be selected');
                         }
                         // "run all above" is disabled on the first cell (and returns false there)
                         const first = commands.isEnabled('notebook:run-cell', args) &&
@@ -463,12 +473,21 @@ JS_FUNCTIONS = DotDict({
                     return true;
                 };
 
-                // the kernel processes this page has asked to restart (kept in the page)
+                // the kernel processes this page has asked to restart (kept in the page): requests that a
+                // process made before this time (by the kernel's clock, epoch s) are ignored
                 const restarted = window.__davos_restarted__ = window.__davos_restarted__ || {};
+                const receivedAt = Date.now();
+                // The restart has ended, or its answer was lost. The page can't always tell whether the
+                // kernel was restarted (JupyterLab's command hides errors), but a server that got the
+                // request has ended the process within about 5 s: one that makes a request after 10 s
+                // was not restarted.
+                const restartEnded = function() {
+                    restarted[processId] = createdAt + (Date.now() - receivedAt) / 1000 + 10;
+                };
 
                 const isLive = async function() {
                     let reason = await notLiveReason();
-                    if (restarted[processId]) {
+                    if (createdAt < (restarted[processId] || 0)) {
                         reason = 'its restart was already asked for by an earlier request';
                     }
                     if (reason !== null) {
@@ -482,21 +501,26 @@ JS_FUNCTIONS = DotDict({
                 if (!(await isLive())) {
                     return;
                 }
+                if (!classic && !cell) {
+                    // a view of only the output (JupyterLab's "Create New View for Cell Output", or a
+                    // code console that shows all of the kernel's activity): the cell's own output goes first
+                    await sleep(500);
+                }
                 if (!(await claim())) {
                     console.log('davos: not restarting the kernel (this request was already handled in this browser)');
                     return;
                 }
                 if (classic) {
                     if (await isLive()) {
-                        restarted[processId] = true;
-                        restartRunCellsAbove(() => { delete restarted[processId]; });
+                        restarted[processId] = Infinity;
+                        restartRunCellsAbove(restartEnded);
                     }
                     return;
                 }
                 lookUpCell();
                 if (!panel) {
-                    // `element` was never seen in the notebook (its cell is out of view, or the page
-                    // was too slow): the notebook that uses this kernel
+                    // `element` was never seen in a notebook (its cell is out of view, the page was too
+                    // slow, or it is in a code console): the notebook that uses this kernel
                     panel = Array.from(document.querySelectorAll('.jp-NotebookPanel')).find(findKernel) || null;
                 }
                 if (panel && !testOptions.skipRegistry) {
@@ -527,13 +551,13 @@ JS_FUNCTIONS = DotDict({
                         const args = {widgetId: panel.id, activate: false};
                         const selected = selectCell();
                         commandRun = true;
-                        restarted[processId] = true;
+                        restarted[processId] = Infinity;
                         // each command resolves when done, to a boolean if the kernel was restarted; a
                         // cancelled dialog restarts nothing
                         let result = null;
                         if (!selected) {
-                            console.warn('davos: the running cell is not in the page, so the cells will not be ' +
-                                'run again after the restart; run them yourself');
+                            console.warn('davos: the running cell can\\'t be selected in the notebook, so the cells ' +
+                                'will not be run again after the restart; run them yourself');
                             result = await commands.execute('notebook:restart-kernel', args) || undefined;
                         } else if (kernel && !('_isRestarting' in kernel) &&
                                 commands.hasCommand('notebook:run-all-above') &&
@@ -544,13 +568,14 @@ JS_FUNCTIONS = DotDict({
                         } else {
                             result = await commands.execute('notebook:restart-and-run-to-selected', {widgetId: panel.id});
                         }
+                        restartEnded();
                         if (result === undefined) {
                             delete restarted[processId];  // cancelled: a later request may ask again
                         }
                         return;
                     } catch (e) {
                         if (commandRun) {
-                            delete restarted[processId];
+                            restartEnded();
                             console.warn('davos: the restart command failed (' + e +
                                 '); if the kernel was not restarted, restart it yourself');
                             return;
@@ -562,7 +587,7 @@ JS_FUNCTIONS = DotDict({
                 if (!(await isLive())) {
                     return;
                 }
-                restarted[processId] = true;
+                restarted[processId] = Infinity;
                 const xsrf = document.cookie.match(/(?:^|;\\s*)_xsrf=([^;]*)/);
                 try {
                     const response = await fetch(kernelUrl + '/restart', {
@@ -571,12 +596,12 @@ JS_FUNCTIONS = DotDict({
                         headers: {'X-XSRFToken': xsrf ? decodeURIComponent(xsrf[1]) : ''},
                     });
                     if (!response.ok) {
-                        delete restarted[processId];
                         console.warn('davos: restarting the kernel failed (HTTP ' + response.status + ')');
                     }
                 } catch (e) {
                     console.warn('davos: restarting the kernel failed (' + e + ')');
                 }
+                restartEnded();
             }
         """),
         'displayButtonPrompt': dedent("""

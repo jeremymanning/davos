@@ -338,7 +338,7 @@ def test_classic_button_restarts_and_reruns(notebook_page):
     page = notebook_page("nbclassic", [c0.replace("davos.auto_rerun = True", "davos.auto_rerun = False"), c1, c2])
     pid1 = start_conflict(page)
     button = page.locator("#notebook-container > .cell").nth(1).locator("button.davos.prompt-button")
-    # shown once termcolor 2.3.0 is installed (a cold download on CI) and the conflict is found
+    # shown once the dry run for termcolor 2.3.0 is done (a cold download on CI) and the conflict is found
     button.wait_for(state="visible", timeout=180_000)
     t = time.monotonic()
     wait_for(lambda: re.search(r"\[\d+\]", prompts(page)[1]), 30, message=lambda: str(prompts(page)))
@@ -844,6 +844,161 @@ def test_second_request_of_a_restarted_kernel_does_nothing(notebook_page, tmp_pa
         hold.unlink(missing_ok=True)
     wait_for(lambda: cell_outputs(page)[2].count(LOOP_START) == 2, 60,
              message=lambda: f"{prompts(page)} {cell_outputs(page)}\n{page_log(page)}")
+
+
+@pytest.mark.parametrize("app", ["lab", "notebook"])
+def test_cell_with_collapsed_code_is_rerun_and_stays_collapsed(notebook_page, app):  # review 15, M1
+    """The running cell's code is collapsed (View > Collapse Selected Code), as setup cells often are: the dialog, the
+    restart and the rerun up to the cell, and its code is still collapsed."""
+    page = notebook_page(app, [c0, c1, c2])
+    run_cell(page, 0)
+    run_cell(page, 1)
+    wait_output(page, 1, "TC 2.4.0")
+    pid1 = wait_output(page, 0, "PID ")
+    edit_cell(page, 1, c1_new)
+    select_cell(page, 1)
+    cell = page.locator(".jp-Notebook .jp-Cell").nth(1)
+    page.locator(".lm-MenuBar-itemLabel", has_text=re.compile("^View$")).first.click()
+    page.locator(".lm-Menu-itemLabel", has_text=re.compile("^Collapse Selected Code$")).first.click()
+    wait_for(lambda: cell.locator(".jp-InputPlaceholder").count() == 1, 10, message=lambda: page_log(page))
+    page.keyboard.press("Shift+Enter")
+    assert "nb.ipynb" in accept_restart_dialog(page, timeout=60)
+    assert_restarted_and_reran(page, pid1)
+    assert cell.locator(".jp-InputPlaceholder").count() == 1 and cell.locator(".cm-content:visible").count() == 0
+    assert_no_dialog(page, 3)
+
+
+@pytest.mark.parametrize("failure", ["connection", "HTTP 500"])
+def test_failed_rest_restart_can_be_asked_for_again(notebook_page, failure):  # review 15, M2
+    """The REST restart fails, without an answer or with an error. The kernel gives up waiting; the user runs the cell
+    again, and the same kernel process's new request restarts it."""
+    page = notebook_page("lab", [c0 + "\ndavos.restart_timeout = 15", c1, c2], test_options={"skipRegistry": True})
+    failed: list = []
+
+    def fail(route):
+        failed.append(route)
+        if failure == "connection":
+            route.abort("connectionrefused")
+        else:
+            route.fulfill(status=500)
+
+    page.route(KERNEL_RESTART, fail)
+    pid1 = start_conflict(page)
+    wait_for(lambda: "was not restarted within 15 s" in cell_outputs(page)[1], 90,
+             message=lambda: f"{cell_outputs(page)}\n{page_log(page)}")
+    assert len(failed) == 1 and logged(page, "warning: davos: restarting the kernel failed ("), page_log(page)
+    page.unroute(KERNEL_RESTART)
+    kid = kernel_id(page)
+    run_cell(page, 1, wait=False)
+    wait_for(lambda: f"POST /api/kernels/{kid}/restart 200" in restart_requests(page), 60, message=lambda: page_log(page))
+    wait_kernel_reaches_page(page)
+    assert rerun_pid(page) != pid1
+
+
+def test_rest_restart_whose_answer_is_lost_is_not_repeated(notebook_page, tmp_path):  # wave 15
+    """The server gets davos's REST restart, but the page never gets the answer. The interrupted cell caught the error
+    and went on to a second conflict, whose request the page acts on only when the restarted kernel is busy with a
+    cell the user ran: it does nothing, and that cell is not interrupted."""
+    uv = shutil.which("uv")
+    if uv is None:
+        require_or_skip("uv", "the parent copies are installed with `uv pip install --target`")
+    parent = tmp_path / "parent"
+    subprocess.run([uv, "pip", "install", "--quiet", "--target", str(parent), "termcolor==2.4.0", "tabulate==0.9.0"],
+                   check=True, capture_output=True, text=True)
+    pythonpath = os.pathsep.join(p for p in (str(parent), os.environ.get("PYTHONPATH", "")) if p)
+    hold = tmp_path / "hold-busy"
+    hold.touch()
+    busy = (f"import os, time\nprint('BUSY')\nwhile os.path.exists({str(hold)!r}):\n    time.sleep(0.2)\n"
+            "print('NOT INTERRUPTED')")
+    page = notebook_page("lab", [c0, "import termcolor, tabulate\nprint('IMPORTED')", CATCH_BOTH, busy],
+                         env={"PYTHONPATH": pythonpath}, test_options={"skipRegistry": True})
+    try:
+        run_cell(page, 0)
+        run_cell(page, 1)
+        states, restarts = hold_requests(page, KERNEL_STATE), hold_requests(page, KERNEL_RESTART)
+        run_cell(page, 2, wait=False)
+        for n in (1, 2):
+            wait_held(page, states, n)
+            states[n - 1].continue_()
+        wait_held(page, restarts, 1)
+        kid = kernel_id(page)
+        _api(info(page).server, "POST", f"api/kernels/{kid}/interrupt")  # (a restart does this first too)
+        wait_held(page, states, 3)  # the second request's first check
+        assert restarts[0].fetch().status == 200  # the real server restarted the kernel ...
+        restarts[0].abort("connectionreset")  # ... and the page never hears of it
+        wait_for(lambda: logged(page, "warning: davos: restarting the kernel failed ("), 30, message=lambda: page_log(page))
+        wait_kernel_reaches_page(page)
+        run_cell(page, 3, wait=False)
+        wait_output(page, 3, "BUSY")
+        wait_for(lambda: _kernel_busy(page), 30, message=lambda: page_log(page))
+        states[2].continue_()
+        wait_for(lambda: logged(page, "log: davos: not restarting the kernel (its restart was already asked for")
+                 or len(states) > 3, 30, message=lambda: page_log(page))
+        for route in states[3:]:  # (without the protection, the second request goes on to its last check)
+            route.continue_()
+        page.wait_for_timeout(3000)
+        assert len(restarts) == 1, page_log(page)
+    finally:
+        hold.unlink(missing_ok=True)
+    wait_output(page, 3, "NOT INTERRUPTED")
+
+
+def test_conflict_in_a_console_reruns_no_notebook_cell(notebook_page):  # wave 15
+    """The conflict is in a code console attached to the notebook's kernel: JupyterLab's dialog and the restart, but the
+    notebook's cells (up to whichever is selected) are not run."""
+    page = notebook_page("lab", [c0, c1, c2])
+    run_cell(page, 0)
+    run_cell(page, 1)
+    wait_output(page, 1, "TC 2.4.0")
+    pid1 = wait_output(page, 0, "PID ")
+    select_cell(page, 2)
+    page.locator(".jp-Notebook .jp-Cell").nth(2).click(button="right")
+    page.locator(".lm-Menu-itemLabel", has_text="New Console for Notebook").first.click()
+    prompt = page.locator(".jp-CodeConsole-promptCell .cm-content").first
+    prompt.wait_for(state="visible", timeout=60_000)
+    wait_for(lambda: page.locator(".jp-CodeConsole-banner").count() == 1, 60, message=lambda: page_log(page))
+    prompt.click()
+    page.keyboard.insert_text(c1_new)
+    page.keyboard.press("Shift+Enter")
+    assert "Restart" in accept_restart_dialog(page, timeout=60)
+    wait_for(lambda: restart_requests(page), 30, message=lambda: page_log(page))
+    kid = kernel_id(page)
+    wait_kernel_reaches_page(page)
+    page.wait_for_timeout(5000)
+    assert restart_requests(page) == [f"POST /api/kernels/{kid}/restart 200"], page_log(page)
+    outs = cell_outputs(page)
+    assert outs[0] == pid1 and "TC 2.4.0" in outs[1] and outs[2] == "", outs
+    assert RERUN_YOURSELF in " ".join((page.locator(".jp-CodeConsole-content").inner_text()).split())
+    assert rerun_pid(page) != pid1
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_view_of_only_the_output_leaves_the_request_to_the_cell(notebook_page, first):  # wave 15
+    """JupyterLab's "Create New View for Cell Output" runs the output's JavaScript too, in a tab without the cell.
+    Whichever of the two hears from the server first, the cell's own output makes the request: the cells are rerun."""
+    page = notebook_page("lab", [c0, c1, c2])
+    run_cell(page, 0)
+    run_cell(page, 1)
+    wait_output(page, 1, "TC 2.4.0")
+    pid1 = wait_output(page, 0, "PID ")
+    page.locator(".jp-Notebook .jp-Cell").nth(1).locator(".jp-OutputArea-output").first.click(button="right")
+    page.locator(".lm-Menu-itemLabel", has_text="Create New View for Cell Output").first.click()
+    page.locator(".jp-LinkedOutputView").first.wait_for(state="attached", timeout=30_000)
+    edit_cell(page, 1, c1_new)
+    states = hold_requests(page, KERNEL_STATE)
+    run_cell(page, 1, wait=False)
+    wait_held(page, states, 2)
+    states[first].continue_()
+    page.wait_for_timeout(250)
+    states[1 - first].continue_()
+    wait_held(page, states, 3)
+    states[2].continue_()
+    assert "nb.ipynb" in accept_restart_dialog(page, timeout=30)
+    assert_restarted_and_reran(page, pid1)
+    assert logged(page, ALREADY_HANDLED), page_log(page)
+    assert_no_dialog(page, 3)
+    kid = kernel_id(page)
+    assert restart_requests(page) == [f"POST /api/kernels/{kid}/restart 200"], page_log(page)
 
 
 def test_conflict_without_auto_rerun_keeps_kernel(notebook_page):

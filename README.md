@@ -835,9 +835,11 @@ the namespace causes them to throw `NameError`.
   - **JupyterLab 4 and Notebook 7**, with `davos.config.auto_rerun = True` (and an active Project): `davos` prints a note
     and displays a JavaScript output that runs the notebook's "restart kernel and run up to selected cell" command;
     JupyterLab asks for confirmation first. If `davos` cannot use that command, it restarts the kernel through the
-    Jupyter server's REST API instead, without asking for confirmation. If the running cell is scrolled out of view and
-    JupyterLab has taken it out of the page (its "Full" windowing mode does), `davos` runs JupyterLab's "restart kernel"
-    command instead, which asks for confirmation too. In both cases the cells are _not_ rerun: the note `davos` printed
+    Jupyter server's REST API instead, without asking for confirmation. If `davos` cannot select the running cell in the
+    notebook, it runs JupyterLab's "restart kernel" command instead, which asks for confirmation too. This can happen if
+    the cell is scrolled out of view and JupyterLab has taken it out of the page (its "Full" windowing mode does), if
+    the cell was moved or deleted or its output was collapsed while it was running, or if the `smuggle` was run in a
+    code console attached to the notebook's kernel. In both cases the cells are _not_ rerun: the note `davos` printed
     says
     `davos asked the notebook to restart the kernel and rerun the cells up to this one (needed for <packages>). If the kernel restarts but the cells don't run again, run them yourself.`
     `davos` does not install anything into JupyterLab or the Jupyter server for this. The kernel waits for the restart
