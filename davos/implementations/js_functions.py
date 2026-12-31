@@ -29,19 +29,19 @@ whose values are function definitions:
     (used by `davos.implementations.jupyter.auto_restart_rerun`): in
     JupyterLab and Notebook 7, runs JupyterLab's "restart kernel and run
     up to selected cell" command on the running cell's notebook (found
-    through the React props of toolbar buttons; before JupyterLab 4.6.6 /
-    Notebook 7.6.5, the commands it consists of, with a wait for the
+    through the React props of toolbar buttons; before JupyterLab 4.6.6
+    / Notebook 7.6.5, the commands it consists of, with a wait for the
     page's IOPub connection to the restarted kernel before the cells are
-    run), or restarts the kernel
-    through the Jupyter server's REST API where that command can't be
-    found or this notebook can't be made the current one; in the
-    classic Notebook, calls `restartRunCellsAbove`. It acts only on a
-    live request, never when a saved notebook replays the output, and
-    at most once per request in a browser (however many views of the
-    notebook run the output). It reads one test-only switch,
-    `window.__davos_test_options__ = {skipRegistry: true}`, which only
-    davos's browser tests set (to run the REST fallback); davos never
-    sets it.
+    run), or restarts the kernel through the Jupyter server's REST API
+    where that command can't be found or this notebook can't be made the
+    current one; in the classic Notebook, calls `restartRunCellsAbove`.
+    It acts only on a live request (checked first, and again just before
+    the restart), never when a saved notebook replays the output or the
+    kernel has stopped waiting, and at most once per request in a
+    browser (however many views of the notebook run the output). It
+    reads one test-only switch, `window.__davos_test_options__ =
+    {skipRegistry: true}`, which only davos's browser tests set (to run
+    the REST fallback); davos never sets it.
 
 - `JS_FUNCTIONS.jupyter.displayButtonPrompt`
     Displays any number of buttons in the output area of the current
@@ -203,6 +203,12 @@ JS_FUNCTIONS = DotDict({
              * second tab, JupyterLab's "New View for Notebook") and any later run
              * of it (reloading a saved notebook) does nothing.
              *
+             * The kernel waits for `maxAge` seconds minus a margin and then raises its
+             * error, so the same check (below) is repeated just before anything is
+             * restarted (in JupyterLab, before its dialog is shown): a request the
+             * kernel has given up on restarts nothing. Restart clicked in a dialog
+             * that is still open then restarts the kernel and reruns the cells.
+             *
              * Replay guard: a saved notebook keeps this output, and a trusted one
              * runs it again when it is opened (also in another browser). Before
              * doing anything, the kernel's state is read from the server: the
@@ -252,7 +258,7 @@ JS_FUNCTIONS = DotDict({
                     const age = now / 1000 - createdAt;
                     if (!kernel || kernel.execution_state !== 'busy') {
                         return 'this request is not live: the kernel is ' + (kernel && kernel.execution_state) +
-                            ', not waiting for it (a saved output)';
+                            ', not waiting for it (a saved output, or davos stopped waiting)';
                     }
                     if (age > maxAge) {
                         return 'this request is not live: it is ' + Math.round(age) + ' s old (a saved output)';
@@ -409,10 +415,16 @@ JS_FUNCTIONS = DotDict({
                     }
                 };
 
+                const isLive = async function() {
+                    const reason = await notLiveReason();
+                    if (reason !== null) {
+                        console.log('davos: not restarting the kernel (' + reason + ')');
+                    }
+                    return reason === null;
+                };
+
                 await sleep(200);
-                const reason = await notLiveReason();
-                if (reason !== null) {
-                    console.log('davos: not restarting the kernel (' + reason + ')');
+                if (!(await isLive())) {
                     return;
                 }
                 if (!(await claim())) {
@@ -420,7 +432,9 @@ JS_FUNCTIONS = DotDict({
                     return;
                 }
                 if (classic) {
-                    restartRunCellsAbove();
+                    if (await isLive()) {
+                        restartRunCellsAbove();
+                    }
                     return;
                 }
                 cell = element.closest ? element.closest('.jp-Cell') : null;
@@ -435,6 +449,10 @@ JS_FUNCTIONS = DotDict({
                         }
                         await makeCurrent(commands);
                         const kernel = findKernel(panel) || findKernel(document);
+                        // the kernel may have stopped waiting since the first check
+                        if (!(await isLive())) {
+                            return;
+                        }
                         // JupyterLab >= 4.6.6 (`_isRestarting`) holds the cells itself until its
                         // kernel_info request is done, or for 3 s
                         if (kernel && !('_isRestarting' in kernel) &&
@@ -451,6 +469,9 @@ JS_FUNCTIONS = DotDict({
                         console.warn('davos: the restart command could not be used (' + e +
                             '); restarting the kernel through the server');
                     }
+                }
+                if (!(await isLive())) {
+                    return;
                 }
                 const xsrf = document.cookie.match(/(?:^|;\\s*)_xsrf=([^;]*)/);
                 try {

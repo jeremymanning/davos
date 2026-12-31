@@ -509,6 +509,113 @@ def test_caught_conflicts_restart_once_and_the_rerun_keeps_its_output(notebook_p
         )
 
 
+def parent_termcolor(tmp_path) -> str:
+    """termcolor 2.4.0 in a folder outside the dev environment (F8), as shipped with the notebook's environment; the
+    PYTHONPATH that has it."""
+    uv = shutil.which("uv")
+    if uv is None:
+        require_or_skip("uv", "the parent copy of termcolor is installed with `uv pip install --target`")
+    parent = tmp_path / "parent"
+    subprocess.run([uv, "pip", "install", "--quiet", "--target", str(parent), "termcolor==2.4.0"],
+                   check=True, capture_output=True, text=True)
+    return os.pathsep.join(p for p in (str(parent), os.environ.get("PYTHONPATH", "")) if p)
+
+
+IMPORT_TERMCOLOR = "import termcolor\nprint('IMPORTED', termcolor.__file__)"
+
+
+@pytest.mark.parametrize("app", ["lab", "notebook"])
+def test_restart_clicked_after_the_wait_has_the_loop_guard(notebook_page, tmp_path, app):  # review 13, I1
+    """The user answers "Restart Kernel?" only after davos's wait has run out (e.g. they were away). The timeout note,
+    shown while the dialog is still open, says it can be answered. Restart then restarts the kernel and reruns the
+    cells; a cell above imports the old termcolor, so the conflict comes back: the loop note, and no second dialog
+    (before the fix the timeout had deleted the loop guard, and the rerun asked again)."""
+    cells = [c0 + "\ndavos.restart_timeout = 8", IMPORT_TERMCOLOR, c1_new, c2]
+    page = notebook_page(app, cells, env={"PYTHONPATH": parent_termcolor(tmp_path)})
+    run_cell(page, 0)
+    pid1 = wait_output(page, 0, "PID ")
+    run_cell(page, 1)
+    wait_output(page, 1, str(tmp_path / "parent"))
+    run_cell(page, 2, wait=False)
+    dialog = page.locator(".jp-Dialog").first
+    dialog.wait_for(state="visible", timeout=30_000)
+    wait_for(lambda: "was not restarted within 8 s" in cell_outputs(page)[2], 60,
+             message=lambda: f"{prompts(page)} {cell_outputs(page)}\n{page_log(page)}")
+    assert dialog.is_visible(), page_log(page)
+    note = " ".join(cell_outputs(page)[2].split())
+    assert "If the notebook is still asking whether to restart the kernel, you can answer it now." in note, note
+    assert "cancelled" not in note and "JavaScript" not in note, note
+    assert restart_requests(page) == [], page_log(page)
+    accept_restart_dialog(page, timeout=5)
+    wait_for(lambda: LOOP_START in cell_outputs(page)[2], 120,
+             message=lambda: f"{prompts(page)} {cell_outputs(page)}\n{page_log(page)}")
+    outs = cell_outputs(page)
+    assert outs[0].startswith("PID ") and outs[0] != pid1, (pid1, outs)
+    assert "C2 RAN" not in outs[3], outs
+    assert_no_dialog(page, 10)
+    kid = kernel_id(page)
+    assert restart_requests(page) == [f"POST /api/kernels/{kid}/restart 200"], page_log(page)
+
+
+def tick_do_not_ask_again(page) -> None:
+    """Restart the kernel from JupyterLab's toolbar, with "Do not ask me again." ticked in the dialog (JupyterLab
+    releases without that checkbox always ask)."""
+    page.locator('[data-command="notebook:restart-kernel"]').first.click()
+    dialog = page.locator(".jp-Dialog").first
+    dialog.wait_for(state="visible", timeout=30_000)
+    checkbox = dialog.locator("input[type=checkbox]")
+    if checkbox.count():
+        checkbox.first.check()
+    dialog.locator(".jp-mod-accept").first.click()
+    wait_for(lambda: len(restart_requests(page)) == 1, 60, message=lambda: page_log(page))
+
+
+@pytest.mark.parametrize(("app", "timeout"), [("lab", 1.0), ("nbclassic", 0.35)])
+def test_short_restart_timeout_does_not_loop(notebook_page, tmp_path, app, timeout):  # review 13, I1
+    """davos's wait ends about when its JavaScript would restart the kernel, nothing asks the user (the classic
+    Notebook never does; JupyterLab after "Do not ask me again."), and a cell above imports the old termcolor. The
+    kernel is restarted at most once: not at all if the page sees that davos stopped waiting (the timeout note stays),
+    or once, and then the loop note. Before the fix each rerun's restart came just after the timeout, so the kernel
+    was restarted every few seconds, without end."""
+    cells = [c0 + f"\ndavos.restart_timeout = {timeout}", IMPORT_TERMCOLOR, c1_new, c2]
+    page = notebook_page(app, cells, env={"PYTHONPATH": parent_termcolor(tmp_path)})
+    if app == "lab":
+        tick_do_not_ask_again(page)
+        wait_kernel_reaches_page(page)
+    before = len(restart_requests(page))
+    run_cell(page, 0)
+    wait_output(page, 0, "PID ")
+    run_cell(page, 1)
+    wait_output(page, 1, str(tmp_path / "parent"))
+    run_cell(page, 2, wait=False)
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        dialog = page.locator(".jp-Dialog")
+        if dialog.count() and dialog.first.is_visible():  # a JupyterLab that always asks
+            dialog.first.locator(".jp-mod-accept").first.click()
+        time.sleep(0.25)
+        assert len(restart_requests(page)) - before <= 1, page_log(page)
+    note = f"was not restarted within {timeout:g} s" if len(restart_requests(page)) == before else LOOP_START
+    wait_for(lambda: note in cell_outputs(page)[2], 30,
+             message=lambda: f"{prompts(page)} {cell_outputs(page)}\n{page_log(page)}")
+    assert "C2 RAN" not in cell_outputs(page)[3]
+
+
+@pytest.mark.parametrize("app", ["lab", "notebook"])
+def test_request_the_kernel_gave_up_on_restarts_nothing(notebook_page, app):  # review 13, I1
+    """davos's wait ends (0.5 s) after its JavaScript first checked that the kernel waits (about 0.3 s) and before it
+    would restart the kernel (1.35 s at the earliest): the check is repeated just before the restart, so no dialog
+    opens and nothing restarts. (Where the page is slower, the first check already finds the kernel idle.)"""
+    page = notebook_page(app, [c0 + "\ndavos.restart_timeout = 0.5", c1, c2])
+    pid1 = start_conflict(page)
+    wait_for(lambda: "was not restarted within 0.5 s" in cell_outputs(page)[1], 60,
+             message=lambda: f"{cell_outputs(page)}\n{page_log(page)}")
+    wait_for(lambda: logged(page, NOT_LIVE), 30, message=lambda: page_log(page))
+    assert_no_dialog(page, 5)
+    assert restart_requests(page) == [], page_log(page)
+    assert rerun_pid(page) == pid1
+
+
 def test_conflict_without_auto_rerun_keeps_kernel(notebook_page):
     page = notebook_page("lab", [c0.replace("davos.auto_rerun = True", "davos.auto_rerun = False"), c1, c2])
     pid1 = start_conflict(page)

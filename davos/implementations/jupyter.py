@@ -31,7 +31,7 @@ def _restart_message(pkgs):
     )
 
 
-def auto_restart_rerun(pkgs, timeout):
+def auto_restart_rerun(pkgs, timeout, on_request):
     """
     Jupyter-specific implementation of `auto_restart_rerun`.
 
@@ -61,12 +61,20 @@ def auto_restart_rerun(pkgs, timeout):
         The imported distributions a restart would replace.
     timeout : float
         Seconds to wait for the restart.
+    on_request : callable
+        Called without arguments just before the request is sent to the
+        page. An exception raised before that means the page can't have
+        the request; one raised after it, that it can.
 
     Returns
     -------
     None
         Only if the kernel was not restarted within `timeout` seconds
-        (a restart ends this process). The kernel never restarts itself.
+        (a restart ends this process). The kernel never restarts itself,
+        but the request can outlive the wait: JupyterLab's dialog stays
+        open until it is answered, and the JavaScript asks the server
+        whether the kernel still waits before it restarts anything (not
+        after the user clicks Restart in the dialog).
 
     Notes
     -----
@@ -93,6 +101,7 @@ def auto_restart_rerun(pkgs, timeout):
         f"{JS_FUNCTIONS.jupyter.requestRestart};",
         call,
     ))
+    on_request()
     # noinspection PyTypeChecker
     handle = display(Javascript(js_full), display_id=True)
     time.sleep(max(0.0, min(JS_SETTLE, timeout - (time.monotonic() - start))))

@@ -22,9 +22,9 @@ adds a note to the error saying what happened or what to do:
   restart the kernel and rerun the cells up to the running one; if the
   kernel isn't restarted within `restart_timeout` seconds, the error is
   raised with a note. The kernel never restarts itself: a timeout can't
-  tell a cancelled restart from a front-end that can't run davos's
-  JavaScript, and a restart the kernel requests leaves the running cell
-  unfinished in the front-end.
+  tell a cancelled restart from an unanswered dialog or a front-end that
+  can't run davos's JavaScript, and a restart the kernel requests leaves
+  the running cell unfinished in the front-end.
 - Other notebooks (Jupyter without `auto_rerun`): with a Project, the
   restart marker is written as for `auto_rerun` and a restart button is
   displayed (the classic Notebook's "Restart Kernel and Rerun Cells";
@@ -37,35 +37,39 @@ code imported it after davos, and in the same order it would import the
 old version again before the smuggle.
 
 Loop guard: before asking for a restart (or offering the button), davos
-writes the conflicts it asks the restart for (distribution, new
-version) to a restart marker in the active Project's folder, one per
-kernel (`.davos-restart-<kernel id>.json`; a Jupyter restart keeps the
-kernel id), or `RESTART_MARKER` where there is no kernel id. The next
-kernel session reads (and deletes) it at `import davos`, and again at a
+writes the conflicts it asks the restart for (distribution, new version)
+to a restart marker in the active Project's folder, one per kernel
+(`.davos-restart-<kernel id>.json`; a Jupyter restart keeps the kernel
+id), or `RESTART_MARKER` where there is no kernel id. The next kernel
+session reads (and deletes) it at `import davos`, and again at a
 conflict (for a Project activated after `import davos`). If the rerun
 cells recreate the same conflicts (e.g. a cell above, or an earlier line
-of the smuggle's cell, imports the old version again), davos doesn't
-ask for another restart, and says so; a different change of the same
-package gets a restart as usual. A marker written by the reading process
-itself is no sign of a restart (e.g. the user stopped the wait), so it
-doesn't count, and it stays for the next session; a process is
-recognized by a random token, not its pid (a restarted kernel can get
-the old pid, e.g. in a fresh container). Each marker a process writes
-holds every conflict that process has asked a restart for (until a wait
-for one times out) and every conflict that got the loop note in it, so
-the conflicts of a kernel's restarts carry over to the next session: a
-cell that catches the error around two different conflicts asks for
-one restart, and the rerun gives the loop note for both, never another
-restart. The loop guard for a conflict ends with the cell that got the
-loop note (IPython's `post_run_cell`): the same conflict later in that
-cell (a retry after catching the error) gets the loop note again, and a
-later run of a cell gets a restart request again (e.g. once the code
-before the smuggle is fixed). A conflict that had already got the loop
-note in the session before the restart (the marker lists it under
-"looped") keeps its loop guard for the whole session, so a rerun whose
-cells give it the loop note in one cell and ask for it again in a later
-one (e.g. one cell catches the error, and a later one smuggles the same
-version) can't restart the kernel over and over.
+of the smuggle's cell, imports the old version again), davos doesn't ask
+for another restart, and says so; a different change of the same package
+gets a restart as usual. A marker written by the reading process itself
+is no sign of a restart (e.g. the user stopped the wait), so it doesn't
+count, and it stays for the next session; a process is recognized by a
+random token, not its pid (a restarted kernel can get the old pid, e.g.
+in a fresh container). It also stays when the wait times out: the
+request can outlive the wait (JupyterLab's dialog stays open until it is
+answered, and the JavaScript takes a moment), so any later restart that
+brings the conflict back gets the loop note. Each marker a process
+writes holds every conflict that process has asked a restart for (except
+one whose request failed before it was sent to the page) and every
+conflict that got the loop note in it, so the conflicts of a kernel's
+restarts carry over to the next session: a cell that catches the error
+around two different conflicts asks for one restart, and the rerun gives
+the loop note for both, never another restart. The loop guard for a
+conflict ends with the cell that got the loop note (IPython's
+`post_run_cell`): the same conflict later in that cell (a retry after
+catching the error) gets the loop note again, and a later run of a cell
+gets a restart request again (e.g. once the code before the smuggle is
+fixed). A conflict that had already got the loop note in the session
+before the restart (the marker lists it under "looped") keeps its loop
+guard for the whole session, so a rerun whose cells give it the loop
+note in one cell and ask for it again in a later one (e.g. one cell
+catches the error, and a later one smuggles the same version) can't
+restart the kernel over and over.
 """
 
 from __future__ import annotations
@@ -76,6 +80,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 from collections.abc import Iterable
 from pathlib import Path
@@ -130,7 +135,7 @@ _warned_marker = False  # pylint: disable=invalid-name
 # loop-guard entries to drop when the running cell finishes
 _forget_pending: set[tuple[str, str | None]] = set()
 # the conflicts this process has asked a restart for (or offered the
-# button for) since its last wait timed out: its marker holds them
+# button for): its marker holds them
 _asked: set[tuple[str, str | None]] = set()
 # the conflicts that got the loop note in this process: every marker it
 # writes holds them too (a restart for another conflict reruns them)
@@ -179,6 +184,11 @@ def _timeout_note(timeout: float, dists: list[str]) -> str:
     """
     The note when the restart davos asked for didn't happen in time.
 
+    It names no cause, as the kernel can't know it: JupyterLab's restart
+    dialog may still be open (answering it still restarts the kernel and
+    reruns the cells) or was cancelled, the front-end may not run
+    davos's JavaScript, or a restart may be about to happen.
+
     It says to restart by hand and run the smuggle first (see
     `_smuggle_first`); the menu item that reruns the cells does that
     only if no code before the smuggle imports the package. The note is
@@ -189,11 +199,11 @@ def _timeout_note(timeout: float, dists: list[str]) -> str:
     names = _names(dists)
     return (
         "davos asked the notebook to restart the kernel and rerun the cells up to this one, "
-        f"but the kernel was not restarted within {timeout:g} s (the restart was cancelled, "
-        "or this front-end can't run davos's JavaScript). Restart it yourself, then run this "
-        f"smuggle before any code that imports {names} (in JupyterLab and Notebook 7, Kernel > "
-        "Restart Kernel and Run up to Selected Cell does that if no code before this smuggle "
-        f"imports {names})."
+        f"but the kernel was not restarted within {timeout:g} s. If the notebook is still asking "
+        "whether to restart the kernel, you can answer it now. Otherwise, restart the kernel "
+        f"yourself, then run this smuggle before any code that imports {names} (in JupyterLab and "
+        "Notebook 7, Kernel > Restart Kernel and Run up to Selected Cell does that if no code "
+        f"before this smuggle imports {names})."
     )
 
 
@@ -486,13 +496,18 @@ def _write_marker(keys: set[tuple[str, str | None]], effect: str) -> Path | None
     return path
 
 
-def _withdraw_marker(marker: Path) -> None:
+def _withdraw(keys: set[tuple[str, str | None]], marker: Path) -> None:
     """
-    The kernel wasn't restarted while davos waited: delete its marker
-    (no restart is on its way for anything it holds).
+    The restart request for `keys` failed before it was sent: take them
+    out of this kernel's marker, or delete it if this process has asked
+    for no other restart (one it did ask for can still happen).
     """
-    _asked.clear()
-    _remove(marker)
+    _asked.difference_update(keys)
+    if not _asked:
+        _remove(marker)
+        return
+    with contextlib.suppress(OSError):
+        _save_marker(set())
 
 
 def _note_loop(keys: set[tuple[str, str | None]]) -> None:
@@ -537,14 +552,15 @@ def _restart_note(error: ImportedPackageConflictError) -> str | None:
         # to run again, so no note: the message keeps its own advice
         return None
     if config.auto_rerun and config.project is not None:
+        new_keys = keys - _asked
         marker = _write_marker(keys, "did not ask the notebook to restart the kernel")
         if marker is not None:
             timeout = config.restart_timeout
+            sent = threading.Event()
             try:
                 # returns only if the kernel wasn't restarted in time (a
-                # restart ends this process, and the marker stays for
-                # the next session)
-                implementations.auto_restart_rerun(dists, timeout)
+                # restart ends this process)
+                implementations.auto_restart_rerun(dists, timeout, sent.set)
             except KeyboardInterrupt:
                 # the user stopped the wait, or a restart is coming: Jupyter
                 # interrupts the kernel before it asks it to shut down. The
@@ -552,10 +568,22 @@ def _restart_note(error: ImportedPackageConflictError) -> str | None:
                 # in this process adds to it: e.g. a cell that catches
                 # this error goes on to another conflict).
                 return _manual_note(None, dists)
-            except Exception:
-                _withdraw_marker(marker)
-                raise
-            _withdraw_marker(marker)
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                if not sent.is_set():
+                    # the page never got the request: no restart can follow
+                    _withdraw(new_keys, marker)
+                    raise
+                # e.g. a signal handler of the user's raised in the wait. The
+                # page can have the request, so the marker stays
+                warn_safely(
+                    f"davos stopped waiting for the kernel restart it asked the notebook for "
+                    f"({type(e).__name__}: {e}).",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return _manual_note(None, dists)
+            # the request can outlive the wait (an open dialog, a slow
+            # page), so the marker stays: the loop guard of any later restart
             return _timeout_note(timeout, dists)
         # no marker, no loop guard: don't ask for a restart
         return _manual_note(None, dists)
@@ -588,8 +616,8 @@ def handle_conflict(error: ImportedPackageConflictError) -> None:
     kernel -> nothing (the message keeps its own restart advice). Jupyter
     with `auto_rerun` and a Project -> write the restart marker, ask the
     notebook to restart the kernel and rerun the cells, wait up to
-    `restart_timeout` seconds; if this returns, delete the marker and
-    add a note. Otherwise -> with a Project, write the restart marker
+    `restart_timeout` seconds; if this returns, add a note (the marker
+    stays: the restart can still happen). Otherwise -> with a Project, write the restart marker
     (the loop guard for the button's rerun) and display a restart button
     (nothing waits for it); a note. When a note is added, the message's
     own restart advice is dropped (`defer_restart_advice`), since the

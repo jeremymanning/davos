@@ -22,7 +22,7 @@ _FullParserFunc = _LineParserFunc | _IPyPost7FullParserFunc
 _activate_helper: Callable[[_SmuggleFunc, _FullParserFunc], None]
 _deactivate_helper: Callable[[_SmuggleFunc, _FullParserFunc], None]
 _set_custom_showsyntaxerror: Callable[[], None]
-auto_restart_rerun: Callable[[Sequence[str], float], None]
+auto_restart_rerun: Callable[[Sequence[str], float, Callable[[], object]], None]
 full_parser: _FullParserFunc
 generate_parser_func: Callable[[_LineParserFunc], _FullParserFunc]
 import_environment: Final[Literal['Colaboratory', 'IPython>=7.0', 'Python']]

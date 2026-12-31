@@ -48,7 +48,7 @@ def _deactivate_helper(smuggle_func, parser_func):    # pylint: disable=unused-a
 
 
 # noinspection PyUnusedLocal
-def auto_restart_rerun(pkgs, timeout):    # pylint: disable=unused-argument
+def auto_restart_rerun(pkgs, timeout, on_request):    # pylint: disable=unused-argument
     """
     Pure Python implementation of `auto_restart_rerun`.
 
@@ -62,6 +62,8 @@ def auto_restart_rerun(pkgs, timeout):    # pylint: disable=unused-argument
         The imported distributions a restart would replace.
     timeout : float
         Seconds to wait for the restart.
+    on_request : callable
+        Not called (no restart is asked for).
     """
 
 

@@ -66,13 +66,14 @@ def timeout_note(timeout: float, dist: str = "termcolor") -> str:
     """10c: the timeout note says to run the smuggle first; the menu item that reruns the cells does that only if no
     code before the smuggle imports the package. Review 11, M3: the note is also given in the classic Notebook (and
     the kernel can't tell which front-end it is in), whose Kernel menu has no such item, so the hint names the
-    front-ends that have it."""
+    front-ends that have it. Review 13, I1: it names no cause (the kernel can't know it): the restart dialog may
+    still be open, or was cancelled, the front-end may not run davos's JavaScript, or a restart may still come."""
     return (
         f"davos asked the notebook to restart the kernel and rerun the cells up to this one, but the kernel was "
-        f"not restarted within {timeout:g} s (the restart was cancelled, or this front-end can't run davos's "
-        f"JavaScript). Restart it yourself, then run this smuggle before any code that imports {dist} (in "
-        f"JupyterLab and Notebook 7, Kernel > Restart Kernel and Run up to Selected Cell does that if no code "
-        f"before this smuggle imports {dist})."
+        f"not restarted within {timeout:g} s. If the notebook is still asking whether to restart the kernel, you can "
+        f"answer it now. Otherwise, restart the kernel yourself, then run this smuggle before any code that imports "
+        f"{dist} (in JupyterLab and Notebook 7, Kernel > Restart Kernel and Run up to Selected Cell does that if no "
+        f"code before this smuggle imports {dist})."
     )
 
 
@@ -263,7 +264,8 @@ def test_auto_rerun_without_frontend_times_out(nb_env):  # Review Focus 3 (headl
     assert 3 <= res["elapsed"] < 3 + 5, res
     assert res["notes"] == [timeout_note(3)], res
     assert res["warnings"] == [], res
-    assert markers(project_dir) == []
+    # review 13, I1: the request may still restart the kernel, so the marker stays
+    assert len(markers(project_dir)) == 1, markers(project_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -288,7 +290,8 @@ def test_loop_note_is_given_once_per_restart(nb_env, kernels):  # Task 6 re-revi
     assert res["notes"] == [LOOP_NOTE], res
     res = last_json(k.run(["davos.restart_timeout = 2", conflict_cell()]))
     assert res["notes"] == [timeout_note(2)], res
-    assert markers(project_dir) == []
+    # review 13, I1: the request may still restart the kernel, so the marker stays
+    assert markers(project_dir) == [k.marker_name]
 
 
 def test_loop_guard_lasts_until_the_cell_ends(nb_env, kernels):  # Task 6 re-review 2, N1
@@ -316,7 +319,8 @@ def test_loop_guard_lasts_until_the_cell_ends(nb_env, kernels):  # Task 6 re-rev
     assert markers(project_dir) == []
     res = last_json(k.run(["davos.restart_timeout = 2", conflict_cell()]))
     assert res["notes"] == [timeout_note(2)], res
-    assert markers(project_dir) == []
+    # review 13, I1: the request may still restart the kernel, so the marker stays
+    assert markers(project_dir) == [k.marker_name]
 
 
 def test_marker_of_another_process_with_the_same_pid_counts(nb_env, kernels):  # fix round 2, item 1
@@ -349,7 +353,8 @@ def test_loop_guard_keys_on_the_version_restarted_for(nb_env, kernels):  # Task 
     res = last_json(out)
     assert 3 <= res["elapsed"] < 3 + 5, res
     assert res["notes"] == [timeout_note(3)], res
-    assert markers(project_dir) == []
+    # review 13, I1: the request may still restart the kernel, so the marker stays
+    assert markers(project_dir) == [k.marker_name]
 
 
 def test_project_set_after_import_keeps_the_loop_guard(nb_env, kernels):  # Task 6 review M5 (c)
@@ -377,12 +382,13 @@ def test_two_kernels_on_one_project_keep_their_own_markers(nb_env, kernels):  # 
     # B: same Project, same conflict, while A waits
     res = last_json(b.run(conflict_cells(shared + "davos.auto_rerun = True; davos.restart_timeout = 2")))
     assert res["notes"] == [timeout_note(2)], res
-    assert markers(project_dir) == [a.marker_name]
+    # review 13, I1: B's request may still restart B, so B's marker stays too
+    assert markers(project_dir) == sorted([a.marker_name, b.marker_name])
     # A restarts and reruns: its own marker stops a second restart
     a.restart()
     res = last_json(a.run(conflict_cells(shared + "davos.auto_rerun = True; davos.restart_timeout = 120")))
     assert res["notes"] == [LOOP_NOTE], res
-    assert markers(project_dir) == []
+    assert markers(project_dir) == [b.marker_name]
 
 
 def test_stale_markers_are_ignored_and_cleaned(nb_env, kernels):
@@ -404,7 +410,8 @@ def test_stale_markers_are_ignored_and_cleaned(nb_env, kernels):
     res = last_json(k.run(conflict_cells("davos.auto_rerun = True; davos.restart_timeout = 1")))
     assert 1 <= res["elapsed"] < 1 + 5, res
     assert res["notes"] == [timeout_note(1)], res
-    assert markers(project_dir) == [new_other.name]
+    # (this kernel's own marker is the new request's: review 13, I1)
+    assert markers(project_dir) == sorted([k.marker_name, new_other.name])
 
 
 @pytest.mark.parametrize("corruption", ["huge-time", "deep-json", "not-json", "directory"])
@@ -469,7 +476,8 @@ def test_marker_symlink_is_not_followed(nb_env, kernels, tmp_path):  # review M5
     assert res["notes"] == [timeout_note(3)], res
     assert len(res["warnings"]) == 1 and "davos ignored an unusable restart marker" in res["warnings"][0], res
     assert outside.read_text() == content
-    assert markers(project_dir) == []
+    # the link was removed; the marker is a new regular file, for the restart asked for (review 13, I1)
+    assert markers(project_dir) == [k.marker_name] and not (project_dir / k.marker_name).is_symlink()
 
 
 def test_symlinked_project_folder_gets_no_marker(nb_env, kernels, tmp_path):  # review M5
@@ -575,7 +583,8 @@ def test_interrupting_the_wait_gives_the_manual_note(nb_env, kernels):  # review
     # ... but in this process it is no sign of a restart: the same conflict gets a restart request again
     res = last_json(k.run(["davos.restart_timeout = 2", conflict_cell()]))
     assert res["notes"] == [timeout_note(2)], res
-    assert markers(project_dir) == []
+    # review 13, I1: the request may still restart the kernel, so the marker stays
+    assert markers(project_dir) == [k.marker_name]
 
 
 # ---------------------------------------------------------------------------
@@ -987,6 +996,109 @@ def test_conflict_caught_in_one_cell_and_smuggled_again_in_a_later_one_restarts_
     assert res["elapsed"] < NO_WAIT, res
     assert WAITING not in out_a + out_b, (out_a, out_b)
     assert markers(project_dir) == []
+
+
+# ---------------------------------------------------------------------------
+# Review 13, I1: a restart request can outlive davos's wait for it
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("auto_rerun", [True, False], ids=["auto_rerun", "auto_rerun-off-in-the-rerun"])
+def test_restart_after_a_timeout_gives_the_loop_note(nb_env, kernels, tmp_path, auto_rerun):
+    """A cell above imports termcolor 2.4.0; the smuggle asks for a restart and the wait times out. The restart comes
+    after that (a late click on Restart in the dialog, JavaScript slower than the wait, or by hand), and the rerun
+    recreates the conflict: the loop note, no second request or button. Before the fix the timeout deleted the marker,
+    so the rerun asked again: with a restart that comes just after each timeout, without end."""
+    _parent_termcolor(nb_env, tmp_path)
+    cells = ["import termcolor\nprint(termcolor.__file__)", conflict_cell()]
+    kernels.append(k := Kernel(nb_env))
+    out = k.run([first_cell("davos.auto_rerun = True; davos.restart_timeout = 2"), *cells])
+    project_dir = Path(out.splitlines()[0])
+    res = last_json(out)
+    assert_restart_advice_once(res, timeout_note(2))
+    assert markers(project_dir) == [k.marker_name]
+    k.restart()
+    k.run([first_cell(f"davos.auto_rerun = {auto_rerun}; davos.restart_timeout = 30"), cells[0]])
+    out, shown = run_collecting_displays(k, cells[1])
+    res = last_json(out)
+    assert_restart_advice_once(res, LOOP_NOTE)
+    assert res["elapsed"] < NO_WAIT, res
+    assert WAITING not in out, out
+    assert not [js for js in shown if BUTTON_JS in js or "davosRequestRestart" in js], shown
+    assert markers(project_dir) == []
+
+
+def test_rerun_after_a_timeout_in_the_same_process_asks_again(nb_env, kernels):
+    """No restart happened (e.g. the dialog was cancelled): running the cell again asks for a restart again, each
+    time; the process's own marker is no sign of a restart. A restart after that has its loop guard."""
+    kernels.append(k := Kernel(nb_env))
+    project_dir = Path(k.run([first_cell("davos.auto_rerun = True; davos.restart_timeout = 2")]).splitlines()[-1])
+    k.run([SMUGGLE_240])
+    for _ in range(3):
+        out, shown = run_collecting_displays(k, conflict_cell())
+        res = last_json(out)
+        assert res["notes"] == [timeout_note(2)], res
+        assert res["elapsed"] >= 2, res
+        assert WAITING in out, out
+        assert sum("davosRequestRestart(element," in js for js in shown) == 1, shown
+        assert markers(project_dir) == [k.marker_name]
+    k.restart()
+    res = last_json(k.run(conflict_cells("davos.auto_rerun = True; davos.restart_timeout = 30")))
+    assert res["notes"] == [LOOP_NOTE], res
+    assert res["elapsed"] < NO_WAIT, res
+
+
+# a time limit for a cell, as users write them: a signal handler that raises (here for a signal the test sends)
+CELL_TIME_LIMIT = (
+    "import os, signal\n"
+    "def _limit(signum, frame):\n"
+    "    raise TimeoutError('cell time limit')\n"
+    "signal.signal(signal.SIGUSR1, _limit)\n"
+    "print(os.getpid())"
+)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="no SIGUSR1 on this platform")
+def test_error_during_the_wait_keeps_the_loop_guard(nb_env, kernels):
+    """An exception raised in davos's wait (a user's signal handler) comes after the request was sent to the page, which
+    can still restart the kernel: the marker stays, the warning says davos stopped waiting (not that it asked for
+    nothing), and a restart after it gets the loop note."""
+    kernels.append(k := Kernel(nb_env))
+    project_dir = Path(k.run([first_cell("davos.auto_rerun = True; davos.restart_timeout = 120")]).splitlines()[-1])
+    k.run([SMUGGLE_240])
+    pid = int(k.run([CELL_TIME_LIMIT]))
+    msg_id = k.start(conflict_cell())
+    k.read(msg_id, until=WAITING)
+    time.sleep(1)  # the request is displayed right after that text; davos now waits
+    os.kill(pid, signal.SIGUSR1)
+    res = last_json(k.read(msg_id))
+    assert_restart_advice_once(res, MANUAL_NOTE)
+    assert res["warnings"] == [
+        "davos stopped waiting for the kernel restart it asked the notebook for (TimeoutError: cell time limit)."
+    ], res
+    assert res["elapsed"] < 60, res
+    assert markers(project_dir) == [k.marker_name]
+    k.restart()
+    res = last_json(k.run(conflict_cells("davos.auto_rerun = True; davos.restart_timeout = 30")))
+    assert res["notes"] == [LOOP_NOTE], res
+
+
+def test_failed_request_leaves_an_earlier_request_guarded(nb_env, kernels, tmp_path):
+    """termcolor's request times out (its restart can still come); then tabulate's request fails before anything is
+    sent (closed stdout). Only tabulate's is withdrawn: after a restart, termcolor gets the loop note, and tabulate,
+    for which davos never asked, a restart request."""
+    _parent_termcolor_and_tabulate(nb_env, tmp_path)
+    setup = "davos.auto_rerun = True; davos.restart_timeout = 2"
+    kernels.append(k := Kernel(nb_env))
+    project_dir = Path(k.run([first_cell(setup)]).splitlines()[-1])
+    k.run([IMPORT_BOTH])
+    res = last_json(k.run([caught_conflicts_cell(CATCH_TERMCOLOR)]))
+    assert res["notes"] == {"termcolor": [timeout_note(2)]}, res
+    out = k.run(["notes = {}\n" + STDOUT_CLOSED + CATCH_TABULATE + "sys.stdout = _stdout\nprint(json.dumps(notes))"])
+    assert last_json(out) == {"tabulate": []}, out
+    assert json.loads((project_dir / k.marker_name).read_text())["conflicts"] == [["termcolor", "2.3.0"]]
+    k.restart()
+    k.run([first_cell(setup), IMPORT_BOTH])
+    res = last_json(k.run([caught_conflicts_cell(CATCH_TERMCOLOR, CATCH_TABULATE)]))
+    assert res["notes"] == {"termcolor": [LOOP_NOTE], "tabulate": [timeout_note(2, "tabulate")]}, res
 
 
 def test_startup_import_does_not_offer_restart(nb_env, tmp_path):

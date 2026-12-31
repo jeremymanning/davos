@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import pytest
+from packaging.version import Version
 
 from davos.core.exceptions import OnionArgumentError, OnionParserError
 from davos.core.onion import Onion, SmuggleRequest
@@ -119,11 +120,70 @@ def test_regex_matches_new_installers(inst):
     assert m.group("ONION") == f"# {inst}: foo==1"
 
 
+# The release that added each accepted option that some earlier release lacks, found by running the
+# `install --help` of the real releases: uv from 0.5.0 (PyPI), conda from 24.1.1 and mamba from 2.0.0
+# (conda-forge) up to `PINNED_VERSIONS`. The release just before each one lacks the option.
+ADDED_IN: dict[str, dict[str, str]] = {
+    "pip": {},
+    "uv": {
+        "--build-constraints": "0.5.4",
+        "--cert": "0.12.0",
+        "--config-settings-package": "0.8.1",
+        "--constraints": "0.5.4",
+        "--exclude-newer-package": "0.8.4",
+        "--excludes": "0.9.8",
+        "--fork-strategy": "0.5.9",
+        "--managed-python": "0.6.8",
+        "--no-editable": "0.11.12",
+        "--no-editable-package": "0.11.17",
+        "--no-managed-python": "0.6.8",
+        "--no-sources-package": "0.9.26",
+        "--no-verify-hashes": "0.5.3",
+        "--overrides": "0.5.4",
+        "--prerelease-package": "0.12.1",
+        "--require-build-hashes": "0.13.0",
+        "--system-certs": "0.11.0",
+        "--tls-ca-store": "0.13.17",
+        "--torch-backend": "0.6.9",
+    },
+    "conda": {
+        "--env-spec": "26.3.1",
+        "--environment-specifier": "26.3.1",
+        "--exclude-newer": "26.9.0",
+        "--format": "26.5.0",
+        "--no-repodata-use-shards": "26.5.0",
+        "--override-frozen": "25.5.0",
+        "--repodata-use-shards": "26.5.0",
+    },
+    "mamba": {
+        "--copy": "2.0.1",
+        "--exclude-newer": "2.10.0",
+        "--exclude-newer-package": "2.10.0",
+        "--mamba-repodata-parsing": "2.9.0",
+        "--no-mamba-repodata-parsing": "2.9.0",
+        "--run-link-scripts": "2.9.0",
+        "--skip-run-link-scripts": "2.9.0",
+        "--use-uv": "2.2.0",
+    },
+}
+
+
 @pytest.mark.parametrize("tool", ["pip", "uv", "conda", "mamba"])
 def test_parser_options_exist_in_real_tool(tool, real_help_options: Callable[[str], set[str]]):
+    """davos never accepts an option the tool lacks, except one that a later release of the tool added (review 13,
+    M1): the installed tool may be older than the release davos's option table follows, never the other way round."""
     real = real_help_options(tool)
     accepted = get_parser(tool).long_option_strings()
-    assert accepted <= real  # davos never accepts an option the tool lacks
+    version = installer_version(tool)
+    assert version is not None
+    # an ADDED_IN entry can't excuse an option that the pinned release lacks, or one davos doesn't accept
+    assert set(ADDED_IN[tool]) <= accepted
+    assert all(Version(added) <= Version(PINNED_VERSIONS[tool]) for added in ADDED_IN[tool].values())
+    newer = {opt: added for opt, added in ADDED_IN[tool].items() if Version(version) < Version(added)}
+    missing = accepted - real - set(newer)
+    assert not missing, f"{tool} {version} lacks options davos accepts, and no later release added them: {missing}"
+    # an entry that is too late would hide a real gap: the installed tool must lack what it is too old for
+    assert not set(newer) & real, f"{tool} {version} already has options that ADDED_IN says came later: {newer}"
     if installer_version(tool) == PINNED_VERSIONS[tool]:
         reserved = {opt for opt in RESERVED_OPTIONS[tool] if opt.startswith("--")}
         assert real - accepted - reserved - {"--help", "--version"} == set()

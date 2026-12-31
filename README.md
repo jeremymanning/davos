@@ -839,13 +839,14 @@ the namespace causes them to throw `NameError`.
     `davos asked the notebook to restart the kernel and rerun the cells up to this one (needed for <packages>). If the kernel restarts but the cells don't run again, run them yourself.`
     `davos` does not install anything into JupyterLab or the Jupyter server for this. The kernel waits for the restart
     for `davos.config.restart_timeout` seconds (30 by default). If the kernel has not been restarted by then (e.g., the
-    confirmation was cancelled, or the front-end cannot run `davos`'s JavaScript), the error is raised with a note
-    saying that the kernel was not restarted in time, and to restart it and then run the `smuggle` before any code that
-    imports the package (Kernel > Restart Kernel and Run up to Selected Cell does that if no code before the `smuggle`
-    imports it). Once the wait runs out, `davos` does not restart the kernel itself. Without `auto_rerun` (or without
-    an active Project), no button is shown and the error's note reads `Restart the kernel, then run this smuggle before
-    any code that imports <package>.` Nothing is installed before the restart, so if a cell above the `smuggle` imports
-    the package, rerunning the cells in order raises the same error again.
+    confirmation was not answered yet or was cancelled, or the front-end cannot run `davos`'s JavaScript), the error is
+    raised with a note saying that the kernel was not restarted in time, and to restart it and then run the `smuggle`
+    before any code that imports the package (Kernel > Restart Kernel and Run up to Selected Cell does that if no code
+    before the `smuggle` imports it). Once the wait runs out, `davos` does not restart the kernel itself, but a
+    confirmation that is still open can still be answered: Restart then restarts the kernel and reruns the cells.
+    Without `auto_rerun` (or without an active Project), no button is shown and the error's note reads `Restart the
+    kernel, then run this smuggle before any code that imports <package>.` Nothing is installed before the restart, so
+    if a cell above the `smuggle` imports the package, rerunning the cells in order raises the same error again.
   - **Classic Notebook**, with `auto_rerun = True` (and an active Project): `davos` restarts the kernel and reruns the
     cells up to and including the current one. If the kernel has not been restarted within `restart_timeout` seconds,
     the error is raised with the same note as in JupyterLab (the note names that menu item as JupyterLab's and Notebook
@@ -868,15 +869,15 @@ the namespace causes them to throw `NameError`.
     raises the same error again if a cell above the `smuggle` imports the package.
 
   In Jupyter with an active Project, when the kernel is restarted after the error (by `davos` with `auto_rerun = True`,
-  by the Classic Notebook's button, or by hand without `auto_rerun`) and the rerun cells cause the same conflict again
-  (e.g., a cell above, or an earlier line of the `smuggle`'s own cell, imports the old version of the package), `davos`
-  does not ask for another restart or display another button. Its note reads `Restarting the kernel did not resolve
-  this conflict: code that runs before this smuggle (in a cell above, or earlier in this cell) imports the old version
-  again. Change that code so this smuggle runs first, then restart the kernel and run the cells again.` A cell that
-  catches the error and goes on to other conflicts before the kernel is restarted adds them to the same restart: after
-  it, each of them that comes back gets this note, and none of them asks for another restart. After the cell that
-  gave this note has finished, running a cell that causes the same conflict again is handled as a new conflict (e.g.,
-  after the code before the `smuggle` was changed), unless the conflict had already got this note before that
+  by the Classic Notebook's button, or by hand, also after `restart_timeout` ran out) and the rerun cells cause the same
+  conflict again (e.g., a cell above, or an earlier line of the `smuggle`'s own cell, imports the old version of the
+  package), `davos` does not ask for another restart or display another button. Its note reads `Restarting the kernel
+  did not resolve this conflict: code that runs before this smuggle (in a cell above, or earlier in this cell) imports
+  the old version again. Change that code so this smuggle runs first, then restart the kernel and run the cells again.`
+  A cell that catches the error and goes on to other conflicts before the kernel is restarted adds them to the same
+  restart: after it, each of them that comes back gets this note, and none of them asks for another restart. After the
+  cell that gave this note has finished, running a cell that causes the same conflict again is handled as a new conflict
+  (e.g., after the code before the `smuggle` was changed), unless the conflict had already got this note before that
   restart: then it gets this note for the rest of the kernel session.
 
 - <a name="notes-from-reload"></a>**_`from` ... `import` ..._ statements and reloading modules**
