@@ -23,7 +23,7 @@ import pytest
 from packaging.version import Version
 
 from davos.implementations.jupyter import JS_SETTLE, _REQUEST_MARGIN
-from engine.helpers import require_or_skip
+from engine.helpers import _api, require_or_skip
 
 from .conftest import (
     accept_restart_dialog,
@@ -320,6 +320,10 @@ def test_cancelled_restart_times_out_with_note(notebook_page):
     assert restart_requests(page) == [], page_log(page)
     assert_no_dialog(page, 3)
     assert rerun_pid(page) == pid1
+    # the same kernel process asks again when the cell is run again (wave 14: a cancelled restart doesn't count)
+    run_cell(page, 1, wait=False)
+    assert "nb.ipynb" in accept_restart_dialog(page, timeout=30)
+    assert_restarted_and_reran(page, pid1)
 
 
 def test_classic_auto_rerun_restarts_and_reruns(notebook_page):  # E8
@@ -788,6 +792,58 @@ def test_classic_rerun_follows_cells_added_during_the_restart(notebook_page):  #
     outs = cell_outputs(page)
     assert outs[1].startswith("PID ") and outs[1] != pid1, (pid1, outs)
     assert "C2 RAN" not in outs[3], outs
+
+
+@pytest.mark.parametrize("app", ["nbclassic", "lab", "notebook"])
+def test_second_request_of_a_restarted_kernel_does_nothing(notebook_page, tmp_path, app):  # wave 14
+    """A cell catches the error around two conflicts. The first request is on its way (slow server) when the wait is
+    interrupted; the cell goes on to the second conflict, which makes a second request. The first one restarts the
+    kernel; the second is acted on only when the restarted kernel is busy with the rerun. It was made by the process
+    that has been restarted, so it does nothing: one restart, and no second dialog. (Without a slow server, Jupyter
+    Server can also replay the second request after the restart: seen under load in the classic Notebook, where it
+    restarted the kernel again.)"""
+    uv = shutil.which("uv")
+    if uv is None:
+        require_or_skip("uv", "the parent copies are installed with `uv pip install --target`")
+    parent = tmp_path / "parent"
+    subprocess.run([uv, "pip", "install", "--quiet", "--target", str(parent), "termcolor==2.4.0", "tabulate==0.9.0"],
+                   check=True, capture_output=True, text=True)
+    pythonpath = os.pathsep.join(p for p in (str(parent), os.environ.get("PYTHONPATH", "")) if p)
+    hold = tmp_path / "hold-busy"  # the rerun's second cell runs until the test removes it
+    slow_import = ("import os, time, termcolor, tabulate\nprint('IMPORTED', termcolor.__file__)\n"
+                   f"while os.path.exists({str(hold)!r}):\n    time.sleep(0.2)")
+    page = notebook_page(app, [c0, slow_import, CATCH_BOTH, c2], env={"PYTHONPATH": pythonpath})
+    run_cell(page, 0)
+    pid1 = wait_output(page, 0, "PID ")
+    run_cell(page, 1)
+    wait_output(page, 1, str(parent))
+    held = hold_requests(page, KERNEL_STATE)
+    run_cell(page, 2, wait=False)
+    wait_held(page, held, 1)
+    held[0].continue_()
+    wait_held(page, held, 2)  # the first request's last check
+    kid = kernel_id(page)
+    _api(info(page).server, "POST", f"api/kernels/{kid}/interrupt")  # the Stop button
+    wait_held(page, held, 3)  # the second request's first check
+    hold.touch()
+    try:
+        held[1].continue_()
+        if app != "nbclassic":
+            assert "nb.ipynb" in accept_restart_dialog(page, timeout=30)
+        wait_for(lambda: cell_outputs(page)[0].startswith("PID ") and cell_outputs(page)[0] != pid1, 120,
+                 message=lambda: f"{prompts(page)} {cell_outputs(page)}\n{page_log(page)}")
+        wait_for(lambda: _kernel_busy(page), 30, message=lambda: page_log(page))
+        held[2].continue_()
+        page.wait_for_timeout(3000)
+        for route in held[3:]:  # (before the fix, the second request went on to its last check)
+            route.continue_()
+        assert_no_dialog(page, 5)
+        assert restart_requests(page) == [f"POST /api/kernels/{kid}/restart 200"], page_log(page)
+        assert logged(page, "log: davos: not restarting the kernel (its restart was already asked for"), page_log(page)
+    finally:
+        hold.unlink(missing_ok=True)
+    wait_for(lambda: cell_outputs(page)[2].count(LOOP_START) == 2, 60,
+             message=lambda: f"{prompts(page)} {cell_outputs(page)}\n{page_log(page)}")
 
 
 def test_conflict_without_auto_rerun_keeps_kernel(notebook_page):

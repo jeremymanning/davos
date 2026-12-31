@@ -21,6 +21,9 @@ JS_SETTLE = 3.0
 # how much longer than the kernel's wait the restart request stays valid
 # (the JavaScript's replay guard)
 _REQUEST_MARGIN = 5.0
+# identifies this kernel process in its restart requests (a restarted
+# kernel keeps its kernel id): the page restarts each process once
+_PROCESS_ID = secrets.token_hex(16)
 
 
 def _restart_message(pkgs):
@@ -94,7 +97,7 @@ def auto_restart_rerun(pkgs, timeout, on_request):
     call = (
         f"davosRequestRestart(element, {json.dumps(current_kernel_id())}, "
         f"{time.time():.3f}, {float(timeout) + _REQUEST_MARGIN:g}, "
-        f"{json.dumps(secrets.token_hex(16))});"
+        f"{json.dumps(secrets.token_hex(16))}, {json.dumps(_PROCESS_ID)});"
     )
     js_full = '\n'.join((
         f"{JS_FUNCTIONS.jupyter.restartRunCellsAbove};",
