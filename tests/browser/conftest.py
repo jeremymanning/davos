@@ -235,6 +235,14 @@ def _quiet_lab_settings(root: Path) -> None:
     path.write_text(json.dumps({"fetchNews": "false", "checkForUpdates": False}))
 
 
+def _windowing_mode(root: Path, mode: str) -> None:
+    """Set JupyterLab's / Notebook 7's `windowingMode` (Settings > Notebook > Windowing mode) in the server's isolated
+    settings. "full" takes the cells that are scrolled out of view out of the page."""
+    path = root.parent / "lab-settings" / "@jupyterlab" / "notebook-extension" / "tracker.jupyterlab-settings"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"windowingMode": mode}))
+
+
 def _disable_lab_plugins(root: Path, plugins: Sequence[str]) -> None:
     """Disable JupyterLab plugins in the server's isolated config dir (`labconfig/page_config.json`).
 
@@ -317,7 +325,7 @@ def open_notebook(page: Any, name: str, cells: Sequence[str]) -> None:
 @pytest.fixture
 def notebook_page(browser: Any, tmp_path: Path) -> Iterator[Callable[..., Any]]:
     """`notebook_page(app, cells, *, name="nb.ipynb", trusted=True, base_url="/", env=None, test_options=None,
-    disabled_plugins=()) -> Page`.
+    disabled_plugins=(), windowing_mode=None) -> Page`.
 
     `name=None` (JupyterLab only): no notebook is written or opened; the page shows JupyterLab's Launcher.
 
@@ -326,6 +334,7 @@ def notebook_page(browser: Any, tmp_path: Path) -> Iterator[Callable[..., Any]]:
     True}`: the restart JS skips JupyterLab's command registry and uses its
     REST fallback). davos never sets it. `disabled_plugins`: JupyterLab
     plugin ids disabled in the server's isolated config (a real user setting).
+    `windowing_mode`: JupyterLab's setting of that name (its default if `None`).
     """
     assert importlib.util.find_spec("termcolor") is None, (
         "termcolor must not be installed in the test environment: the tests smuggle it into Projects"
@@ -342,6 +351,7 @@ def notebook_page(browser: Any, tmp_path: Path) -> Iterator[Callable[..., Any]]:
         env: Mapping[str, str] | None = None,
         test_options: Mapping[str, object] | None = None,
         disabled_plugins: Sequence[str] = (),
+        windowing_mode: str | None = None,
     ) -> Any:
         assert app in APPS, app
         root = tmp_path / "root"
@@ -352,6 +362,8 @@ def notebook_page(browser: Any, tmp_path: Path) -> Iterator[Callable[..., Any]]:
             if trusted:
                 _sign(root / name, root)
         _quiet_lab_settings(root)
+        if windowing_mode is not None:
+            _windowing_mode(root, windowing_mode)
         if disabled_plugins:
             _disable_lab_plugins(root, disabled_plugins)
         server_env = {"DAVOS_HOME": str(tmp_path / "davos-home"), **(env or {})}

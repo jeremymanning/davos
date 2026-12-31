@@ -169,6 +169,18 @@ def _manual_note(ide: str | None, dists: list[str]) -> str:
     return f"Restart the kernel{where}, then {_smuggle_first(dists)}"
 
 
+def _stopped_waiting_note(dists: list[str]) -> str:
+    """
+    The note when davos's wait for a restart was interrupted.
+
+    The user stopped it, or the kernel is being restarted (Jupyter
+    interrupts it first): this note can be what a cell shows after the
+    restart (where its cells aren't rerun), so it doesn't just say to
+    restart.
+    """
+    return f"Unless the kernel has just been restarted, restart it. Then {_smuggle_first(dists)}"
+
+
 def _colab_note(dists: list[str]) -> str:
     """
     Colab's note for a conflict with `dists` (see `_smuggle_first`).
@@ -567,7 +579,7 @@ def _restart_note(error: ImportedPackageConflictError) -> str | None:
                 # marker stays for the next session (and a later conflict
                 # in this process adds to it: e.g. a cell that catches
                 # this error goes on to another conflict).
-                return _manual_note(None, dists)
+                return _stopped_waiting_note(dists)
             except Exception as e:  # pylint: disable=broad-exception-caught
                 if not sent.is_set():
                     # the page never got the request: no restart can follow
@@ -581,7 +593,7 @@ def _restart_note(error: ImportedPackageConflictError) -> str | None:
                     RuntimeWarning,
                     stacklevel=2,
                 )
-                return _manual_note(None, dists)
+                return _stopped_waiting_note(dists)
             # the request can outlive the wait (an open dialog, a slow
             # page), so the marker stays: the loop guard of any later restart
             return _timeout_note(timeout, dists)

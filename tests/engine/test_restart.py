@@ -51,6 +51,14 @@ def manual_note(ide: str | None = None, dist: str = "termcolor") -> str:
 
 
 MANUAL_NOTE = manual_note()
+
+
+def stopped_waiting_note(dist: str = "termcolor") -> str:
+    """davos's wait was interrupted: by the user, or because the kernel is being restarted (Jupyter interrupts it
+    first). The cell can show this note after the restart, so it is true then too (wave 14)."""
+    return f"Unless the kernel has just been restarted, restart it. Then run this smuggle before any code that imports {dist}."
+
+
 # review 11, M1: the code that imports the old version again can be a cell above or an earlier line of the smuggle's
 # own cell
 LOOP_NOTE = (
@@ -567,7 +575,7 @@ def test_restart_failure_is_reported_as_a_warning(nb_env, kernels):  # review M3
 # ---------------------------------------------------------------------------
 # the user stops the wait
 # ---------------------------------------------------------------------------
-def test_interrupting_the_wait_gives_the_manual_note(nb_env, kernels):  # review M5 (Ctrl-C / Stop button)
+def test_interrupting_the_wait_gives_a_note(nb_env, kernels):  # review M5 (Ctrl-C / Stop button)
     kernels.append(k := Kernel(nb_env))
     project_dir = Path(k.run([first_cell("davos.auto_rerun = True; davos.restart_timeout = 120")]).splitlines()[-1])
     k.run([SMUGGLE_240])
@@ -575,8 +583,7 @@ def test_interrupting_the_wait_gives_the_manual_note(nb_env, kernels):  # review
     k.read(msg_id, until=WAITING)
     k.manager.interrupt_kernel()
     res = last_json(k.read(msg_id))
-    assert res["notes"] == [MANUAL_NOTE], res
-    assert_restart_advice_once(res, MANUAL_NOTE)
+    assert_restart_advice_once(res, stopped_waiting_note())
     assert res["elapsed"] < 60, res
     # the marker stays (Jupyter interrupts the kernel before a restart too) ...
     assert markers(project_dir) == [k.marker_name]
@@ -952,7 +959,7 @@ def test_loop_note_and_a_new_conflict_in_one_cell_restart_once(nb_env, kernels, 
     if order == "new-conflict-first":
         k.manager.interrupt_kernel()
         res = last_json(k.read(msg_id))
-        assert res["notes"] == {"tabulate": [manual_note_for("tabulate")], "termcolor": [LOOP_NOTE]}, res
+        assert res["notes"] == {"tabulate": [stopped_waiting_note("tabulate")], "termcolor": [LOOP_NOTE]}, res
     assert markers(project_dir) == [k.marker_name]
     k.restart()
     # session 3: the loop note for both, no request
@@ -1070,7 +1077,7 @@ def test_error_during_the_wait_keeps_the_loop_guard(nb_env, kernels):
     time.sleep(1)  # the request is displayed right after that text; davos now waits
     os.kill(pid, signal.SIGUSR1)
     res = last_json(k.read(msg_id))
-    assert_restart_advice_once(res, MANUAL_NOTE)
+    assert_restart_advice_once(res, stopped_waiting_note())
     assert res["warnings"] == [
         "davos stopped waiting for the kernel restart it asked the notebook for (TimeoutError: cell time limit)."
     ], res

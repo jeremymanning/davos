@@ -103,15 +103,18 @@ JS_FUNCTIONS = DotDict({
             const restartRunCellsAbove = function() {
                 const outputArea = this,
                     notebook = Jupyter.notebook,
-                    // first cell currently selected, if multiple
-                    anchorCellIndex = notebook.get_anchor_index(),
-                    // most recently selected cell, if multiple
-                    selectedCellIndex = notebook.get_selected_index(),
-                    runningCell = outputArea.element.parents('.cell'),
-                    allCells = notebook.get_cell_elements(),
-                    runningCellIndex = allCells.index(runningCell);
+                    runningCell = outputArea.element.parents('.cell');
 
                 const queueCellsAndResetSelection = function() {
+                    // read when the cells are queued, not before the restart (which can
+                    // take a while): cells can be added, moved or selected meanwhile
+                    // first cell currently selected, if multiple
+                    const anchorCellIndex = notebook.get_anchor_index(),
+                        // most recently selected cell, if multiple
+                        selectedCellIndex = notebook.get_selected_index(),
+                        allCells = notebook.get_cell_elements(),
+                        // -1 (no cell is run) if the cell was deleted
+                        runningCellIndex = allCells.index(runningCell);
                     /*
                      * Queue all cells above plus currently running cell. 
                      * Queueing cells unsets currently highlighted selected 
@@ -191,11 +194,26 @@ JS_FUNCTIONS = DotDict({
              *   `restartWaitAndRun`), which can lose the first output of the first
              *   cell; there, run the three commands it consists of, and wait for
              *   that connection after the first one (the restart).
+             *   If the running cell can't be selected (JupyterLab takes a cell that is
+             *   scrolled out of view out of the page if its `windowingMode` setting is
+             *   "full"), run `notebook:restart-kernel` instead: JupyterLab asks too,
+             *   and the cells are not rerun (the note the kernel wrote before this
+             *   output says to run them).
              * - No registry found, no way to make this notebook the current one
              *   (no `tabsmenu:activate-by-id` and more than one notebook in the
-             *   page), or a command failed: restart the kernel `kernelId` through
-             *   the server's REST API; the cells are not rerun (the note the kernel
-             *   wrote before this output says to run them).
+             *   page), no such command, or no notebook in the page that uses this
+             *   kernel (e.g. a code console): restart the kernel `kernelId` through the
+             *   server's REST API. Only then is it restarted without a dialog (on
+             *   purpose: `davos.auto_rerun` asked for it), and the cells are not rerun.
+             *   Never once a restart command was run: it asked the user, and the kernel
+             *   may have been restarted even if it failed.
+             *
+             * The kernel replaces this output about 3 s after displaying it (`JS_SETTLE`),
+             * which takes `element` out of the page, and the user can go on using the page.
+             * A slow server, or a browser that slows the timers of a background tab, can
+             * take longer than that: so the running cell and its notebook are looked up
+             * before the first request to the server and kept, and the cell is selected
+             * again after the last one.
              *
              * Each request acts at most once in a browser. The first view of the
              * output to get here records `nonce` in localStorage (in a page
@@ -316,10 +334,16 @@ JS_FUNCTIONS = DotDict({
                     return owner === mine;
                 };
 
-                // JupyterLab / Notebook 7: the running cell and its notebook (looked up below, once
-                // `element` is in the page)
+                // JupyterLab / Notebook 7: the running cell and its notebook
                 let cell = null;
                 let panel = null;
+                // (what was found is kept: `element` is taken out of the page after `JS_SETTLE`)
+                const lookUpCell = function() {
+                    if (!classic && element.closest) {
+                        cell = cell || element.closest('.jp-Cell');
+                        panel = panel || element.closest('.jp-NotebookPanel');
+                    }
+                };
 
                 // the first result of `pick(props)` that isn't null, over the React props of the
                 // toolbar buttons in `root` and of the components they are in
@@ -346,24 +370,34 @@ JS_FUNCTIONS = DotDict({
                         ? kernel : null;
                 });
 
+                // select the running cell; false if it can't be (it isn't in the page)
                 const selectCell = function() {
-                    const prompt = cell.querySelector('.jp-InputArea-prompt');
-                    if (prompt) {
-                        const rect = prompt.getBoundingClientRect();
-                        const init = {
-                            bubbles: true, cancelable: true, view: window, button: 0,
-                            clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
-                        };
-                        for (const type of ['mousedown', 'mouseup', 'click']) {
-                            prompt.dispatchEvent(new MouseEvent(type, init));
-                        }
+                    const prompt = cell && cell.isConnected ? cell.querySelector('.jp-InputArea-prompt') : null;
+                    if (!prompt) {
+                        return false;
                     }
+                    const rect = prompt.getBoundingClientRect();
+                    const init = {
+                        bubbles: true, cancelable: true, view: window, button: 0,
+                        clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+                    };
+                    for (const type of ['mousedown', 'mouseup', 'click']) {
+                        prompt.dispatchEvent(new MouseEvent(type, init));
+                    }
+                    return true;
                 };
 
                 // make the running cell's notebook the current one
                 const makeCurrent = async function(commands) {
                     if (commands.hasCommand('tabsmenu:activate-by-id')) {
-                        await commands.execute('tabsmenu:activate-by-id', {id: panel.id});
+                        const args = {id: panel.id};
+                        await commands.execute('tabsmenu:activate-by-id', args);
+                        // JupyterLab makes it current a moment later (toggled: it is)
+                        // (by the clock: a background tab's timers can take a second or more)
+                        const deadline = Date.now() + 1000;
+                        while (!commands.isToggled('tabsmenu:activate-by-id', args) && Date.now() < deadline) {
+                            await sleep(20);
+                        }
                     } else if (document.querySelectorAll('.jp-NotebookPanel').length !== 1) {
                         // JupyterLab < 4.1 would restart the current notebook's kernel
                         throw new Error('this notebook can\\'t be made the current one');
@@ -401,7 +435,9 @@ JS_FUNCTIONS = DotDict({
                         }
                         // the user may have selected another cell or notebook since the restart
                         await makeCurrent(commands);
-                        selectCell();
+                        if (!selectCell()) {
+                            throw new Error('the cell is not in the page');
+                        }
                         // "run all above" is disabled on the first cell (and returns false there)
                         const first = commands.isEnabled('notebook:run-cell', args) &&
                             !commands.isEnabled('notebook:run-all-above', args);
@@ -424,6 +460,7 @@ JS_FUNCTIONS = DotDict({
                 };
 
                 await sleep(200);
+                lookUpCell();
                 if (!(await isLive())) {
                     return;
                 }
@@ -437,9 +474,14 @@ JS_FUNCTIONS = DotDict({
                     }
                     return;
                 }
-                cell = element.closest ? element.closest('.jp-Cell') : null;
-                panel = element.closest ? element.closest('.jp-NotebookPanel') : null;
-                if (cell && panel && !testOptions.skipRegistry) {
+                lookUpCell();
+                if (!panel) {
+                    // `element` was never seen in the notebook (its cell is out of view, or the page
+                    // was too slow): the notebook that uses this kernel
+                    panel = Array.from(document.querySelectorAll('.jp-NotebookPanel')).find(findKernel) || null;
+                }
+                if (panel && !testOptions.skipRegistry) {
+                    let commandRun = false;
                     try {
                         selectCell();
                         await sleep(1000);
@@ -447,25 +489,46 @@ JS_FUNCTIONS = DotDict({
                         if (!commands) {
                             throw new Error('JupyterLab\\'s command registry was not found');
                         }
-                        await makeCurrent(commands);
-                        const kernel = findKernel(panel) || findKernel(document);
+                        if (!commands.hasCommand('notebook:restart-and-run-to-selected') ||
+                                !commands.hasCommand('notebook:restart-kernel')) {
+                            throw new Error('JupyterLab has no such command');
+                        }
                         // the kernel may have stopped waiting since the first check
                         if (!(await isLive())) {
                             return;
                         }
-                        // JupyterLab >= 4.6.6 (`_isRestarting`) holds the cells itself until its
-                        // kernel_info request is done, or for 3 s
-                        if (kernel && !('_isRestarting' in kernel) &&
-                                commands.hasCommand('notebook:restart-kernel') &&
-                                commands.hasCommand('notebook:run-all-above') &&
-                                commands.hasCommand('notebook:run-cell')) {
-                            await restartWaitAndRun(commands, kernel, {widgetId: panel.id, activate: false});
+                        if (!panel.isConnected) {
+                            // the commands could act on another notebook
+                            console.log('davos: not restarting the kernel (its notebook was closed)');
                             return;
                         }
-                        // resolves when done; a cancelled dialog restarts nothing
-                        await commands.execute('notebook:restart-and-run-to-selected', {widgetId: panel.id});
+                        // the user may have gone to another cell or notebook during the requests above
+                        await makeCurrent(commands);
+                        const kernel = findKernel(panel) || findKernel(document);
+                        const args = {widgetId: panel.id, activate: false};
+                        const selected = selectCell();
+                        commandRun = true;
+                        // each command resolves when done; a cancelled dialog restarts nothing
+                        if (!selected) {
+                            console.warn('davos: the running cell is not in the page, so the cells will not be ' +
+                                'run again after the restart; run them yourself');
+                            await commands.execute('notebook:restart-kernel', args);
+                        } else if (kernel && !('_isRestarting' in kernel) &&
+                                commands.hasCommand('notebook:run-all-above') &&
+                                commands.hasCommand('notebook:run-cell')) {
+                            // JupyterLab >= 4.6.6 (`_isRestarting`) holds the cells itself until its
+                            // kernel_info request is done, or for 3 s
+                            await restartWaitAndRun(commands, kernel, args);
+                        } else {
+                            await commands.execute('notebook:restart-and-run-to-selected', {widgetId: panel.id});
+                        }
                         return;
                     } catch (e) {
+                        if (commandRun) {
+                            console.warn('davos: the restart command failed (' + e +
+                                '); if the kernel was not restarted, restart it yourself');
+                            return;
+                        }
                         console.warn('davos: the restart command could not be used (' + e +
                             '); restarting the kernel through the server');
                     }

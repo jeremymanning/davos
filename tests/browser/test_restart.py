@@ -22,7 +22,7 @@ import time
 import pytest
 from packaging.version import Version
 
-from davos.implementations.jupyter import _REQUEST_MARGIN
+from davos.implementations.jupyter import JS_SETTLE, _REQUEST_MARGIN
 from engine.helpers import require_or_skip
 
 from .conftest import (
@@ -164,6 +164,10 @@ def test_registry_missing_falls_back_to_rest_restart(notebook_page, app):  # Rev
     wait_for(lambda: RERUN_YOURSELF in cell_outputs(page)[1], 30, message=lambda: str(cell_outputs(page)))
     wait_kernel_reaches_page(page)
     time.sleep(3)
+    # the kernel wrote this note when the restart interrupted it: the kernel has been restarted by now (wave 14)
+    text = " ".join(cell_outputs(page)[1].split())
+    assert "Unless the kernel has just been restarted, restart it. Then run this smuggle before any code that " \
+        "imports termcolor." in text, text
     outs = cell_outputs(page)
     assert outs[0] == pid1 and "C2 RAN" not in outs[2], outs  # nothing reran by itself
     pid2 = rerun_pid(page)
@@ -614,6 +618,176 @@ def test_request_the_kernel_gave_up_on_restarts_nothing(notebook_page, app):  # 
     assert_no_dialog(page, 5)
     assert restart_requests(page) == [], page_log(page)
     assert rerun_pid(page) == pid1
+
+
+# davos's own requests for the kernel's state (JupyterLab's have a "?<time>" query)
+KERNEL_STATE = re.compile(r"/api/kernels/[0-9a-f-]{36}$")
+KERNEL_RESTART = re.compile(r"/api/kernels/[0-9a-f-]{36}/restart(\?.*)?$")
+# longer than JS_SETTLE (3 s), after which the kernel replaces the output with davos's JavaScript
+SLOW = JS_SETTLE + 1
+
+
+def hold_requests(page, url: re.Pattern[str]) -> list:
+    """Hold the page's requests to `url` on their way (a slow connection or server) until the test lets each one go
+    on, unchanged, to the real server (`route.continue_()`); the held requests, in order."""
+    held: list = []
+    page.route(url, held.append)
+    return held
+
+
+def wait_held(page, held: list, n: int, timeout: float = 60) -> None:
+    def arrived() -> bool:
+        page.wait_for_timeout(1)  # Playwright delivers routes during a Playwright call
+        return len(held) >= n
+    wait_for(arrived, timeout, message=lambda: f"{len(held)} of {n} requests held; {cell_outputs(page)}\n{page_log(page)}")
+
+
+@pytest.mark.parametrize("app", ["lab", "notebook", "nbclassic"])
+def test_slow_server_still_restarts_and_reruns(notebook_page, app):  # review 14, M1
+    """The server takes longer to answer each of davos's requests for the kernel's state than the kernel leaves
+    davos's JavaScript in the page: the restart is the usual one (JupyterLab / Notebook 7: with their dialog), and the
+    cells are rerun. Before the fix the running cell was looked up after the first answer, when the output was no
+    longer in the page, and the kernel was restarted through the REST API: no dialog and no rerun."""
+    page = notebook_page(app, [c0, c1, c2])
+    held = hold_requests(page, KERNEL_STATE)
+    pid1 = start_conflict(page)
+    for n in (1, 2):
+        wait_held(page, held, n)
+        page.wait_for_timeout(SLOW * 1000)
+        held[n - 1].continue_()
+    if app != "nbclassic":
+        page.locator(".jp-Dialog").first.wait_for(state="visible", timeout=30_000)
+        assert restart_requests(page) == [], page_log(page)
+        assert "nb.ipynb" in accept_restart_dialog(page, timeout=5)
+    assert_restarted_and_reran(page, pid1)
+    assert_no_dialog(page, 3)
+    kid = kernel_id(page)
+    assert restart_requests(page) == [f"POST /api/kernels/{kid}/restart 200"], page_log(page)
+
+
+@pytest.mark.parametrize("app", ["lab", "notebook"])
+def test_selecting_a_cell_while_the_server_is_slow_does_not_change_the_rerun(notebook_page, app):  # wave 14
+    """The user clicks another cell, below the running one, while davos's last request before the restart is on its
+    way: the cells up to the running one are rerun, not up to the clicked one."""
+    page = notebook_page(app, [c0, c1, c2])
+    held = hold_requests(page, KERNEL_STATE)
+    pid1 = start_conflict(page)
+    wait_held(page, held, 1)
+    held[0].continue_()
+    wait_held(page, held, 2)
+    select_cell(page, 2)
+    held[1].continue_()
+    assert "nb.ipynb" in accept_restart_dialog(page, timeout=30)
+    assert_restarted_and_reran(page, pid1)
+    assert_no_dialog(page, 3)
+    assert "C2 RAN" not in cell_outputs(page)[2], cell_outputs(page)
+
+
+@pytest.mark.parametrize("app", ["lab", "notebook"])
+def test_running_cell_out_of_the_page_still_gets_the_dialog(notebook_page, app):  # wave 14
+    """With JupyterLab's "full" windowing mode, a cell scrolled out of view is taken out of the page, so davos's
+    JavaScript can't select it. The kernel is still restarted through JupyterLab's dialog, never without one, and no
+    other cell is run in its place; the note davos printed says what to do."""
+    page = notebook_page(app, [c0, c1, *(f"print('BELOW {i}')\n" + "#\n" * 20 for i in range(40))],
+                         windowing_mode="full")
+    held = hold_requests(page, KERNEL_STATE)
+    run_cell(page, 0)
+    pid1 = wait_output(page, 0, "PID ")
+    run_cell(page, 1)
+    wait_output(page, 1, "TC 2.4.0")
+    edit_cell(page, 1, c1_new)
+    run_cell(page, 1, wait=False)
+    wait_held(page, held, 1)
+    # scroll to the end of the notebook
+    cell = page.locator(".jp-Notebook .jp-Cell", has_text="2.3.0")
+    page.locator(".jp-Notebook .jp-Cell").first.hover()
+
+    def scrolled_out() -> bool:
+        page.mouse.wheel(0, 3000)
+        return cell.count() == 0
+
+    wait_for(scrolled_out, 30, message=lambda: page_log(page))
+    held[0].continue_()
+    wait_held(page, held, 2)
+    held[1].continue_()
+    assert "nb.ipynb" in accept_restart_dialog(page, timeout=30)
+    wait_for(lambda: restart_requests(page), 30, message=lambda: page_log(page))
+    kid = kernel_id(page)
+    wait_kernel_reaches_page(page)
+    page.wait_for_timeout(3000)
+    assert restart_requests(page) == [f"POST /api/kernels/{kid}/restart 200"], page_log(page)
+
+    def scrolled_back() -> bool:
+        page.mouse.wheel(0, -3000)
+        return cell.count() == 1 and pid1 in cell_outputs(page)[0]  # the first cell didn't run again
+
+    wait_for(scrolled_back, 30, message=lambda: f"{cell_outputs(page)}\n{page_log(page)}")
+    text = " ".join(cell_outputs(page)[1].split())
+    assert RERUN_YOURSELF in text, text
+    assert not any("BELOW" in out for out in cell_outputs(page)), cell_outputs(page)
+    assert rerun_pid(page) != pid1
+
+
+def test_notebook_closed_while_the_server_is_slow_restarts_nothing(notebook_page):  # wave 14
+    """The user closes the running notebook's tab before davos's last check is answered: no dialog, and neither its
+    kernel nor the kernel of the notebook that is then the current one is restarted."""
+    page = notebook_page("lab", [c0, c1, c2], name="a.ipynb")
+    open_notebook(page, "b.ipynb", ["import os; print('PID', os.getpid())"])
+    run_cell(page, 0, notebook="b.ipynb")
+    b_pid = wait_output(page, 0, "PID ", notebook="b.ipynb")
+    tab = page.locator(".lm-TabBar-tab", has_text="a.ipynb").first
+    tab.click()
+    held = hold_requests(page, KERNEL_STATE)
+    start_conflict(page, notebook="a.ipynb")
+    wait_held(page, held, 1)
+    held[0].continue_()
+    wait_held(page, held, 2)
+    tab.locator(".lm-TabBar-tabCloseIcon").click()
+    dialog = page.locator(".jp-Dialog").first  # "Save your work": discard the changes
+    dialog.wait_for(state="visible", timeout=10_000)
+    dialog.locator("button", has_text="Discard").first.click()
+    wait_for(lambda: page.locator(".jp-NotebookPanel").count() == 1, 30, message=lambda: page_log(page))
+    held[1].continue_()
+    wait_for(lambda: logged(page, "log: davos: not restarting the kernel (its notebook was closed)"), 30,
+             message=lambda: page_log(page))
+    assert_no_dialog(page, 5)
+    assert restart_requests(page) == [], page_log(page)
+    assert rerun_pid(page, "b.ipynb") == b_pid
+
+
+@pytest.mark.parametrize("app", ["lab", "notebook"])
+def test_lost_restart_answer_does_not_restart_again_without_a_dialog(notebook_page, app):  # wave 14
+    """The user accepts the dialog and the server restarts the kernel, but the connection drops before its answer
+    reaches the page. The kernel is not restarted a second time, through the REST API and without asking. (JupyterLab
+    logs the error itself and its command doesn't fail; if it did, davos's JavaScript wouldn't use the REST API.)"""
+    page = notebook_page(app, [c0, c1, c2])
+    start_conflict(page)
+    held = hold_requests(page, KERNEL_RESTART)
+    accept_restart_dialog(page, timeout=30)
+    wait_held(page, held, 1)
+    assert held[0].fetch().status == 200  # the real server restarted the kernel ...
+    held[0].abort("connectionreset")  # ... and the page never hears of it
+    page.wait_for_timeout(8000)
+    assert len(held) == 1, page_log(page)
+    assert_no_dialog(page, 1)
+
+
+def test_classic_rerun_follows_cells_added_during_the_restart(notebook_page):  # wave 14
+    """A cell is added above the running one while the classic Notebook's restart request is on its way: the cells up
+    to the running one are rerun (before, as many cells as were there when the restart was asked for)."""
+    page = notebook_page("nbclassic", [c0, c1, c2])
+    pid1 = start_conflict(page)
+    held = hold_requests(page, KERNEL_RESTART)
+    wait_held(page, held, 1)
+    page.locator("#notebook-container > .cell").nth(0).locator(".input_prompt").click()
+    page.keyboard.press("a")  # "insert cell above"
+    wait_for(lambda: len(prompts(page)) == 4, 10, message=lambda: str(prompts(page)))
+    held[0].continue_()
+    wait_for(lambda: "TC 2.3.0" in cell_outputs(page)[2], 180,
+             message=lambda: f"{prompts(page)} {cell_outputs(page)}\n{page_log(page)}")
+    outs = cell_outputs(page)
+    assert outs[1].startswith("PID ") and outs[1] != pid1, (pid1, outs)
+    assert "C2 RAN" not in outs[3], outs
 
 
 def test_conflict_without_auto_rerun_keeps_kernel(notebook_page):
