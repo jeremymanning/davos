@@ -26,6 +26,8 @@ from davos.implementations.jupyter import JS_SETTLE, _REQUEST_MARGIN
 from engine.helpers import _api, require_or_skip
 
 from .conftest import (
+    _cell,
+    _cells,
     accept_restart_dialog,
     assert_no_dialog,
     cell_outputs,
@@ -64,6 +66,13 @@ NOT_LIVE_ANY = "log: davos: not restarting the kernel (this request is not live"
 
 def logged(page, text: str) -> list[str]:
     return [line for line in console_lines(page) if line.startswith(text)]
+
+
+def runs_the_cells_itself(app: str) -> bool:
+    """Does this release run the cells after the restart with its own command (JupyterLab >= 4.6.6, Notebook >= 7.6.5)?
+    In earlier ones and in the classic Notebook davos's JavaScript runs them."""
+    since = {"lab": ("jupyterlab", "4.6.6"), "notebook": ("notebook", "7.6.5")}.get(app)
+    return since is not None and Version(importlib.metadata.version(since[0])) >= Version(since[1])
 
 
 def start_conflict(page, key: str = "Shift+Enter", notebook=None) -> str:
@@ -310,14 +319,25 @@ def test_saved_notebook_does_not_restart_on_reopen(notebook_page, app):
 
 
 def test_cancelled_restart_times_out_with_note(notebook_page):
-    """Cancel in the dialog: no restart (no REST fallback either); after restart_timeout the error says so."""
-    page = notebook_page("lab", [c0.replace("davos.auto_rerun = True", "davos.auto_rerun = True; davos.restart_timeout = 8"), c1, c2])
+    """Cancel in the dialog: no restart (no REST fallback either); after restart_timeout the error says so.
+
+    Run again at once, the cell asks again. The page ignores what a kernel process asks up to 10 s after its restart
+    ended or failed, but a cancelled restart doesn't count: so the second request is made well within 10 s of Cancel
+    (review 16, M2: davos's wait is 3 s, and nothing is waited for between its note and the second run)."""
+    page = notebook_page("lab", [c0.replace("davos.auto_rerun = True", "davos.auto_rerun = True; davos.restart_timeout = 3"), c1, c2])
     pid1 = start_conflict(page)
-    reject_restart_dialog(page, timeout=30)
-    wait_for(lambda: "was not restarted within 8 s" in cell_outputs(page)[1], 60,
-             message=lambda: f"{cell_outputs(page)}\n{page_log(page)}")
-    assert "ImportedPackageConflictError" in cell_outputs(page)[1]
-    assert restart_requests(page) == [], page_log(page)
+
+    def cancel_and_wait_for_the_note() -> None:
+        reject_restart_dialog(page, timeout=30)
+        wait_for(lambda: "was not restarted within 3 s" in cell_outputs(page)[1], 60,
+                 message=lambda: f"{cell_outputs(page)}\n{page_log(page)}")
+        assert "ImportedPackageConflictError" in cell_outputs(page)[1]
+        assert restart_requests(page) == [], page_log(page)
+
+    cancel_and_wait_for_the_note()
+    run_cell(page, 1, wait=False)
+    wait_for(lambda: page.locator(".jp-Dialog").count(), 30, message=lambda: page_log(page))
+    cancel_and_wait_for_the_note()
     assert_no_dialog(page, 3)
     assert rerun_pid(page) == pid1
     # the same kernel process asks again when the cell is run again (wave 14: a cancelled restart doesn't count)
@@ -494,8 +514,7 @@ def test_caught_conflicts_restart_once_and_the_rerun_keeps_its_output(notebook_p
     sent = [i for i, f in enumerate(frames) if f[0] == "sent" and f[2] == "execute_request"]
     assert len(sent) >= 2, frames
     new_kernel = [i for i, f in enumerate(frames) if f[0] == "received" and f[3] not in old_sessions]
-    holds_cells = {"lab": ("jupyterlab", "4.6.6"), "notebook": ("notebook", "7.6.5")}.get(app)
-    if holds_cells is None or Version(importlib.metadata.version(holds_cells[0])) < Version(holds_cells[1]):
+    if not runs_the_cells_itself(app):
         # davos's JavaScript runs the cells once the IOPub status of a kernel_info request of the reconnected page
         # has arrived (IOPub messages before that request came over the connection to the old kernel's ports)
         info_requests = [i for i in range(sent[0], sent[1]) if frames[i][:3] == ("sent", "shell", "kernel_info_request")]
@@ -578,7 +597,7 @@ def tick_do_not_ask_again(page) -> None:
     wait_for(lambda: len(restart_requests(page)) == 1, 60, message=lambda: page_log(page))
 
 
-@pytest.mark.parametrize(("app", "timeout"), [("lab", 1.0), ("nbclassic", 0.35)])
+@pytest.mark.parametrize(("app", "timeout"), [("lab", 1.0), ("lab", 0.4), ("nbclassic", 0.35)])
 def test_short_restart_timeout_does_not_loop(notebook_page, tmp_path, app, timeout):  # review 13, I1
     """davos's wait ends about when its JavaScript would restart the kernel, nothing asks the user (the classic
     Notebook never does; JupyterLab after "Do not ask me again."), and a cell above imports the old termcolor. The
@@ -611,13 +630,19 @@ def test_short_restart_timeout_does_not_loop(notebook_page, tmp_path, app, timeo
 
 @pytest.mark.parametrize("app", ["lab", "notebook"])
 def test_request_the_kernel_gave_up_on_restarts_nothing(notebook_page, app):  # review 13, I1
-    """davos's wait ends (0.5 s) after its JavaScript first checked that the kernel waits (about 0.3 s) and before it
-    would restart the kernel (1.35 s at the earliest): the check is repeated just before the restart, so no dialog
-    opens and nothing restarts. (Where the page is slower, the first check already finds the kernel idle.)"""
-    page = notebook_page(app, [c0 + "\ndavos.restart_timeout = 0.5", c1, c2])
+    """davos's wait ends after its JavaScript first checked that the kernel waits, and before it would restart the
+    kernel: the check is repeated just before the restart, so no dialog opens and nothing restarts. (The second check
+    is held on its way until the wait has ended.)"""
+    page = notebook_page(app, [c0 + "\ndavos.restart_timeout = 3", c1, c2])
+    held = hold_requests(page, KERNEL_STATE)
     pid1 = start_conflict(page)
-    wait_for(lambda: "was not restarted within 0.5 s" in cell_outputs(page)[1], 60,
+    wait_held(page, held, 1)
+    held[0].continue_()
+    wait_held(page, held, 2)
+    wait_for(lambda: "was not restarted within 3 s" in cell_outputs(page)[1], 60,
              message=lambda: f"{cell_outputs(page)}\n{page_log(page)}")
+    assert not logged(page, NOT_LIVE), page_log(page)  # the first check found the kernel waiting
+    held[1].continue_()
     wait_for(lambda: logged(page, NOT_LIVE), 30, message=lambda: page_log(page))
     assert_no_dialog(page, 5)
     assert restart_requests(page) == [], page_log(page)
@@ -685,6 +710,130 @@ def test_selecting_a_cell_while_the_server_is_slow_does_not_change_the_rerun(not
     assert_restarted_and_reran(page, pid1)
     assert_no_dialog(page, 3)
     assert "C2 RAN" not in cell_outputs(page)[2], cell_outputs(page)
+
+
+# The keys typed in the page while no dialog was open (a dialog takes the keyboard), in order.
+RECORD_KEYS = """() => {
+    window.__typed = [];
+    window.addEventListener('keydown', (e) => {
+        if (!document.querySelector('.jp-Dialog')) window.__typed.push(e.key);
+    }, true);
+}"""
+# letters only: Enter or Space would answer a dialog. Most are command-mode shortcuts of a cell (a, b: insert a cell;
+# x: cut; d d: delete; m, r, y: change the type; c, v: copy and paste)
+KEYS = "abxddmrycvz"
+
+
+def sources(page, notebook=None) -> list[tuple[str, str]]:
+    """Each cell's type and source, as shown in its editor."""
+    if info(page).app == "nbclassic":
+        return [tuple(c) for c in page.evaluate(
+            "() => Jupyter.notebook.get_cells().map(c => [c.cell_type, c.get_text()])")]
+    return [tuple(c) for c in page.evaluate(
+        """(cells) => Array.from(document.querySelectorAll(cells)).map(c => [
+            ['code', 'markdown', 'raw'].find(t => c.classList.contains('jp-' + t[0].toUpperCase() + t.slice(1) + 'Cell')),
+            Array.from(c.querySelectorAll('.cm-line')).map(l => l.textContent).join('\\n')])""",
+        _cells(page, notebook))]
+
+
+def type_until(page, i: int, done, notebook=None, timeout: float = 180) -> None:
+    """Go on typing (about 15 keys a second) until `done()`."""
+    deadline = time.monotonic() + timeout
+    while not done():
+        assert time.monotonic() < deadline, f"{sources(page, notebook)}\n{cell_outputs(page, notebook)}\n{page_log(page)}"
+        page.keyboard.press(KEYS[i % len(KEYS)])
+        i += 1
+        page.wait_for_timeout(60)
+
+
+def start_typing(page, i: int, notebook=None) -> None:
+    """Click into cell `i`'s editor, go to its end, and record the keys typed from now on."""
+    _cell(page, i, notebook).locator(".CodeMirror" if info(page).app == "nbclassic" else ".cm-content").first.click()
+    page.keyboard.press("ControlOrMeta+End")
+    page.keyboard.press("End")
+    page.evaluate(RECORD_KEYS)
+
+
+def typed(page) -> str:
+    return "".join(page.evaluate("() => window.__typed"))
+
+
+NOTES = "y = 0  # "
+
+
+@pytest.mark.parametrize(("app", "asks"), [("lab", True), ("notebook", True), ("lab", False), ("nbclassic", False)])
+def test_typing_in_another_cell_is_not_disturbed(notebook_page, app, asks):  # review 16, M1
+    """The user starts the smuggle's cell and goes on typing in a cell below: before davos's request, until the dialog
+    opens, and from Restart on. Every key lands in that cell, and no cell is added, removed or changed. (Before the
+    fix, davos's JavaScript selected the smuggle's cell about a second before the dialog, and the keys ran as notebook
+    shortcuts on it.) `asks` false: nothing takes the keyboard in between (the classic Notebook; JupyterLab after "Do
+    not ask me again.").
+
+    Where davos's JavaScript runs the cells after the restart, the typing goes on until they have run. JupyterLab 4.6.6
+    and Notebook 7.6.5 run them with their own command, which puts the notebook in command mode, whoever started it
+    (`NotebookActions.runCells`): there the typing ends with the restart request."""
+    page = notebook_page(app, [c0, c1, c2, NOTES])
+    if app != "nbclassic" and not asks:
+        tick_do_not_ask_again(page)
+        wait_kernel_reaches_page(page)
+    before = len(restart_requests(page))
+    pid1 = start_conflict(page)
+    expected = [("code", c0), ("code", c1_new), ("code", c2)]
+    held = hold_requests(page, KERNEL_RESTART)
+    start_typing(page, 3)
+    dialog = page.locator(".jp-Dialog").first
+    type_until(page, 0, lambda: dialog.is_visible() or held)
+    first = typed(page)
+    assert first and sources(page) == [*expected, ("code", NOTES + first)], page_log(page)
+    if dialog.is_visible():  # (some JupyterLab releases always ask)
+        assert not held
+        accept_restart_dialog(page, timeout=5)
+        type_until(page, len(first), lambda: held)
+    else:
+        assert not asks, page_log(page)
+    held[0].continue_()
+    if not runs_the_cells_itself(app):
+        type_until(page, len(typed(page)), lambda: "TC 2.3.0" in cell_outputs(page)[1])
+        ends = time.monotonic() + 2
+        type_until(page, len(typed(page)), lambda: time.monotonic() > ends)
+    assert_restarted_and_reran(page, pid1)
+    assert sources(page) == [*expected, ("code", NOTES + typed(page))], page_log(page)
+    assert len(held) == 1, page_log(page)
+    kid = kernel_id(page)
+    assert restart_requests(page)[before:] == [f"POST /api/kernels/{kid}/restart 200"], page_log(page)
+
+
+@pytest.mark.parametrize("side_by_side", [False, True])
+def test_typing_in_another_notebook_is_not_disturbed(notebook_page, side_by_side):  # wave 16
+    """The same, typing in another notebook, in another tab or side by side with the smuggle's: the keys land there,
+    before the dialog and after it, and that notebook is still shown."""
+    page = notebook_page("lab", [c0, c1, c2], name="a.ipynb")
+    open_notebook(page, "b.ipynb", ["x = 0", NOTES])
+    if side_by_side:  # drag the tab to the right edge
+        area = page.locator(".jp-NotebookPanel:visible").first.bounding_box()
+        middle = area["y"] + area["height"] / 2
+        page.locator(".lm-TabBar-tab", has_text="b.ipynb").first.hover()
+        page.mouse.down()
+        page.mouse.move(area["x"] + area["width"] / 2, middle, steps=5)
+        page.mouse.move(area["x"] + area["width"] - 15, middle, steps=5)
+        page.mouse.up()
+        wait_for(lambda: page.locator(".jp-NotebookPanel:visible").count() == 2, 10, message=lambda: page_log(page))
+    page.locator(".lm-TabBar-tab", has_text="a.ipynb").first.click()
+    pid1 = start_conflict(page, notebook="a.ipynb")
+    page.locator(".lm-TabBar-tab", has_text="b.ipynb").first.click()
+    start_typing(page, 1, "b.ipynb")
+    dialog = page.locator(".jp-Dialog").first
+    type_until(page, 0, dialog.is_visible, "b.ipynb")
+    first = typed(page)
+    assert first and sources(page, "b.ipynb") == [("code", "x = 0"), ("code", NOTES + first)], page_log(page)
+    assert "a.ipynb" in accept_restart_dialog(page, timeout=5)
+    type_until(page, len(first), lambda: "TC 2.3.0" in cell_outputs(page, "a.ipynb")[1], "b.ipynb")
+    ends = time.monotonic() + 2
+    type_until(page, len(typed(page)), lambda: time.monotonic() > ends, "b.ipynb")
+    assert_restarted_and_reran(page, pid1, "a.ipynb")
+    assert sources(page, "b.ipynb") == [("code", "x = 0"), ("code", NOTES + typed(page))], page_log(page)
+    assert sources(page, "a.ipynb") == [("code", c0), ("code", c1_new), ("code", c2)], page_log(page)
+    assert _cell(page, 1, "b.ipynb").is_visible()
 
 
 @pytest.mark.parametrize("app", ["lab", "notebook"])

@@ -117,7 +117,9 @@ JS_FUNCTIONS = DotDict({
                         selectedCellIndex = notebook.get_selected_index(),
                         allCells = notebook.get_cell_elements(),
                         // -1 (no cell is run) if the cell was deleted
-                        runningCellIndex = allCells.index(runningCell);
+                        runningCellIndex = allCells.index(runningCell),
+                        // where the user is typing, if anywhere
+                        focused = document.activeElement;
                     /*
                      * Queue all cells above plus currently running cell. 
                      * Queueing cells unsets currently highlighted selected 
@@ -129,6 +131,12 @@ JS_FUNCTIONS = DotDict({
                     if (selectedCellIndex !== anchorCellIndex) {
                         // select multiple cells without moving anchor
                         notebook.select(selectedCellIndex, false);
+                    }
+                    // Queueing cells also puts the notebook in command mode, where the
+                    // keys the user goes on typing would run as shortcuts. Focusing the
+                    // editor again puts it back in edit mode
+                    if (focused && focused !== document.activeElement && focused.isConnected) {
+                        focused.focus({preventScroll: true});
                     }
                 }
                 /*
@@ -186,17 +194,20 @@ JS_FUNCTIONS = DotDict({
              * the cells up to the one whose output is `element` (D4).
              *
              * - Classic Notebook (`Jupyter.notebook`): `restartRunCellsAbove()`.
-             * - JupyterLab / Notebook 7: select the running cell, find JupyterLab's
-             *   command registry through the React props of toolbar buttons, make
-             *   this cell's notebook the current one (`tabsmenu:activate-by-id`:
-             *   JupyterLab < 4.1 runs the command below on the current notebook,
-             *   whatever its `widgetId`), and run `notebook:restart-and-run-to-selected`
-             *   on it (JupyterLab asks "Restart Kernel?"). Cancel restarts nothing.
+             * - JupyterLab / Notebook 7: find JupyterLab's command registry through
+             *   the React props of toolbar buttons, select the running cell, and run
+             *   `notebook:restart-and-run-to-selected` on its notebook (JupyterLab
+             *   asks "Restart Kernel?"). Cancel restarts nothing.
              *   Before JupyterLab 4.6.6 / Notebook 7.6.5 that command can send the
              *   cells before the page's IOPub connection to the new kernel is up (see
              *   `restartWaitAndRun`), which can lose the first output of the first
-             *   cell; there, run the three commands it consists of, and wait for
-             *   that connection after the first one (the restart).
+             *   cell; there, make this cell's notebook the current one
+             *   (`tabsmenu:activate-by-id`: JupyterLab < 4.1 runs the commands on the
+             *   current notebook, whatever their `widgetId`), run the three commands it
+             *   consists of, and wait for that connection after the first one (the
+             *   restart). The cell is selected just before the last two.
+             *   The focus is given back at once (see `keepFocus`), so that the keys the
+             *   user is typing elsewhere still go there.
              *   If the running cell can't be selected, run `notebook:restart-kernel`
              *   instead: JupyterLab asks too, and the cells are not rerun (the note the
              *   kernel wrote before this output says to run them). That is so if the cell
@@ -218,7 +229,7 @@ JS_FUNCTIONS = DotDict({
              * A slow server, or a browser that slows the timers of a background tab, can
              * take longer than that: so the running cell and its notebook are looked up
              * before the first request to the server and kept, and the cell is selected
-             * again after the last one.
+             * only after the last one.
              *
              * Each request acts at most once in a browser. The first view of the
              * output to get here records `nonce` in localStorage (in a page
@@ -389,14 +400,23 @@ JS_FUNCTIONS = DotDict({
                         ? kernel : null;
                 });
 
-                // select the running cell; false if it can't be (not known, or not in the page)
+                // the running cell's prompt; null if the cell can't be selected (not known, or not in the page)
+                // (collapsed code has a placeholder with its own prompt)
+                const findPrompt = () => cell && cell.isConnected ?
+                    cell.querySelector('.jp-InputArea-prompt, .jp-InputPlaceholder .jp-InputPrompt') : null;
+
+                // select the running cell; false if it can't be. This moves the keyboard focus to it (see
+                // `keepFocus`)
                 const selectCell = function() {
-                    // (collapsed code has a placeholder with its own prompt; a 'click' would expand it)
-                    const prompt = cell && cell.isConnected ?
-                        cell.querySelector('.jp-InputArea-prompt, .jp-InputPlaceholder .jp-InputPrompt') : null;
+                    const prompt = findPrompt();
                     if (!prompt) {
                         return false;
                     }
+                    if (!panel.contains(document.activeElement)) {
+                        // a mousedown in a notebook without the focus makes it take the focus again a moment later
+                        cell.focus({preventScroll: true});
+                    }
+                    // (a 'click' would expand collapsed code)
                     const rect = prompt.getBoundingClientRect();
                     const init = {
                         bubbles: true, cancelable: true, view: window, button: 0,
@@ -408,21 +428,56 @@ JS_FUNCTIONS = DotDict({
                     return true;
                 };
 
-                // make the running cell's notebook the current one
+                const ACTIVATE = 'tabsmenu:activate-by-id';
+                // is the tab `id` the current one?
+                const isCurrent = (commands, id) => commands.hasCommand(ACTIVATE) && commands.isToggled(ACTIVATE, {id: id});
+
+                // make the running cell's notebook the current one, if it isn't
                 const makeCurrent = async function(commands) {
-                    if (commands.hasCommand('tabsmenu:activate-by-id')) {
-                        const args = {id: panel.id};
-                        await commands.execute('tabsmenu:activate-by-id', args);
-                        // JupyterLab makes it current a moment later (toggled: it is)
-                        // (by the clock: a background tab's timers can take a second or more)
-                        const deadline = Date.now() + 1000;
-                        while (!commands.isToggled('tabsmenu:activate-by-id', args) && Date.now() < deadline) {
-                            await sleep(20);
-                        }
-                    } else if (document.querySelectorAll('.jp-NotebookPanel').length !== 1) {
-                        // JupyterLab < 4.1 would restart the current notebook's kernel
-                        throw new Error('this notebook can\\'t be made the current one');
+                    if (!commands.hasCommand(ACTIVATE) || isCurrent(commands, panel.id)) {
+                        return;
                     }
+                    await commands.execute(ACTIVATE, {id: panel.id});
+                    // JupyterLab makes it current a moment later. The keys typed until then go to it, so look
+                    // often (and by the clock: a background tab's timers can take a second or more)
+                    const deadline = Date.now() + 1000;
+                    while (!isCurrent(commands, panel.id) && Date.now() < deadline) {
+                        await sleep(0);
+                    }
+                };
+
+                /*
+                 * The user may be typing in another cell, notebook or tab. Selecting the running
+                 * cell moves the focus to it, in command mode, where the keys typed next would be
+                 * notebook shortcuts on it (insert, cut or delete a cell). So: call `keepFocus`
+                 * first, then select the cell and start the commands (they read the selection as
+                 * they start), and call the function `keepFocus` returned before anything is
+                 * awaited: no key can come in between, and the user's cell is the active one again.
+                 * (Only if `makeCurrent` has to change the tab, before JupyterLab 4.6.6, can a
+                 * key come in between, during the few ms that takes.)
+                 */
+                const keepFocus = function(commands) {
+                    const focused = document.activeElement;
+                    const tab = Array.from(document.querySelectorAll('.lm-DockPanel-widget'))
+                        .find((widget) => widget.id && isCurrent(commands, widget.id));
+                    const focus = function() {
+                        if (document.activeElement === focused) {
+                            return;
+                        }
+                        if (focused && focused !== document.body && focused.isConnected) {
+                            focused.focus({preventScroll: true});
+                        } else if (document.activeElement) {
+                            document.activeElement.blur();
+                        }
+                    };
+                    return function() {
+                        focus();
+                        if (tab && !isCurrent(commands, tab.id)) {
+                            // (nothing in a hidden tab can take the focus)
+                            commands.execute(ACTIVATE, {id: tab.id});
+                            focus();
+                        }
+                    };
                 };
 
                 /*
@@ -436,8 +491,10 @@ JS_FUNCTIONS = DotDict({
                  * IOPub "idle" of its request have reached the page; an "idle" can be
                  * lost, so send one every 500 ms until one resolves (at most 120 s).
                  */
-                const restartWaitAndRun = async function(commands, kernel, args) {
-                    if (!(await commands.execute('notebook:restart-kernel', args))) {
+                const restartWaitAndRun = async function(commands, kernel, args, giveFocusBack) {
+                    const restarting = commands.execute('notebook:restart-kernel', args);
+                    giveFocusBack();
+                    if (!(await restarting)) {
                         return false;  // cancelled
                     }
                     try {
@@ -454,17 +511,26 @@ JS_FUNCTIONS = DotDict({
                             console.warn('davos: no message of the restarted kernel reached this page within ' +
                                 '120 s; running the cells anyway (the first output of the first cell may be missing)');
                         }
-                        // the user may have selected another cell or notebook since the restart
-                        await makeCurrent(commands);
-                        if (!selectCell()) {
-                            throw new Error('the cell can\\'t be selected');
+                        // the user may have gone to another cell or notebook since the restart
+                        const giveFocusBackAgain = keepFocus(commands);
+                        let runs = [];
+                        try {
+                            await makeCurrent(commands);
+                            if (!selectCell()) {
+                                throw new Error('the cell can\\'t be selected');
+                            }
+                            // (a notebook that has the focus when its cells are run takes it again a moment later)
+                            document.activeElement.blur();
+                            // "run all above" is disabled on the first cell. Both are queued at once, as "Run
+                            // All" does: if a cell above fails, the kernel skips the cells queued after it
+                            const first = commands.isEnabled('notebook:run-cell', args) &&
+                                !commands.isEnabled('notebook:run-all-above', args);
+                            runs = (first ? [] : ['notebook:run-all-above']).concat('notebook:run-cell')
+                                .map((command) => commands.execute(command, args));
+                        } finally {
+                            giveFocusBackAgain();
                         }
-                        // "run all above" is disabled on the first cell (and returns false there)
-                        const first = commands.isEnabled('notebook:run-cell', args) &&
-                            !commands.isEnabled('notebook:run-all-above', args);
-                        if (first || await commands.execute('notebook:run-all-above', args)) {
-                            await commands.execute('notebook:run-cell', args);
-                        }
+                        await Promise.all(runs);
                     } catch (e) {
                         // the kernel was restarted: never restart it again from here
                         console.warn('davos: the kernel was restarted, but running the cells failed (' + e +
@@ -526,8 +592,6 @@ JS_FUNCTIONS = DotDict({
                 if (panel && !testOptions.skipRegistry) {
                     let commandRun = false;
                     try {
-                        selectCell();
-                        await sleep(1000);
                         const commands = findCommands(panel) || findCommands(document);
                         if (!commands) {
                             throw new Error('JupyterLab\\'s command registry was not found');
@@ -545,28 +609,44 @@ JS_FUNCTIONS = DotDict({
                             console.log('davos: not restarting the kernel (its notebook was closed)');
                             return;
                         }
-                        // the user may have gone to another cell or notebook during the requests above
-                        await makeCurrent(commands);
+                        if (!commands.hasCommand(ACTIVATE) && document.querySelectorAll('.jp-NotebookPanel').length !== 1) {
+                            // JupyterLab < 4.1 would restart the current notebook's kernel
+                            throw new Error('this notebook can\\'t be made the current one');
+                        }
                         const kernel = findKernel(panel) || findKernel(document);
                         const args = {widgetId: panel.id, activate: false};
-                        const selected = selectCell();
+                        // JupyterLab >= 4.6.6 (`_isRestartRequestPending`) holds the cells itself until its
+                        // kernel_info request is done, or for 3 s (4.6.5 has `_isRestarting` too, but can stop
+                        // holding them when the page reconnects before the restart is done). It also acts on `widgetId`, whichever notebook is the
+                        // current one, and lists the cells to run before it asks
+                        const holdsCells = !!kernel && '_isRestartRequestPending' in kernel;
+                        const waits = !!kernel && !holdsCells && commands.hasCommand('notebook:run-all-above') &&
+                            commands.hasCommand('notebook:run-cell');
+                        const giveFocusBack = keepFocus(commands);
+                        if (!holdsCells) {
+                            await makeCurrent(commands);
+                        }
+                        const canSelect = !!findPrompt();
                         commandRun = true;
                         restarted[processId] = Infinity;
                         // each command resolves when done, to a boolean if the kernel was restarted; a
                         // cancelled dialog restarts nothing
                         let result = null;
-                        if (!selected) {
+                        if (!canSelect) {
                             console.warn('davos: the running cell can\\'t be selected in the notebook, so the cells ' +
                                 'will not be run again after the restart; run them yourself');
-                            result = await commands.execute('notebook:restart-kernel', args) || undefined;
-                        } else if (kernel && !('_isRestarting' in kernel) &&
-                                commands.hasCommand('notebook:run-all-above') &&
-                                commands.hasCommand('notebook:run-cell')) {
-                            // JupyterLab >= 4.6.6 (`_isRestarting`) holds the cells itself until its
-                            // kernel_info request is done, or for 3 s
-                            result = await restartWaitAndRun(commands, kernel, args) || undefined;
+                            const restarting = commands.execute('notebook:restart-kernel', args);
+                            giveFocusBack();
+                            result = await restarting || undefined;
+                        } else if (waits) {
+                            result = await restartWaitAndRun(commands, kernel, args, giveFocusBack) || undefined;
                         } else {
-                            result = await commands.execute('notebook:restart-and-run-to-selected', {widgetId: panel.id});
+                            selectCell();
+                            const restarting = commands.execute('notebook:restart-and-run-to-selected', {widgetId: panel.id});
+                            if (holdsCells) {
+                                giveFocusBack();
+                            }  // (else it may be a release that reads the selection only after the restart)
+                            result = await restarting;
                         }
                         restartEnded();
                         if (result === undefined) {
