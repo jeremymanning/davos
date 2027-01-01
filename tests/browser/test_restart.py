@@ -210,6 +210,7 @@ def test_reload_while_kernel_busy_does_not_restart_again(notebook_page, tmp_path
         wait_for(lambda: restart_requests(page), 30, message=lambda: page_log(page))
         wait_for(lambda: RERUN_YOURSELF in cell_outputs(page)[1], 30, message=lambda: str(cell_outputs(page)))
         wait_kernel_reaches_page(page)
+        wait_server_hears_kernel(page, 0)
         pid2 = rerun_pid(page)
         saved = save(page, contains=RERUN_YOURSELF)
         # the kernel was restarted before it could replace the JavaScript: the saved notebook keeps it
@@ -237,6 +238,22 @@ def test_reload_while_kernel_busy_does_not_restart_again(notebook_page, tmp_path
 
 def _kernel_busy(page) -> bool:
     return kernel_state(info(page).server, "nb.ipynb") == "busy"
+
+
+def wait_server_hears_kernel(page, i: int) -> None:
+    """After a restart, run cell `i` until the server notices that the new kernel runs cells.
+
+    The server takes a kernel's state (`execution_state`) from a ZMQ subscription of its own, which reconnects to the
+    restarted kernel at another moment than the page's (`wait_kernel_reaches_page`). Until then it misses what the
+    kernel sends, and a cell started in that time leaves the kernel "idle" for the server for as long as it runs."""
+    def last_activity() -> str:
+        return _api(info(page).server, "GET", f"api/kernels/{kernel_id(page)}")["last_activity"]
+
+    def heard() -> bool:
+        before = last_activity()
+        run_cell(page, i)
+        return last_activity() != before
+    wait_for(heard, 60, message=lambda: page_log(page))
 
 
 def test_two_views_of_the_notebook_restart_once(notebook_page):  # review M1
@@ -1665,6 +1682,7 @@ def test_rest_restart_whose_answer_is_lost_is_not_repeated(notebook_page, tmp_pa
         restarts[0].abort("connectionreset")  # ... and the page never hears of it
         wait_for(lambda: logged(page, "warning: davos: restarting the kernel failed ("), 30, message=lambda: page_log(page))
         wait_kernel_reaches_page(page)
+        wait_server_hears_kernel(page, 0)
         run_cell(page, 3, wait=False)
         wait_output(page, 3, "BUSY")
         wait_for(lambda: _kernel_busy(page), 30, message=lambda: page_log(page))
