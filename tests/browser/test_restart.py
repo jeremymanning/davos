@@ -1477,7 +1477,9 @@ def test_running_cell_out_of_the_page_still_gets_the_dialog(notebook_page, app):
 
     def scrolled_back() -> bool:
         page.mouse.wheel(0, -3000)
-        return cell.count() == 1 and pid1 in cell_outputs(page)[0]  # the first cell didn't run again
+        # all of the first cell: JupyterLab can show its output before its input (which `rerun_pid` needs)
+        return (cell.count() == 1 and pid1 in cell_outputs(page)[0]  # the first cell didn't run again
+                and prompts(page)[0] != "")
 
     wait_for(scrolled_back, 30, message=lambda: f"{cell_outputs(page)}\n{page_log(page)}")
     text = " ".join(cell_outputs(page)[1].split())
