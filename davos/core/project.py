@@ -138,8 +138,10 @@ def _davos_config_dir():
     """
     Locate davos's config directory without ever raising.
 
-    `DAVOS_HOME` wins if set (the home directory is not consulted). Else
-    `~/.davos`. If no home directory can be resolved, warn and return
+    `DAVOS_HOME` wins if set (the home directory is then consulted only
+    for a `~` or `~user` at its start, which no shell has expanded when
+    it was set in a kernel spec or from Python). Else `~/.davos`. If a
+    home directory that is needed can't be resolved, warn and return
     `NO_HOME_DIR`, a path *inside* `os.devnull` (e.g.
     `/dev/null/davos-home-unavailable`). That path is absolute and can
     never be created (its parent is not a directory, so every `mkdir`
@@ -149,6 +151,18 @@ def _davos_config_dir():
     """
     davos_home = os.environ.get('DAVOS_HOME')
     if davos_home:
+        davos_home = os.path.expanduser(davos_home)
+        if davos_home.startswith('~'):
+            # (left as it is: no such user, or no home directory)
+            warn_safely(
+                f"davos could not find the home directory that DAVOS_HOME "
+                f"({davos_home!r}) starts with, so it has no place to keep its "
+                "projects. Set the DAVOS_HOME environment variable to the full "
+                "path of a writable directory; installing packages will fail "
+                "until then.",
+                category=UserWarning
+            )
+            return NO_HOME_DIR
         try:
             # a relative one is meant from where davos was imported, also
             # after the notebook or script changes its working directory
@@ -185,6 +199,9 @@ _LOCK_TRIES = 100
 # the directory in the same moment: `mkdir(exist_ok=True)` finds it, then
 # doesn't (EEXIST); macOS opens no file in a directory being deleted (EINVAL)
 _DELETED_ERRNOS = frozenset({errno.ENOENT, errno.EEXIST, errno.EINVAL})
+# what `flock` fails with on a file system without locks (e.g. Lustre mounted
+# without `flock`: ENOSYS; NFS without a lock service: ENOLCK)
+_NO_LOCKS_ERRNOS = frozenset({errno.ENOSYS, errno.ENOLCK, errno.ENOTSUP, errno.EOPNOTSUPP})
 RUNNING_PYTHON = f'{sys.version_info.major}.{sys.version_info.minor}'
 # removed from the environment of `python -m venv` (which also runs
 # with `-I`): on macOS it changes the interpreter the venv points to
@@ -276,6 +293,32 @@ def _create_name_metadata(metadata_file, name):
             os.unlink(tmp_name)
 
 
+class _LockError(OSError):
+    """A Project directory's lock file can't be opened or locked (no other process holds it)."""
+
+    # the file system has no locks
+    no_locks = False
+    # what is wrong, for the user
+    reason = ''
+
+    @classmethod
+    def from_error(cls, error, lock_path, opened):
+        """For `error`, raised by opening the file, or (`opened`) by locking it."""
+        self = cls(error.errno, error.strerror, str(lock_path))
+        self.no_locks = opened and error.errno in _NO_LOCKS_ERRNOS
+        if self.no_locks:
+            self.reason = (
+                f"the file system of {lock_path.parent} doesn't support file locks, "
+                f"which davos needs ({error.strerror})"
+            )
+        else:
+            self.reason = (
+                f"the lock file {lock_path} can't be {'locked' if opened else 'opened'} "
+                f"({error.strerror})"
+            )
+        return self
+
+
 @contextlib.contextmanager
 def _exclusive_lock(lock_path, wait=True):
     """
@@ -298,11 +341,16 @@ def _exclusive_lock(lock_path, wait=True):
     FileNotFoundError
         If the directory is not there, or was deleted or moved while
         this process waited.
-    OSError
+    _LockError
         If the file can't be opened or locked.
     """
     flags = os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0)
-    fd = os.open(lock_path, flags, 0o644)
+    try:
+        fd = os.open(lock_path, flags, 0o644)
+    except FileNotFoundError:
+        raise
+    except OSError as e:
+        raise _LockError.from_error(e, lock_path, opened=False) from e
     try:
         if os.name == 'nt':
             import msvcrt    # pylint: disable=import-error
@@ -322,7 +370,12 @@ def _exclusive_lock(lock_path, wait=True):
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:
             import fcntl
-            fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise
+            except OSError as e:
+                raise _LockError.from_error(e, lock_path, opened=True) from e
             try:
                 # (raises `FileNotFoundError` if nothing is there)
                 if not os.path.samestat(os.fstat(fd), os.lstat(lock_path)):
@@ -519,7 +572,11 @@ def _parent_site_dirs():
 def _unusable_home_message(path, error):
     """Text of the `ProjectEnvironmentError` for an unusable `DAVOS_HOME`."""
     if DAVOS_CONFIG_DIR == NO_HOME_DIR:
-        reason = "davos could not determine your home directory"
+        davos_home = os.environ.get('DAVOS_HOME')
+        reason = (
+            f"davos could not find the home directory that DAVOS_HOME ({davos_home!r}) starts with"
+            if davos_home else "davos could not determine your home directory"
+        )
     else:
         reason = f"{type(error).__name__}: {error}"
     return (
@@ -914,7 +971,7 @@ class Project(metaclass=ProjectChecker):
                 except OSError as e:
                     if e.errno not in _DELETED_ERRNOS or not tries_left:
                         raise ProjectEnvironmentError(
-                            f"can't open the lock file {lock_path} ({type(e).__name__}: {e})"
+                            self._lock_message("create the environment of", e)
                         ) from e
             # (that process may have deleted the metadata only)
             self._prepare_project_dir()
@@ -1333,8 +1390,7 @@ class Project(metaclass=ProjectChecker):
             # still `config.project`: keep using what is left
             if was_active:
                 self.activate()
-            if isinstance(e, BlockingIOError):
-                raise ProjectEnvironmentError(self._busy_message()) from e
+            self._raise_lock_error(e, 'remove')
             raise
         # still the active Project: a new environment is added to
         # `sys.path` when `ensure_env()` creates it
@@ -1342,11 +1398,42 @@ class Project(metaclass=ProjectChecker):
         if self == config.project:
             self._claim_dir()
 
-    def _busy_message(self):
-        return (
-            f"another process is creating, moving or deleting the environment of "
-            f"Project {self.name!r} ({self.project_dir}). Try again when it is done."
-        )
+    def _raise_lock_error(self, error, action):
+        """
+        Raise `ProjectEnvironmentError` if `error` is from taking the lock to `action` the Project.
+
+        Or from the Project's directory not being there. Any other error
+        is left to the caller.
+        """
+        if isinstance(error, BlockingIOError):
+            message = (
+                f"another process is creating, moving or deleting the environment of "
+                f"Project {self.name!r} ({self.project_dir}). Try again when it is done."
+            )
+        elif isinstance(error, _LockError):
+            message = self._lock_message(action, error)
+        elif isinstance(error, FileNotFoundError) and not self.project_dir.exists():
+            message = (
+                f"can't {action} Project {self.name!r}: its directory "
+                f"{self.project_dir} doesn't exist (any more)."
+            )
+        else:
+            return
+        raise ProjectEnvironmentError(message) from error
+
+    def _lock_message(self, action, error):
+        """Why davos can't `action` (e.g. "remove") the Project: `error`, from taking its lock."""
+        if not isinstance(error, _LockError):
+            return f"can't {action} Project {self.name!r} ({type(error).__name__}: {error})"
+        message = f"can't {action} Project {self.name!r}: {error.reason}."
+        if error.no_locks:
+            if action == 'remove':
+                message += f" Delete {self.project_dir} yourself when nothing uses it."
+            message += (
+                " Set the DAVOS_HOME environment variable to a directory on a file "
+                "system that supports them (e.g., on a local disk)."
+            )
+        return message
 
     def rename(self, new_name):
         """
@@ -1418,20 +1505,21 @@ class Project(metaclass=ProjectChecker):
                 new_project_dir.is_dir() and not _dir_is_unused(new_project_dir)
         ):
             # new project dir exists and is in use
+            try:
+                os.listdir(new_project_dir)
+            except OSError as e:
+                raise DavosProjectError(
+                    f"can't rename Project {self.name!r} to {new_project_name!r}: "
+                    f"{new_project_dir} exists and can't be read ({e.strerror}). Use "
+                    "another name, or move or delete that directory first."
+                ) from e
             raise DavosProjectError(
                f"a Project named {new_project_name!r} already exists and "
                "is non-empty. To use this name for another project, first "
                "`.remove()` the existing project."
             )
         if moving and not respelling:
-            # an unused directory there (at most a name) makes way
-            _remove_dir_if_empty(new_project_dir)
-            if new_project_dir.exists():
-                raise DavosProjectError(
-                    f"another process has just started to use a Project named "
-                    f"{new_project_name!r}. Use another name, or `.remove()` that "
-                    "project first."
-                )
+            self._make_way(new_project_name, new_project_dir)
         was_active = self._active
         # the old paths stop existing once the directory is moved
         self.deactivate()
@@ -1455,8 +1543,7 @@ class Project(metaclass=ProjectChecker):
         except BaseException as e:
             if was_active:
                 self.activate()
-            if isinstance(e, BlockingIOError):
-                raise ProjectEnvironmentError(self._busy_message()) from e
+            self._raise_lock_error(e, 'rename')
             raise
         # reload self with new name and type. Note: don't really *need*
         # to do this if `isinstance(self, new_project_type)`, but this
@@ -1474,6 +1561,40 @@ class Project(metaclass=ProjectChecker):
         self._claim_dir()
         if was_active:
             self.activate()
+
+
+    def _make_way(self, new_name, new_dir):
+        """
+        Delete the unused directory (at most a name) where `rename()` moves the Project, if any.
+
+        Raises
+        ------
+        davos.core.exceptions.DavosProjectError
+            If something stays there; the message says what.
+        """
+        cant = f"can't rename Project {self.name!r} to {new_name!r}: "
+        if new_dir.exists() and not new_dir.is_dir():
+            raise DavosProjectError(
+                f"{cant}there is a file at {new_dir}, where its directory would go. Use "
+                "another name, or move or delete that file first."
+            )
+        try:
+            _delete_project_dir(new_dir, only_unused=True)
+        except (FileNotFoundError, BlockingIOError):
+            # nothing there, or used by another process
+            pass
+        except OSError as e:
+            reason = e.reason if isinstance(e, _LockError) else e.strerror or e
+            raise DavosProjectError(
+                f"{cant}the unused directory {new_dir} is in the way and can't be deleted "
+                f"({reason}). Use another name, or delete that directory first."
+            ) from e
+        if new_dir.exists():
+            raise DavosProjectError(
+                f"another process has just started to use a Project named "
+                f"{new_name!r}. Use another name, or `.remove()` that "
+                "project first."
+            )
 
 
 class AbstractProject(Project):
@@ -2031,7 +2152,13 @@ def _expanded(project_name, found):
     """`project_name` as a path, `$NAME` and `~` expanded unless `found` (see `_FoundPath`)."""
     if found:
         return Path(project_name)
-    return Path(expandvars(project_name)).expanduser()
+    try:
+        return Path(expandvars(project_name)).expanduser()
+    except RuntimeError as e:
+        raise DavosProjectError(
+            f"invalid project name {project_name!r}: davos could not find the home "
+            "directory it starts with. Use the full path."
+        ) from e
 
 
 def _get_project_name_type(project_name):
@@ -2491,9 +2618,9 @@ def prune_projects(yes=False):
                 )
             except (OSError, ProjectEnvironmentError) as e:
                 # go on with the others
+                reason = e.reason if isinstance(e, _LockError) else f"{type(e).__name__}: {e}"
                 warnings.warn(
-                    f"Could not remove {DAVOS_PROJECT_DIR.joinpath(dirname)} "
-                    f"({type(e).__name__}: {e})",
+                    f"Could not remove {DAVOS_PROJECT_DIR.joinpath(dirname)} ({reason})",
                     category=UserWarning
                 )
     elif to_remove:

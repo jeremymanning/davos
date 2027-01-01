@@ -243,8 +243,9 @@ def test_colab_conflict_shows_restart_button_and_note(tmp_path):  # Task 6 revie
             "    print(json.dumps({'elapsed': time.monotonic() - t, 'notes': getattr(e, '__notes__', []), 'msg': str(e)}))"
         )
         stdout, displays = [], []
+        deadline = time.monotonic() + 300
         while True:
-            msg = client.get_iopub_msg(timeout=300)
+            msg = client.get_iopub_msg(timeout=max(deadline - time.monotonic(), 0.01))
             if msg["parent_header"].get("msg_id") != msg_id:
                 continue
             kind, content = msg["msg_type"], msg["content"]

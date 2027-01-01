@@ -32,6 +32,8 @@ __all__ = [
     "installer_env",
     "same_path",
     "same_version",
+    "unwritable_dir",
+    "versions_in",
 ]
 
 PARENT_PTH = "_davos_parent.pth"
@@ -217,6 +219,40 @@ def _own_site_dirs(target: InstallTarget) -> list[str]:
     return list(dict.fromkeys([str(target.site_packages), str(platlib)]))
 
 
+def unwritable_dir(target: InstallTarget) -> Path | None:
+    """
+    A directory an install into `target` writes to, but this process can't (`None` if none).
+
+    Its site-packages directories, the one for console scripts and, in a
+    conda environment, `conda-meta`; for one that doesn't exist, the
+    nearest directory above it that does. The scripts directory counts
+    for every package: pip writes the scripts last, so when that fails
+    it leaves a package behind that looks installed.
+    """
+    if target.kind == "interpreter":
+        scripts = sysconfig.get_path("scripts")
+    else:
+        scripts = str(target.python.parent)
+    meta = [str(target.prefix / "conda-meta")] if target.kind == "conda" else []
+    for needed in (*_own_site_dirs(target), scripts, *meta):
+        path = Path(needed)
+        existing = next((p for p in (path, *path.parents) if p.exists()), path)
+        if not os.access(existing, os.W_OK | os.X_OK):
+            return existing
+    return None
+
+
+def versions_in(paths: Iterable[str]) -> dict[str, str]:
+    """Canonical distribution name -> version found in `paths` (first wins)."""
+    found: dict[str, str] = {}
+    for dist in distributions(path=list(paths)):
+        metadata = dist.metadata  # (read from the file by each access)
+        name = metadata["Name"]
+        if name:
+            found.setdefault(canonicalize_name(name), metadata["Version"])
+    return found
+
+
 def installed_versions(target: InstallTarget, *, own_only: bool = False) -> dict[str, str]:
     """Canonical distribution name -> version visible in `target` (first path entry wins).
 
@@ -230,12 +266,7 @@ def installed_versions(target: InstallTarget, *, own_only: bool = False) -> dict
         paths = [p for p in sys.path if p]
     else:
         paths = [str(p) for p in (target.site_packages, *_parent_paths(target.site_packages))]
-    found: dict[str, str] = {}
-    for dist in distributions(path=paths):
-        name = dist.metadata["Name"]
-        if name:
-            found.setdefault(canonicalize_name(name), dist.version)
-    return found
+    return versions_in(paths)
 
 
 class Installer(ABC):

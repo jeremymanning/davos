@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import zipapp
 from importlib import metadata
 from pathlib import Path
@@ -805,3 +806,83 @@ def test_uv_dependency_needing_another_imported_version_fails_with_the_resolvers
     assert ("NOTES ['davos asked uv to keep packaging==24.0: already imported, at that version, from the "
             "environment running this code (which uv does not see).']") in r.stdout
     assert "davos-needs-new-packaging" not in r.stdout.strip().splitlines()[-1]
+
+
+# ----------------------------------------------------------------------
+# Final review 20 (M3): each site-packages directory is read once per step
+# ----------------------------------------------------------------------
+_COUNT_READS = """
+import collections, os, sys
+import davos, pytest, tqdm, jupyter_client, nbformat, tornado, zmq, traitlets, packaging
+from davos.core import engine
+from davos.core.installers.base import InstallPlan, PlannedChange
+from davos.core.onion import Onion
+target = davos.project.ensure_env()
+reads, on = collections.Counter(), False
+def hook(event, args):
+    if on and event == 'open' and isinstance(args[0], str) and '-info' in args[0]:
+        reads[args[0]] += 1
+sys.addaudithook(hook)
+def counted(call):
+    global on
+    reads.clear()
+    on = True
+    try:
+        value = call()
+    finally:
+        on = False
+    metadata = {f: n for f, n in reads.items() if f.endswith(('METADATA', 'PKG-INFO'))}
+    others = {os.path.dirname(f) for f in reads if not f.endswith(('METADATA', 'PKG-INFO'))}
+    return value, max(metadata.values()), len(metadata), len(others)
+pins, *count = counted(lambda: engine._imported_parent_pins(target, Onion.parse('uv: no-such-dist')))
+print('PINS', len(pins) >= 8, *count)
+plan = InstallPlan(tuple(PlannedChange(name, None, '9999') for name in pins))
+conflicts, *count = counted(lambda: engine.find_conflicts(plan))
+print('CONFLICTS', [(c.name, c.old_version) for c in conflicts] == list(pins.items()), *count)
+_, *count = counted(lambda: davos.smuggle('tqdm', 'pip: tqdm'))
+print('NOTHING', True, *count)
+"""
+
+
+def test_each_site_packages_directory_is_read_once(run_script):
+    """Counted with the interpreter's own audit events: the METADATA of each distribution is opened a fixed number of
+    times, however many distributions are imported; a smuggle that installs nothing reads only its own one's files."""
+    r = run_script(_COUNT_READS)
+    assert r.returncode == 0, r.stderr
+    found = {line.split()[0]: line.split()[1:] for line in r.stdout.splitlines() if line.split()[0].isupper()}
+    # (`packages_distributions()` opens it once per module; once per imported distribution would be over 60)
+    for step, most in (("PINS", 9), ("CONFLICTS", 8), ("NOTHING", 2)):
+        right, times, dists, _ = found[step]
+        assert right == "True" and int(dists) > 20 and int(times) <= most, r.stdout
+    assert int(found["NOTHING"][3]) == 1, r.stdout
+
+
+def test_modules_of_one_distribution_are_those_of_all():
+    """`_modules_of()` (one distribution's files) finds what `importlib.metadata.packages_distributions()` does."""
+    from davos.core import engine
+
+    by_dist = engine._modules_by_dist()
+    assert len(by_dist) > 20
+    for name, modules in by_dist.items():
+        # (Python 3.11's finds no extension modules at the top level)
+        found = engine._modules_of(name)[name]
+        assert found == modules or (sys.version_info < (3, 12) and found > modules), name
+    assert engine._modules_of("davos-no-such-dist") == by_dist
+
+
+def test_what_was_just_installed_is_seen(run_script):
+    """No answer is kept between smuggles: the installed and the loaded version are right after each install."""
+    r = run_script(
+        "import davos\nfrom davos.core import engine\n"
+        "from davos.core.exceptions import ImportedPackageConflictError\n"
+        "def seen():\n    return engine.installed_view().get('termcolor'), engine.loaded_version('termcolor')\n"
+        "print(seen())\n"
+        "davos.smuggle('termcolor', 'pip: termcolor==2.3.0')\nprint(seen())\n"
+        "try:\n    davos.smuggle('termcolor', 'pip: termcolor==2.4.0')\n"
+        "except ImportedPackageConflictError as e:\n    print([(c.old_version, c.new_version) for c in e.conflicts])\n"
+        "from davos.core.installers import get_installer\n"
+        "get_installer('pip').install(['termcolor==2.4.0'], davos.project.ensure_env(), (), live=False)\nprint(seen())\n",
+    )
+    assert r.returncode == 0, r.stderr
+    lines = [line for line in r.stdout.splitlines() if line[0] in "(["]
+    assert lines == ["(None, None)", "('2.3.0', '2.3.0')", "[('2.3.0', '2.4.0')]", "('2.4.0', '2.4.0')"], r.stdout

@@ -128,7 +128,7 @@ _records_cache: dict[str, tuple[int, tuple[tuple[str, str, frozenset[str]], ...]
 
 def find_conda(flavor: Literal["conda", "mamba"]) -> Path | None:
     """`$CONDA_EXE` / `$MAMBA_EXE` if it is a file, else the tool on `PATH`."""
-    from_env = os.environ.get(f"{flavor.upper()}_EXE")
+    from_env = os.path.expanduser(os.environ.get(f"{flavor.upper()}_EXE", ""))
     if from_env and Path(from_env).is_file():
         return Path(from_env)
     found = shutil.which(flavor)

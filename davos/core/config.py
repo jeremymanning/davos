@@ -368,6 +368,9 @@ class DavosConfig(metaclass=SingletonConfig):
     def pip_executable(self, exe_path):
         try:
             exe_path = Path(expandvars(exe_path)).expanduser().resolve(strict=True)
+        except RuntimeError as e:
+            # (`~user` of no user; or, before Python 3.13, a loop of links)
+            raise DavosConfigError('pip_executable', f"can't find '{exe_path}' ({e})") from e
         except FileNotFoundError as e:
             raise DavosConfigError(
                 'pip_executable',  f"No such file or directory: '{exe_path}'"

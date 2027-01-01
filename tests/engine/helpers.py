@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -397,6 +398,37 @@ def _serve_stdin(manager: Any, client: Any, prompts: list[str], pending: list[st
         manager.interrupt_kernel()
     else:
         client.input(answer)
+
+
+def read_line(proc: subprocess.Popen[str], timeout: float = 60) -> str:
+    """The next line `proc` prints; after `timeout` seconds `proc` is killed (and the line is then usually empty)."""
+    assert proc.stdout is not None
+    timer = threading.Timer(timeout, proc.kill)
+    timer.start()
+    try:
+        return proc.stdout.readline()
+    finally:
+        timer.cancel()
+
+
+def wait_for_file(path: Path, proc: subprocess.Popen[str], timeout: float = 60) -> None:
+    """Wait until `path` exists, which `proc` (or a process it started) creates.
+
+    If `proc` ends first or `timeout` seconds pass, `proc` is killed and
+    `AssertionError` raised with what it printed: as far as that can be read
+    within 10 s, since a process it started may live on and hold its output open.
+    """
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        if proc.poll() is not None or time.monotonic() > deadline:
+            why = f"did not create {path} within {timeout} s" if proc.poll() is None else f"ended ({proc.returncode})"
+            proc.kill()
+            try:
+                output: object = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired as e:
+                output = (e.stdout, e.stderr)
+            raise AssertionError(f"the process {why}: {output!r}")
+        time.sleep(0.02)
 
 
 def ipython_script(cell: str, epilogue: str = "") -> str:

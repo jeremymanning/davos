@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from engine.helpers import make_notebook, run_in_kernel
+from engine.helpers import make_notebook, read_line, run_in_kernel
 
 from .hosted import (
     RESULTS_PREFIX, TERMINATE_GRACE, ResultsLineError, judge, notebook_script, parse_results, report, stop_process,
@@ -237,8 +237,7 @@ def test_stop_process_ends_a_running_process_promptly(ignores_sigterm):
         code += "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
     code += "print('ready', flush=True)\ntime.sleep(600)\n"
     with subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True) as proc:
-        assert proc.stdout is not None
-        assert proc.stdout.readline() == "ready\n"
+        assert read_line(proc) == "ready\n"
         start = time.monotonic()
         stop_process(proc)
         elapsed = time.monotonic() - start

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import errno
 import hashlib
 import json
 import os
@@ -25,7 +26,9 @@ from davos.core.exceptions import DavosProjectError, ProjectEnvironmentError
 from davos.core.installers import get_installer
 from davos.core.project import METADATA_FILENAME, _filepath_to_safename, _safename_to_filepath, project_dirname
 
-from .helpers import IDE_ENV_VARS, REPO, make_notebook, run_in_kernel, run_with_pty
+from .helpers import (
+    IDE_ENV_VARS, REPO, make_notebook, read_line, run_in_kernel, run_with_pty, wait_for_file,
+)
 
 
 def _conda_tool_present() -> bool:
@@ -1279,13 +1282,6 @@ def _uv_wrapper(folder: Path, uv_exe: Path, venv_lines: str) -> str:
     return f"{folder}{os.pathsep}{os.environ.get('PATH', '')}"
 
 
-def _wait_for_file(path: Path, proc: subprocess.Popen) -> None:
-    deadline = time.monotonic() + 60
-    while not path.exists():
-        assert proc.poll() is None and time.monotonic() < deadline, proc.communicate()
-        time.sleep(0.02)
-
-
 def test_failed_creation_leaves_no_used_folder(uv_exe, plain_venv, run_script, tmp_path):  # F4
     """After `uv venv` really failed, the Project's folder holds its lock file and name only: it doesn't block
     `rename()`, `prune_projects()` removes it, and so does the end of the session."""
@@ -1323,7 +1319,7 @@ def test_interrupted_creation_leaves_nothing(uv_exe, plain_venv, tmp_path):  # F
         # (a test run in the background of a shell ignores Ctrl-C, and its children inherit that)
         preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
     )
-    _wait_for_file(made, proc)
+    wait_for_file(made, proc)
     assert (tmp_path / "home" / "projects" / "interrupted" / "env" / "pyvenv.cfg").is_file()
     os.killpg(proc.pid, signal.SIGINT)
     out, err = proc.communicate(timeout=60)
@@ -1345,7 +1341,7 @@ def test_folder_another_process_is_creating_is_never_deleted_or_moved(uv_exe, pl
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
-        _wait_for_file(started, creator)
+        wait_for_file(started, creator)
         folder = home / "projects" / project_dirname(str(nb))
         inside = sorted(os.listdir(folder))
         r = run_script(
@@ -1406,7 +1402,7 @@ def test_no_race_between_cleanup_and_creation_loses_a_folder(tmp_path):  # F4
     deleters = [start(deleter) for _ in range(2)]
     try:
         for proc in deleters:
-            assert proc.stdout.readline() == "ready\n", proc.stderr.read()
+            assert read_line(proc) == "ready\n", (proc.kill(), proc.communicate(timeout=10))
         creators = [start(creator) for _ in range(2)]
         for proc in creators:
             out, err = proc.communicate(timeout=1200)
@@ -1500,3 +1496,152 @@ def test_relative_davos_home_is_meant_from_the_first_directory(tmp_path):
     env_dir, found = r.stdout.split()
     assert Path(env_dir).resolve() == (tmp_path / "rel" / "projects" / "p" / "env").resolve() and found == "True"
     assert os.listdir(tmp_path / "sub") == []
+
+
+# ----------------------------------------------------------------------
+# Final review 20: what rename() says is in the way (M1), lock errors (M2),
+# `~` in DAVOS_HOME and other paths (M4), test helpers' deadlines (M5)
+# ----------------------------------------------------------------------
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permissions, not root")
+def test_rename_says_what_is_in_the_way(run_script, tmp_path):  # M1
+    """A file, an unused folder that can't be deleted and one that can't be read: no other process is blamed."""
+    projects = tmp_path / "davos-home" / "projects"
+    r = run_script(
+        "import os, davos\nfrom davos.core.exceptions import DavosProjectError\n"
+        "p = davos.Project('g2')\nd = davos.DAVOS_PROJECT_DIR\n"
+        "(d / 'afile').write_text('mine')\n(d / 'unused').mkdir()\n(d / 'secret').mkdir()\n(d / 'free').mkdir()\n"
+        "os.chmod(d / 'unused', 0o555)\nos.chmod(d / 'secret', 0)\n"
+        "for new in ('afile', 'unused', 'secret'):\n"
+        "    try:\n        p.rename(new)\n    except DavosProjectError as e:\n        print(type(e).__name__, e)\n"
+        "print(p.name, p.project_dir.is_dir(), (d / 'afile').read_text())\n"
+        "os.chmod(d / 'unused', 0o755)\nos.chmod(d / 'secret', 0o755)\n"
+        "p.rename('free')\nprint(p.name, p.project_dir.is_dir())\n"
+    )
+    assert r.returncode == 0, r.stderr
+    start = "DavosProjectError can't rename Project 'g2' to "
+    assert r.stdout.splitlines() == [
+        f"{start}'afile': there is a file at {projects / 'afile'}, where its directory would go. Use another name, or "
+        "move or delete that file first.",
+        f"{start}'unused': the unused directory {projects / 'unused'} is in the way and can't be deleted (the lock file "
+        f"{projects / 'unused' / '.davos-project.lock'} can't be opened (Permission denied)). Use another name, or "
+        "delete that directory first.",
+        f"{start}'secret': {projects / 'secret'} exists and can't be read (Permission denied). Use another name, or move "
+        "or delete that directory first.",
+        "g2 True mine", "free True",
+    ], r.stdout
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows opens no lock file to rename, and has no O_NOFOLLOW")
+def test_lock_errors_name_the_project(run_script, tmp_path):  # M2
+    """A lock file that can't be opened (a link) and a Project directory that is gone: `ProjectEnvironmentError`."""
+    projects = tmp_path / "davos-home" / "projects"
+    r = run_script(
+        "import davos\nfrom davos.core.exceptions import ProjectEnvironmentError\n"
+        "p, gone = davos.Project('p'), davos.Project('gone')\n"
+        "(p.project_dir / '.davos-project.lock').symlink_to('elsewhere')\n"
+        "gone.remove(yes=True)\n"
+        "for call in (p.ensure_env, lambda: p.rename('q'), lambda: gone.remove(yes=True), lambda: gone.rename('q')):\n"
+        "    try:\n        call()\n    except ProjectEnvironmentError as e:\n        print(e)\n"
+        "print(p.name, gone.name)\n"
+    )
+    assert r.returncode == 0, r.stderr
+    link = f"the lock file {projects / 'p' / '.davos-project.lock'} can't be opened ({os.strerror(errno.ELOOP)})."
+    missing = f"its directory {projects / 'gone'} doesn't exist (any more)."
+    assert r.stdout.splitlines() == [
+        f"can't create the environment of Project 'p': {link}", f"can't rename Project 'p': {link}",
+        f"can't remove Project 'gone': {missing}", f"can't rename Project 'gone': {missing}", "p gone",
+    ], r.stdout
+
+
+NO_LOCKS_ADVICE = ("Set the DAVOS_HOME environment variable to a directory on a file system that supports them (e.g., "
+                   "on a local disk).")
+
+
+def test_file_system_without_locks_says_so(tmp_path):  # M2
+    """`flock` really fails with ENOTSUP for a named pipe on macOS: creating and renaming say that the file system has
+    no locks, and name DAVOS_HOME. Elsewhere, where `flock` takes one, the message is made from the system's errors."""
+    from davos.core.project import Project, _LockError
+
+    project = Project(f"no-locks-{uuid4().hex}")
+    lock = project.project_dir / ".davos-project.lock"
+    reason = f"the file system of {project.project_dir} doesn't support file locks, which davos needs"
+    try:
+        for code in (errno.ENOSYS, errno.ENOLCK):
+            error = _LockError.from_error(OSError(code, os.strerror(code)), lock, opened=True)
+            assert project._lock_message("rename", error) == (
+                f"can't rename Project {project.name!r}: {reason} ({os.strerror(code)}). {NO_LOCKS_ADVICE}")
+            assert project._lock_message("remove", error) == (
+                f"can't remove Project {project.name!r}: {reason} ({os.strerror(code)}). Delete {project.project_dir} "
+                f"yourself when nothing uses it. {NO_LOCKS_ADVICE}")
+        other = _LockError.from_error(OSError(errno.EIO, os.strerror(errno.EIO)), lock, opened=True)
+        assert project._lock_message("rename", other) == (
+            f"can't rename Project {project.name!r}: the lock file {lock} can't be locked ({os.strerror(errno.EIO)}).")
+        if sys.platform == "darwin":
+            os.mkfifo(lock)
+            for call in (project.ensure_env, lambda: project.rename(f"{project.name}-new")):
+                with pytest.raises(ProjectEnvironmentError) as exc:
+                    call()
+                assert f"{reason} ({os.strerror(errno.ENOTSUP)}). {NO_LOCKS_ADVICE}" in str(exc.value)
+    finally:
+        project.remove(yes=True)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="`~user` and HOME are POSIX-only (Windows support is a later milestone)")
+@pytest.mark.parametrize("value, expected", [("~/alt", "home/alt"), ("~", "home"), ("./~/alt", "cwd/~/alt")])
+def test_tilde_in_davos_home(tmp_path, value, expected):  # M4
+    """A `~` no shell expanded (a kernel spec's `env`, `os.environ`) is the home directory, not a folder named `~`."""
+    (tmp_path / "home").mkdir()
+    (tmp_path / "cwd").mkdir()
+    r = subprocess.run([sys.executable, "-c", "import davos\nprint(davos.DAVOS_CONFIG_DIR)"], cwd=tmp_path / "cwd",
+                       capture_output=True, text=True, timeout=120,
+                       env={**os.environ, "HOME": str(tmp_path / "home"), "DAVOS_HOME": value})
+    assert r.returncode == 0 and "Warning" not in r.stderr, r.stderr
+    assert Path(r.stdout.strip()).resolve() == (tmp_path / expected).resolve()
+    assert (tmp_path / expected / "projects").is_dir()
+    assert os.listdir(tmp_path / "cwd") == (["~"] if value.startswith("./") else [])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="`~user` is POSIX-only (Windows support is a later milestone)")
+def test_tilde_user_in_paths(tmp_path):  # M4
+    """`~user` is that user's home; a user who doesn't exist is a warning (DAVOS_HOME) or davos's own error."""
+    import pwd
+
+    user = pwd.getpwuid(os.getuid())
+    code = ("import os, davos\nfrom davos.core import project\n"
+            "os.environ['DAVOS_HOME'] = '~' + os.environ['TEST_USER'] + '/alt'\nprint(project._davos_config_dir())\n")
+    env = {**os.environ, "HOME": str(tmp_path), "DAVOS_HOME": str(tmp_path / "h"), "TEST_USER": user.pw_name}
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, env=env)
+    assert r.stdout.strip() == f"{user.pw_dir}/alt", r.stderr
+    code = ("import davos\nfrom davos.core.exceptions import DavosConfigError, DavosProjectError\n"
+            "for call in (lambda: davos.project.ensure_env(), lambda: davos.Project('~no-such-user/nb.ipynb'),\n"
+            "             lambda: setattr(davos.config, 'pip_executable', '~no-such-user/pip')):\n"
+            "    try:\n        call()\n    except (DavosConfigError, DavosProjectError) as e:\n"
+            "        print(type(e).__name__, e)\n")
+    r = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True, timeout=120,
+                       env={**env, "DAVOS_HOME": "~no-such-user/alt"})
+    assert r.returncode == 0, r.stderr
+    why = "davos could not find the home directory that DAVOS_HOME ('~no-such-user/alt') starts with"
+    assert f"UserWarning: {why}, so it has no place to keep its projects." in r.stderr, r.stderr
+    unusable, bad_name, bad_pip = r.stdout.splitlines()
+    assert unusable.startswith("ProjectEnvironmentError davos can't use ") and f"({why}). Set the" in unusable
+    assert bad_name == ("DavosProjectError invalid project name '~no-such-user/nb.ipynb': davos could not find the home "
+                        "directory it starts with. Use the full path.")
+    assert bad_pip.startswith("DavosConfigError 'davos.config.pip_executable': can't find '~no-such-user/pip' ("), bad_pip
+    assert os.listdir(tmp_path) == ["h"]  # (the first run's)
+
+
+def test_waiting_helpers_have_a_deadline(tmp_path):  # M5
+    """A process that never creates the file or prints the line, and whose child holds its output open and outlives it."""
+    code = ("import subprocess, sys, time\nprint('started', flush=True)\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(25)'])\ntime.sleep(600)")
+    start = time.monotonic()
+    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert read_line(proc) == "started\n"
+    with pytest.raises(AssertionError, match="did not create .*never within 0.5 s"):
+        wait_for_file(tmp_path / "never", proc, timeout=0.5)
+    assert proc.poll() is not None and time.monotonic() - start < 22
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"], stdout=subprocess.PIPE, text=True)
+    assert read_line(proc, timeout=0.5) == "" and proc.wait(timeout=10) != 0
+    proc = subprocess.Popen([sys.executable, "-c", "print('bye')"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    with pytest.raises(AssertionError, match=r"ended \(0\): \('bye\\n', ''\)"):
+        wait_for_file(tmp_path / "never", proc)

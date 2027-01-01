@@ -208,7 +208,13 @@ class TheNightIsDarkAndFullOfErrors(SmugglerError):
 
 
 class UnsafeTargetError(SmugglerError):
-    """An install target davos refuses to touch (e.g. a conda base environment)."""
+    """
+    An install target davos refuses to touch, or can't write to.
+
+    E.g. a conda base environment, a site-packages directory the user has
+    no permission to write to, or a package in the per-user site. Also
+    raised if an installer reports success but the package is not there.
+    """
 
 
 class OutsideProjectError(SmugglerError):

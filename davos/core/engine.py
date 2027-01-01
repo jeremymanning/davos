@@ -14,6 +14,7 @@ from __future__ import annotations
 import functools
 import importlib.metadata
 import importlib.util
+import inspect
 import json
 import re
 import site
@@ -49,6 +50,8 @@ from davos.core.installers.base import (
     PlannedChange,
     installed_versions,
     same_version,
+    unwritable_dir,
+    versions_in,
 )
 from davos.core.installers.conda import conda_parent_pins, record_python_dists
 from davos.core.installers.specs import conda_to_pep440
@@ -116,14 +119,13 @@ def current_target(*, create: bool) -> InstallTarget | None:
         return None
 
 
-def _versions_in(paths: Iterable[str]) -> dict[str, str]:
-    """Canonical distribution name -> version found in `paths` (first wins)."""
-    found: dict[str, str] = {}
-    for dist in distributions(path=list(paths)):
-        name = dist.metadata["Name"]
-        if name:
-            found.setdefault(canonicalize_name(name), dist.version)
-    return found
+def _version_in(path: str, canonical: str) -> str | None:
+    """`versions_in([path]).get(canonical)`, reading only that distribution if possible."""
+    for dist in distributions(name=canonical, path=[path]):
+        metadata = dist.metadata
+        if canonicalize_name(metadata["Name"] or "") == canonical:
+            return metadata["Version"]
+    return versions_in([path]).get(canonical)
 
 
 def installed_view() -> dict[str, str]:
@@ -141,7 +143,7 @@ def installed_view() -> dict[str, str]:
     dirs = list(site.getsitepackages())
     if site.ENABLE_USER_SITE:
         dirs.append(site.getusersitepackages())
-    return _versions_in(dirs)
+    return versions_in(dirs)
 
 
 # ----------------------------------------------------------------------
@@ -159,7 +161,28 @@ def _modules_by_dist() -> dict[str, set[str]]:
 def dist_modules(dist: str) -> tuple[str, ...]:
     """The top-level import names of distribution `dist`."""
     canonical = canonicalize_name(dist)
-    return _dist_modules(canonical, _modules_by_dist())
+    return _dist_modules(canonical, _modules_of(canonical))
+
+
+def _modules_of(canonical: str) -> dict[str, set[str]]:
+    """
+    `_modules_by_dist()`, but complete only for distribution `canonical`.
+
+    Only that distribution's files are read, not those of every one on
+    `sys.path` (a second or more in a large environment), unless it
+    can't be found by its directory's name.
+    """
+    names: set[str] = set()
+    found = False
+    for dist in distributions(name=canonical):
+        found = True
+        # as `packages_distributions()` does it
+        declared = (dist.read_text("top_level.txt") or "").split()
+        names.update(declared or (
+            file.parts[0] if len(file.parts) > 1 else inspect.getmodulename(str(file)) or str(file)
+            for file in dist.files or ()
+        ))
+    return {canonical: {name for name in names if "." not in name}} if found else _modules_by_dist()
 
 
 def _dist_modules(canonical: str, by_dist: dict[str, set[str]]) -> tuple[str, ...]:
@@ -183,16 +206,31 @@ def _import_roots(module: ModuleType) -> tuple[bool, tuple[Path, ...]]:
     return True, tuple(Path(entry).parent for entry in locations)
 
 
-def _loaded_version(canonical: str, by_dist: dict[str, set[str]]) -> tuple[bool, str | None]:
-    """(whether a module of `canonical` is imported, the version it was loaded at)."""
+def _loaded_version(
+    canonical: str, by_dist: dict[str, set[str]], by_root: dict[str, dict[str, str]] | None = None
+) -> tuple[bool, str | None]:
+    """
+    (whether a module of `canonical` is imported, the version it was loaded at).
+
+    `by_root` holds what is installed in each directory read so far
+    (`versions_in()`), and gets the ones read here: a caller asking about
+    many distributions passes the same dict, so each directory is read
+    once. It must not be kept until after an install. Without it, only
+    `canonical` is looked up.
+    """
     imported = False
     for name in _dist_modules(canonical, by_dist):
         module = sys.modules.get(name)
         if module is None:
             continue
         namespace, roots = _import_roots(module)
-        for root in roots:
-            version = _versions_in([str(root)]).get(canonical)
+        for root in map(str, roots):
+            if by_root is None:
+                version = _version_in(root, canonical)
+            else:
+                if root not in by_root:
+                    by_root[root] = versions_in([root])
+                version = by_root[root].get(canonical)
             if version is not None:
                 return True, version
         # a namespace package (e.g. `google`) is shared by many
@@ -213,7 +251,8 @@ def imported_at_startup(dist: str) -> bool:
     code that ran before): restarting the interpreter imports it again,
     so a restart can't resolve a conflict with it.
     """
-    return _imported_at_startup(canonicalize_name(dist), _modules_by_dist())
+    canonical = canonicalize_name(dist)
+    return _imported_at_startup(canonical, _modules_of(canonical))
 
 
 def loaded_version(dist: str) -> str | None:
@@ -222,7 +261,8 @@ def loaded_version(dist: str) -> str | None:
     `sys.path` directory its top-level module was loaded from (`None` if
     no module of `dist` is imported, or its version can't be found).
     """
-    return _loaded_version(canonicalize_name(dist), _modules_by_dist())[1]
+    canonical = canonicalize_name(dist)
+    return _loaded_version(canonical, _modules_of(canonical))[1]
 
 
 def find_conflicts(plan: InstallPlan) -> tuple[PlannedChange, ...]:
@@ -236,9 +276,10 @@ def find_conflicts(plan: InstallPlan) -> tuple[PlannedChange, ...]:
     be shown to leave the imported package unchanged).
     """
     by_dist = _modules_by_dist()
+    by_root: dict[str, dict[str, str]] = {}
     conflicts = []
     for change in plan.changes:
-        imported, loaded = _loaded_version(change.name, by_dist)
+        imported, loaded = _loaded_version(change.name, by_dist, by_root)
         if imported and (
             loaded is None
             or change.new_version is None
@@ -653,11 +694,12 @@ def _imported_parent_pins(target: InstallTarget, onion: Onion) -> dict[str, str]
     if req is not None:
         requested.add(canonicalize_name(req.name))
     by_dist = _modules_by_dist()
+    by_root: dict[str, dict[str, str]] = {}
     pins = {}
     for dist in installed_versions(target):
         if dist in own or dist in requested:
             continue
-        loaded = _loaded_version(dist, by_dist)[1]
+        loaded = _loaded_version(dist, by_dist, by_root)[1]
         if loaded is None:
             continue
         try:
@@ -696,6 +738,60 @@ def _where(target: InstallTarget) -> str:
     return f"Project {project.name!r} ({target.prefix})"
 
 
+def _check_writable(target: InstallTarget) -> None:
+    """
+    Raise `UnsafeTargetError` if this process can't write where an install into `target` goes.
+
+    Said before the installer runs: it would fail halfway, with advice
+    that is wrong here (pip: "Consider using the `--user` option").
+    """
+    from davos import config
+
+    unwritable = unwritable_dir(target)
+    if unwritable is None:
+        return
+    if config.project is None:
+        advice = _USE_A_PROJECT
+    else:
+        advice = "Make that directory writable, or use another Project (davos.project = <name>)."
+    raise UnsafeTargetError(
+        f"davos can't install into {_where(target)}: you don't have permission to write to "
+        f"{unwritable}. Nothing was installed. {advice}"
+    )
+
+
+_USE_A_PROJECT = (
+    "Use a Project instead, which davos keeps in a directory of your own: run "
+    "davos.use_default_project() and smuggle again."
+)
+
+
+def _check_user_site(plan: InstallPlan, target: InstallTarget) -> None:
+    """
+    Raise `UnsafeTargetError` if `plan` changes a package that is in the per-user site.
+
+    Only with Projects off, and not in a virtual environment: there, pip
+    uninstalls such a package from the per-user site when it installs
+    another version into site-packages, and after an install with uv,
+    conda or mamba the per-user one is still imported (it comes first on
+    `sys.path`).
+    """
+    from davos import config
+
+    if config.project is not None or sys.prefix != sys.base_prefix or not site.ENABLE_USER_SITE:
+        return
+    user_site = site.getusersitepackages()
+    there = versions_in([user_site])
+    listed = ", ".join(f"{c.name} {there[c.name]}" for c in plan.changes if c.name in there)
+    if listed:
+        raise UnsafeTargetError(
+            f"davos can't install into {_where(target)}: that would change {listed} in your "
+            f"per-user site-packages directory ({user_site}), or have no effect because packages "
+            "there are imported first. davos never changes that directory. Nothing was "
+            f"installed. {_USE_A_PROJECT}"
+        )
+
+
 def _install(request: SmuggleRequest) -> InstallPlan | None:
     """Steps 4-7: consent, plan, conflict check, confirmation, install. The plan installed."""
     # the core module is looked up at call time, so tests (and front-ends)
@@ -714,17 +810,24 @@ def _install(request: SmuggleRequest) -> InstallPlan | None:
     if pins is not None and installer.name in _CONDA_INSTALLERS:
         # conda pins only what the parent's conda records installed, by conda name
         pins = conda_parent_pins(pins, Path(sys.prefix), requirements)
+    if onion.is_editable and installer.name == "pip":
+        # pip checks an editable VCS requirement out into the environment
+        # in the dry run already (and always reinstalls it)
+        _check_writable(target)
     try:
         plan = installer.dry_run(requirements, target, args, pins=pins)
     except InstallerError as e:
         _note_pins(e, installer, pins)
         raise
+    if plan.is_noop:
+        return None
+    _check_writable(target)
     checked = _with_python_names(plan, target) if installer.name in _CONDA_INSTALLERS else plan
+    # (before the conflicts: a restart, their advice, would only lead here)
+    _check_user_site(checked, target)
     conflicts = find_conflicts(checked)
     if conflicts:
         raise _conflict_error(request.name, conflicts)
-    if plan.is_noop:
-        return None
     if config.confirm_install:
         prompt = f"davos will install into {_where(target)}:\n{plan.describe()}\nProceed?"
         if not core.prompt_input(prompt, default="y"):
@@ -772,6 +875,10 @@ def smuggle(name: str, onion: str | None = None, *, top_level: bool = False) -> 
         allowed.
     davos.core.exceptions.ProjectEnvironmentError
         If the Project's environment can't be created or used.
+    davos.core.exceptions.UnsafeTargetError
+        If installing would write where davos must not or can't (e.g. with
+        Projects off, a site-packages directory that isn't writable, or a
+        package in the per-user site). Nothing is installed then.
     """
     from davos import config
 

@@ -21,6 +21,8 @@ __all__ = [
     'installer_env',
     'same_path',
     'same_version',
+    'unwritable_dir',
+    'versions_in',
 ]
 
 PARENT_PTH: Final[str]
@@ -62,6 +64,10 @@ class InstallPlan:
 
 def _parent_paths(site_packages: Path) -> list[Path]: ...
 def _own_site_dirs(target: InstallTarget) -> list[str]: ...
+def unwritable_dir(target: InstallTarget) -> Path | None: ...
+
+def versions_in(paths: Iterable[str]) -> dict[str, str]: ...
+
 def installed_versions(target: InstallTarget, *, own_only: bool = ...) -> dict[str, str]: ...
 
 class Installer(ABC):

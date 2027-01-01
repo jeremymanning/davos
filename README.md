@@ -174,7 +174,11 @@ the answer is "no" and `davos` raises an error instead of installing. To give
 permission ahead of time, set `davos.config.allow_outside_project = True` or set
 the environment variable `DAVOS_ALLOW_OUTSIDE_PROJECT` to `1`, `true`, or `yes`
 (case-insensitive). Installing into the runtime environment can lead to
-unintended consequences for other code that shares it. That said, `davos` also
+unintended consequences for other code that shares it. `davos` never installs
+packages into your per-user `site-packages` directory (where `pip install --user`
+puts them) and never changes the ones there: if you don't have permission to
+write to the runtime environment, or installing would change a package in that
+directory, `davos` raises an error and installs nothing. That said, `davos` also
 works great when used inside of (standard) virtual environments, containers,
 and virtual machines.
 
@@ -485,7 +489,7 @@ Onion comments are also useful when smuggling a package whose _distribution name
 used when installing it) is different from its _top-level module name_ (i.e., the name used when importing it). Take for
 example:
 ```python
-from sklearn.decomposition smuggle pca    # pip: scikit-learn
+from sklearn.decomposition smuggle PCA    # pip: scikit-learn
 ```
 The onion comment here (`# pip: scikit-learn`) tells `davos` that if "`sklearn`" does not exist
 locally, the "`scikit-learn`" package should be installed.
@@ -601,9 +605,9 @@ would change before installing anything.
   ```
 - Onion comments are generally whitespace-insensitive, but installer arguments must be separated by at least one space:
   ```python
-  from umap smuggle UMAP    # pip: umap-learn --user -v --no-clean     # valid
-  from umap smuggle UMAP#pip:umap-learn --user     -v    --no-clean    # also valid
-  from umap smuggle UMAP    # pip: umap-learn --user-v--no-clean       # raises OnionArgumentError
+  from umap smuggle UMAP    # pip: umap-learn --pre -v --no-clean      # valid
+  from umap smuggle UMAP#pip:umap-learn --pre     -v    --no-clean     # also valid
+  from umap smuggle UMAP    # pip: umap-learn --pre-v--no-clean        # raises OnionArgumentError
   ```
 - Onion comments have no effect on standard library modules:
   ```python
@@ -612,7 +616,7 @@ would change before installing anything.
 - When smuggling multiple packages with a _single_ `smuggle` statement, an onion comment may be used to refer to the
   **first** package listed:
   ```python
-  smuggle nilearn, nibabel, nltools    # pip: nilearn==0.7.1
+  smuggle nilearn, nibabel, seaborn    # pip: nilearn==0.12.1
   ```
 - If multiple _separate_ `smuggle` statements are placed on a single line, an onion comment may be used to refer to the
   **last** statement:
@@ -621,7 +625,7 @@ would change before installing anything.
   ```
 - For multiline `smuggle` statements, an onion comment may be placed on the first line:
   ```python
-  from scipy.interpolate smuggle (    # pip: scipy==1.6.3
+  from scipy.interpolate smuggle (    # pip: scipy==1.16.3
       interp1d,
       interpn as interp_ndgrid,
       LinearNDInterpolator,
@@ -633,25 +637,25 @@ would change before installing anything.
   from scipy.interpolate smuggle (interp1d,                  # this comment has no effect
                                   interpn as interp_ndgrid,
                                   LinearNDInterpolator,
-                                  NearestNDInterpolator)     # pip: scipy==1.6.3
+                                  NearestNDInterpolator)     # pip: scipy==1.16.3
   ```
-  ... though the first line takes priority:
+  ... or on any line in between:
   ```python
-  from scipy.interpolate smuggle (    # pip: scipy==1.6.3    # <-- this version is installed
+  from scipy.interpolate smuggle (
+      interp1d,                       # unrelated comment    # <-- ignored
+      interpn as interp_ndgrid,       # pip: scipy==1.16.3   # <-- this version is installed
+      LinearNDInterpolator,
+      NearestNDInterpolator
+  )
+  ```
+  ... but a statement can have only one:
+  ```python
+  from scipy.interpolate smuggle (    # pip: scipy==1.16.3
       interp1d,
       interpn as interp_ndgrid,
       LinearNDInterpolator,
       NearestNDInterpolator,
-  )    # pip: scipy==1.6.2                                   # <-- this comment is ignored
-  ```
-  ... and all comments _not_ on the first or last line are ignored:
-  ```python
-  from scipy.interpolate smuggle (
-      interp1d,                       # pip: scipy==1.6.3    # <-- ignored
-      interpn as interp_ndgrid,
-      LinearNDInterpolator,           # unrelated comment    # <-- ignored
-      NearestNDInterpolator
-  )                                   # pip: scipy==1.6.2    # <-- parsed
+  )    # pip: scipy==1.16.2           # <-- raises OnionParserError
   ```
 - The onion comment is intended to describe how a specific smuggled package should be installed if it is not found
   locally, in order to make it available for immediate use. Therefore, installer options that either (A) install

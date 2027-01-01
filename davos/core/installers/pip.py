@@ -335,6 +335,11 @@ class PipInstaller(Installer):
             runner = [str(target.python), "-P", "-c", _VENV_RUNNER, str(_pip_runner()), parent]
         else:
             runner = [*_pip_command(), "--python", str(target.python)]
+        # `--no-user`: where site-packages isn't writable, pip would otherwise
+        # install into the per-user site ("Defaulting to user installation
+        # because normal site-packages is not writeable"), which every
+        # environment of this Python version shares; after the user's options,
+        # so that none of them can undo it
         return [
             *runner,
             "install",
@@ -344,6 +349,7 @@ class PipInstaller(Installer):
             *(["--no-input"] if config.noninteractive else []),
             *args,
             *extra,
+            "--no-user",
             "--",
             *requirements,
         ]
