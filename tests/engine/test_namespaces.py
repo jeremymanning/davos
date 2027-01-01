@@ -252,9 +252,12 @@ out['plain'] = [{ns}.part.VERSION, {ns}.cloud.moved.VERSION, {ns}.core.VERSION]
     res = ns_run(f"import davos\nout['ahead'] = '{ns}' in sys.modules\ndavos.smuggle('{ns}', 'pip: {ns}-core==1.0')\n{plain}")
     assert res == {"ahead": False, "plain": ["2.0", "2.0", "1.0"]}
     assert ns_run(f"import davos\n{plain}") == {"plain": ["2.0", "2.0", "1.0"]}
-    # with the Project off again, or another one, the versions beside davos are found
-    assert ns_run(f"import davos\nfinders = len(sys.meta_path)\ndavos.project = None\n{plain}\n"
-                  "out['finders'] = finders - len(sys.meta_path)") == {"plain": ["1.0"] * 3, "finders": 1}
+    # with the Project off again, the versions beside davos are found, and davos's finder is gone (only that one is
+    # counted: importing an older setuptools' `pkg_resources` adds one too)
+    count = ("out.setdefault('finders', []).append(sum(type(f).__module__ == 'davos.core.namespaces' "
+             "for f in sys.meta_path))\n")
+    assert ns_run(f"import davos\n{count}davos.project = None\n{plain}\n{count}") == {
+        "plain": ["1.0"] * 3, "finders": [1, 0]}
 
 
 def test_repeated_smuggle_after_switching_projects(ns_run):
