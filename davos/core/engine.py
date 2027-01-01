@@ -67,9 +67,15 @@ from davos.core.installers.base import (
 )
 from davos.core.installers.conda import conda_parent_pins, record_python_dists
 from davos.core.installers.specs import conda_to_pep440
-from davos.core.loadcheck import Misload, find_misload, required_dists
+from davos.core.loadcheck import (
+    Misload,
+    OtherCheckout,
+    find_misload,
+    find_other_checkout,
+    required_dists,
+)
 from davos.core.loaders import get_loader
-from davos.core.namespaces import finder_first, is_shared_init
+from davos.core.namespaces import finder_first, is_shared_init, owners
 from davos.core.onion import InstallerName, Onion, SmuggleRequest
 
 __all__ = [
@@ -102,6 +108,8 @@ _resolved: set[tuple[str, str]] = set()
 # what `_check_loaded()` found to be right: (name, and those two) -> the
 # modules on the way to `name`
 _checked: dict[tuple[str, str, str], tuple[int, ...]] = {}
+# the dependencies `_check_dependencies()` has warned about
+_warned_dependencies: set[str] = set()
 
 # the modules imported by the time `import davos` finished (by davos itself,
 # IPython, the kernel, or code that ran before): see `record_startup_modules`
@@ -194,7 +202,37 @@ def _top_level_names(dist: Distribution) -> set[str]:
         file.parts[0] if len(file.parts) > 1 else inspect.getmodulename(str(file)) or str(file)
         for file in dist_files(dist)
     ]
-    return {name for name in names if "." not in name}
+    found = {name for name in names if "." not in name}
+    return found - _startup_hooks(dist, found)
+
+
+def _startup_hooks(dist: Distribution, names: Iterable[str]) -> set[str]:
+    """
+    Those of `names` that exist only for a `.pth` file of `dist`, which imports them.
+
+    Python runs the `import` lines of `.pth` files when it starts. A
+    private module that one of `dist`'s own imports (setuptools'
+    `_distutils_hack`, in every interpreter that has setuptools) says
+    nothing about whether `dist` is imported. One that isn't private is
+    the package itself (coverage's file imports `coverage`).
+    """
+    private = {name for name in names if name.startswith("_")}
+    if not private:
+        return set()
+    hooks: set[str] = set()
+    try:
+        has_record = bool(dist.read_text("RECORD"))
+        for pth in Path(str(dist.locate_file(""))).glob("*.pth"):
+            text = pth.read_text(encoding="utf-8", errors="replace")
+            code = "\n".join(
+                line for line in text.splitlines() if line.startswith(("import ", "import\t"))
+            )
+            imported = private.intersection(re.findall(r"\w+", code))
+            if imported and (not has_record or records_file(dist, pth.name)):
+                hooks |= imported
+    except (OSError, ValueError):
+        pass  # (then they count, as any other module)
+    return hooks
 
 
 def dist_modules(dist: str) -> tuple[str, ...]:
@@ -997,6 +1035,9 @@ def _check_loaded(
     dist = canonicalize_name(req.name if req is not None else request.onion.install_name)
     target = current_target(create=False)
     own = own_site_dirs(target) if target is not None else []
+    other = find_other_checkout(request.name, sys.modules.keys() - before, own, _view_dirs(target))
+    if other is not None:
+        raise SmugglerError(_other_checkout_message(other, before))
     misload = find_misload(
         request.name,
         dist,
@@ -1025,7 +1066,9 @@ def _check_dependencies(request: SmuggleRequest) -> None:
     The installer finds the right one in the Project and has nothing to
     do, so its plan doesn't say so: the dependency was imported from the
     environment running this code, e.g. before davos was. Another version
-    than the Project's is fine if it meets every requirement.
+    than the Project's is accepted if it meets every requirement, with a
+    warning (once for each dependency): `importlib.metadata` gives the
+    Project's.
     """
     from davos import config
 
@@ -1037,6 +1080,7 @@ def _check_dependencies(request: SmuggleRequest) -> None:
     own = own_site_dirs(target)
     elsewhere = [entry for entry in sys.path if entry and entry not in own]
     versions: dict[str, tuple[str | None, str | None]] = {}
+    accepted: dict[str, tuple[str, str]] = {}
     for name, allowed in required_dists(dist, req.extras if req else (), _view_dirs(target)):
         if name not in versions:
             wanted = next(iter(_versions_of(name, own)), None)
@@ -1049,11 +1093,44 @@ def _check_dependencies(request: SmuggleRequest) -> None:
             continue
         with contextlib.suppress(InvalidVersion):
             if allowed.contains(Version(loaded), prereleases=True):
+                accepted[name] = (loaded, wanted)
                 continue
         for at, version, message in _misloaded.values():
             if (at, version) == (name, wanted):
                 raise SmugglerError(message)
         raise _conflict_error(request.name, (PlannedChange(name, loaded, wanted),), dist)
+    for name, (loaded, wanted) in accepted.items():
+        if name not in _warned_dependencies:
+            _warned_dependencies.add(name)
+            warnings.warn(
+                _dependency_warning(request.name, name, loaded, wanted),
+                UserWarning,
+                stacklevel=3,  # the caller of smuggle()
+            )
+
+
+def _dependency_warning(name: str, dist: str, loaded: str, wanted: str) -> str:
+    """What to say when `name` is used with `dist` `loaded`, and the Project has `wanted`."""
+    by_dist = _modules_by_dist()
+    text = (
+        f"{dist} {loaded} is imported, but the active Project has {dist} {wanted}. {name} accepts "
+        f"both, but a package that looks up the version of {dist} is told {wanted}, and may fail. "
+    )
+    smuggle_loaded = f"smuggle {dist}=={loaded}, so that the Project has that version too."
+    if not _imported_at_startup(dist, by_dist):
+        return f"{text}To use {dist} {wanted}, restart the interpreter."
+    if _imported_by_colab_kernel(dist, by_dist):
+        return (
+            f"{text}Colab's kernel imports {dist} {loaded} at every start, before any cell runs: "
+            f"{smuggle_loaded}"
+        )
+    if dist in _davos_dependencies():
+        return f"{text}davos itself uses {dist} {loaded}: {smuggle_loaded}"
+    return (
+        f"{text}To use {dist} {wanted}, restart the interpreter and import davos before anything "
+        f"that imports {dist}. If IPython or the kernel imports it, that can't be done: "
+        f"{smuggle_loaded}"
+    )
 
 
 def _versions_of(canonical: str, dirs: list[str]) -> Iterator[str]:
@@ -1064,10 +1141,44 @@ def _versions_of(canonical: str, dirs: list[str]) -> Iterator[str]:
             yield known[1]
 
 
+def _other_checkout_message(other: OtherCheckout, before: frozenset[str]) -> str:
+    """What was imported instead of an editable install, and what can be done about it."""
+    text = (
+        f"{other.module} should come from the editable install of {other.checkout}, but it was "
+        f"imported from {other.file}, which is another copy of {other.dist}. "
+    )
+    if other.module in before:
+        return (
+            f"{text}Restart the interpreter, then import davos and smuggle it before anything "
+            "else imports it."
+        )
+    return f"{text}Uninstall {other.dist} from the environment that runs this code."
+
+
+def _in_a_project(file: str) -> bool:
+    """Whether `file` is in the environment of a Project (the active one or another)."""
+    from davos.core.project import DAVOS_PROJECT_DIR
+
+    return os.path.realpath(file).startswith(os.path.join(os.path.realpath(DAVOS_PROJECT_DIR), ""))
+
+
 def _misload_message(misload: Misload) -> str:
     """What was imported instead of what was asked for, and what can be done about it."""
     wanted = f"{misload.dist} {misload.wanted}"
-    if misload.found is None:
+    if misload.found is None and _in_a_project(misload.file):
+        # davos made that environment: nothing in it is to be moved by hand
+        name = misload.module.replace(".", "/")
+        root, _, rest = misload.file.replace(os.sep, "/").rpartition(f"/{name}")
+        owned = sorted(
+            f"{dist} {version_in(root, dist) or ''}".rstrip()
+            for dist in owners(root, f"{name}{rest}")
+        )
+        found = f"{misload.file}, which is part of {' and '.join(owned) or 'another package'}"
+        advice = (
+            "A Project can't have both. Restart the interpreter and use another Project "
+            "(davos.project = <name>) for this smuggle."
+        )
+    elif misload.found is None:
         found = f"{misload.file}, which is not part of {misload.dist}"
         advice = (
             "Rename or move that file (or the folder it is in), or smuggle without the onion "

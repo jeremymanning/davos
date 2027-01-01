@@ -4,7 +4,13 @@ from typing import NamedTuple
 
 from packaging.specifiers import SpecifierSet
 
-__all__ = ['Misload', 'find_misload', 'required_dists']
+__all__ = [
+    'Misload',
+    'OtherCheckout',
+    'find_misload',
+    'find_other_checkout',
+    'required_dists',
+]
 
 class Misload(NamedTuple):
     module: str
@@ -13,6 +19,12 @@ class Misload(NamedTuple):
     wanted: str
     found: str | None
     missing: bool
+
+class OtherCheckout(NamedTuple):
+    module: str
+    file: str
+    dist: str
+    checkout: str
 
 def required_dists(dist: str, extras: Iterable[str],
                  dirs: Sequence[str]) -> Iterator[tuple[str, SpecifierSet]]: ...
@@ -40,6 +52,9 @@ def _ancestors(name: str) -> list[str]: ...
 def find_misload(name: str, dist: str, specifier: SpecifierSet | None, *,
                  visible: Sequence[str], own: Sequence[str], planned: Collection[str] | None,
                  new: Collection[str]) -> Misload | None: ...
+def _checkout_of(dist: Distribution) -> str | None: ...
+def find_other_checkout(name: str, new: Collection[str], own: Sequence[str],
+                        visible: Sequence[str]) -> OtherCheckout | None: ...
 def _is_private(root: str, site_dirs: Sequence[str]) -> bool: ...
 def _requested_misload(dist: str, right: Sequence[_Copy],
                        imported: dict[str, _Imported]) -> Misload | None: ...

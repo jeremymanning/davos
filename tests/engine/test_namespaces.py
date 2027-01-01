@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from davos.core import engine
 from davos.core.namespaces import is_shared_init
 
 from .helpers import REPO
@@ -104,11 +105,18 @@ def wheels(tmp_path_factory) -> Path:
             "vendors/own/ordinary-0.5.dist-info/METADATA": "Metadata-Version: 2.1\nName: ordinary\nVersion: 0.5\n"})
         _wheel(folder, "aliased", version, {"aliased/__init__.py": "import sys, json as sub\nsys.modules['aliased.sub'] = sub\n",
                                             "aliased/sub.py": _module(version)})
+    # two distributions with a module of the same name (as `bson` and pymongo)
+    _wheel(index, "twin_small", "2.0", {"twin.py": _module("small")})
+    _wheel(installed, "twin_big", "2.0", {"twin.py": _module("big")})
     _wheel(installed, "only_beside", "1.0", {"only_beside.py": _module("1.0")})
     _wheel(index, "needs_dropsinit", "2.0", {"needs_dropsinit.py": "from dropsinit.part import VERSION\n"}, "dropsinit==2.0")
     _wheel(index, "meta_ordinary", "2.0", {}, "ordinary==2.0")
-    for name, requires in (("needs_ordinary", "meta-ordinary"), ("likes_ordinary", "ordinary>=1")):
+    for name, requires in (("needs_ordinary", "meta-ordinary"), ("likes_ordinary", "ordinary>=1"),
+                           ("also_likes_ordinary", "ordinary>=1")):
         _wheel(index, name, "2.0", {f"{name}.py": "from ordinary.late import VERSION\n"}, requires)
+    _wheel(index, "likes_packaging", "2.0", {"likes_packaging.py": ""}, "packaging>=20")
+    _wheel(index, "needs_new_setuptools", "2.0", {"needs_new_setuptools.py": "import setuptools\nVERSION = setuptools.__version__\n"},
+           "setuptools>=77.0.3")
     _wheel(index, "sloppy", "2.0", {"sloppy.py": "", "localpkg/helper.py": _module("2.0")})
     return root
 
@@ -223,7 +231,8 @@ def test_distribution_named_like_the_namespace(ns_run):
 
 
 def test_undeclared_namespace_imported_after_the_project(ns_run):
-    """Python itself finds only the first directory of such a package; davos links it when the import fails."""
+    """Python itself finds only the first directory of such a package; davos adds the Project's when its first module is
+    imported."""
     res = ns_run("import davos\nout['new'] = smuggle('nsplain.new', 'nsplain-new')\n"
                  "out['deep'] = smuggle('nsplain.cloud.deep', 'nsplain-deep')")
     assert res == {"new": ["2.0", True], "deep": ["2.0", True]}
@@ -327,6 +336,54 @@ out['likes'] = smuggle('likes_ordinary', 'likes-ordinary')
     assert res["likes"] == ["1.0", True]  # (1.0 meets its requirement, as if pip had been asked)
 
 
+CATCH = """
+import warnings
+warnings.simplefilter('always')
+warnings.showwarning = lambda message, *rest: out.setdefault('warnings', []).append([str(message), rest[1]])
+"""
+
+
+def test_warning_for_a_dependency_imported_at_another_suitable_version(ns_run, wheels, tmp_path):
+    """R23-M1: the version in the metadata is the Project's, not the one that is imported. Said once, and the advice
+    works."""
+    likes = "import davos\n{}out['likes'] = smuggle('likes_ordinary', 'likes-ordinary')\n"
+    setup = "import davos\nsmuggle('ordinary', 'ordinary')\n" + likes.format(CATCH)
+    assert ns_run(setup) == {"likes": ["2.0", True]}  # (the same version: no warning)
+    res = ns_run("import ordinary\n" + likes.format(CATCH)
+                 + "out['too'] = smuggle('also_likes_ordinary', 'also-likes-ordinary')\n"
+                 "import importlib.metadata\nout['metadata'] = importlib.metadata.version('ordinary')\n")
+    assert res["likes"] == res["too"] == ["1.0", True] and res["metadata"] == "2.0"
+    [[message, file]] = res["warnings"]
+    assert "ordinary 1.0 is imported" in message and "ordinary 2.0" in message, message
+    assert "import davos before anything that imports ordinary" in message and "smuggle ordinary==1.0" in message
+    assert file == str(tmp_path / "script.py")
+    # imported after davos: a restart is enough
+    res = ns_run("import davos\nproject = davos.project\ndavos.project = 'other'\nimport ordinary\ndavos.project = project\n"
+                 + likes.format(CATCH))
+    [[message, _]] = res["warnings"]
+    assert message.endswith("To use ordinary 2.0, restart the interpreter."), message
+    # the other advice: the imported version in the Project too
+    res = ns_run("import ordinary\nimport davos\n"
+                 f"out['x'] = smuggle('ordinary', 'ordinary', '1.0 --find-links={wheels / 'installed'}')\n"
+                 + likes.format(CATCH) + "import importlib.metadata\nout['metadata'] = importlib.metadata.version('ordinary')\n")
+    assert res == {"x": [None, False], "likes": ["1.0", True], "metadata": "1.0"}
+
+
+def test_warning_for_a_dependency_that_davos_itself_imports(ns_run):
+    """R23-M1: `import davos` imports packaging, so importing davos first can't help, and isn't advised."""
+    res = ns_run("import davos\nimport importlib.metadata\nhere = importlib.metadata.version('packaging')\n"
+                 "davos.project.ensure_env()\nfrom davos.core import engine\n"
+                 "import subprocess\nother = '24.0' if here != '24.0' else '24.1'\n"
+                 "subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '--no-deps', '--target', "
+                 "str(davos.project.site_packages_dir), f'packaging=={other}'], check=True)\n" + CATCH +
+                 "smuggle('likes_packaging', 'likes-packaging')\nout['versions'] = [here, other]")
+    here, other = res["versions"]
+    [[message, _]] = res["warnings"]
+    assert f"packaging {here} is imported" in message and f"packaging {other}" in message
+    assert "davos itself uses packaging" in message and f"smuggle packaging=={here}" in message
+    assert "restart" not in message.lower()
+
+
 def test_local_file_in_the_way_is_an_error(ns_run, tmp_path):
     """The notebook's own package has a module of the same name."""
     (tmp_path / "localpkg").mkdir()
@@ -360,17 +417,118 @@ out['own copy'] = smuggle('vendors', 'vendors', '1.0')
     assert res == {"own copy": ["own", False], "beside": ["1.0", False], "aliased": "json", "part": ["1.0", False], "no list": ["1.0", False]}
 
 
+def test_module_of_another_distribution_in_the_way(ns_run):
+    """R23-M4: the file belongs to a package davos installed, so it must stay. Another Project works, as the error says."""
+    code = "import davos\n{}out['x'] = smuggle('twin', 'twin-big')"
+    for first in ("smuggle('twin', 'twin-small')\nsys.modules.pop('twin')\n", ""):  # (and in a new process)
+        res = ns_run(code.format(first) + "\ndavos.project = 'other'\nout['switched'] = smuggle('twin', 'twin-big')")
+        for kind, message in res.values():
+            assert kind == "SmugglerError" and "twin-big 2.0" in message and "twin-small 2.0" in message, message
+            assert "Rename or move" not in message and "use another Project (davos.project = <name>)" in message, message
+            assert "Restart the interpreter" in message
+    assert ns_run(code.format("davos.project = 'other'\n")) == {"x": ["big", False]}
+
+
+def _checkout(folder: Path, layout: str, name: str, version: str = "1.0") -> Path:
+    """A setuptools project with the package `name`, whose `VERSION` is its folder's name."""
+    package = folder / ("src" if layout == "src" else "") / name
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(f"VERSION = {folder.name!r}\n")
+    (folder / "pyproject.toml").write_text(
+        f'[project]\nname = "{name}"\nversion = "{version}"\n[build-system]\nrequires = ["setuptools>=77"]\n'
+        'build-backend = "setuptools.build_meta"\n')
+    return folder
+
+
+@pytest.fixture
+def beside(ns_python):
+    """Installs something beside davos (the other tests share this Python, so it is uninstalled again)."""
+    pip = [str(ns_python), "-m", "pip", "--disable-pip-version-check"]
+    names = []
+
+    def _install(name: str, *args: str) -> None:
+        names.append(name)
+        subprocess.run([*pip, "install", "-q", *args], check=True, capture_output=True)
+
+    yield _install
+    if names:
+        subprocess.run([*pip, "uninstall", "-qy", *names], check=True, capture_output=True)
+
+
+@pytest.mark.parametrize("layout", ["flat", "src"])
+def test_editable_checkout_beside_another_of_the_same_version(ns_run, beside, tmp_path, layout):
+    """R23-M2: each Project's checkout is the one loaded, and with none the one beside davos."""
+    for name in ("beside", "mine", "third"):
+        _checkout(tmp_path / name, layout, "twincheck")
+    beside("twincheck", "-e", str(tmp_path / "beside"))
+    fresh = "sys.modules.pop('twincheck', None)\nimport twincheck\n"
+    code = f"""
+import davos
+out['mine'] = davos.smuggle('twincheck', 'pip: -e {tmp_path / 'mine'}').VERSION
+davos.project = 'third'
+{fresh}out['no checkout yet'] = twincheck.VERSION
+sys.modules.pop('twincheck')
+out['third'] = davos.smuggle('twincheck', 'pip: -e {tmp_path / 'third'}').VERSION
+davos.project = first
+{fresh}out['mine again'] = twincheck.VERSION
+davos.project = None
+{fresh}out['off'] = twincheck.VERSION
+""".replace("import davos\n", "import davos\nfirst = davos.project\n", 1)
+    expected = {"mine": "mine", "no checkout yet": "beside", "third": "third", "mine again": "mine", "off": "beside"}
+    assert ns_run(code) == expected
+    assert ns_run(code) == {**expected, "no checkout yet": "third"}
+    assert ns_run("import davos, twincheck\nout['plain'] = twincheck.VERSION") == {"plain": "mine"}
+
+
+@pytest.mark.parametrize("layout", ["flat", "src"])
+@pytest.mark.parametrize("other", ["checkout", "wheel"])
+def test_other_checkout_of_the_same_version_imported_before(ns_run, beside, tmp_path, wheels, layout, other):
+    """R23-M2: the versions are the same, so there is no version conflict, but it is not what was smuggled."""
+    name = "twincheck" if other == "checkout" else "editable_probe"
+    mine = _checkout(tmp_path / "mine", layout, name)
+    if other == "checkout":
+        beside(name, "-e", str(_checkout(tmp_path / "beside", layout, name)))
+    code = f"""
+{{}}import davos
+for n in ('first', 'again'):
+    try:
+        out[n] = davos.smuggle('{name}', 'pip: -e {mine}').VERSION
+    except Exception as e:
+        out[n] = [type(e).__name__, str(e)]
+"""
+    for _ in range(2):  # (and when it is installed already)
+        for kind, message in ns_run(code.format(f"import {name}\n")).values():
+            assert kind == "SmugglerError" and str(mine) in message, message
+            assert "import davos and smuggle it before anything else imports it" in message, message
+    assert ns_run(code.format("")) == {"first": "mine", "again": "mine"}
+
+
+def test_editable_directories_keep_their_order(ns_run, tmp_path):
+    """R23-M3: in the session that installs them, and in later ones, on `sys.path` and in a namespace's `__path__`."""
+    for name in ("bb", "aa", "cc"):
+        package = _checkout(tmp_path / name, "src", name) / "src"
+        (package / "common_util.py").write_text(f"VERSION = {name!r}\n")
+        (package / "nspkgutil").mkdir()
+        (package / "nspkgutil" / "__init__.py").write_text(PKGUTIL)
+        (package / "nspkgutil" / "common.py").write_text(f"VERSION = {name!r}\n")
+    look = f"""
+import common_util, nspkgutil.common
+def names(paths):
+    return [p[len({str(tmp_path)!r}) + 1:][:2] for p in paths if p.startswith({str(tmp_path)!r}) and '/src' in p]
+out['order'] = [names(sys.path), names(nspkgutil.__path__), common_util.VERSION, nspkgutil.common.VERSION]
+"""
+    install = "".join(f"davos.smuggle('{n}', 'pip: -e {tmp_path / n}')\n" for n in ("bb", "aa", "cc"))
+    first = ns_run(f"import nspkgutil.core\nimport davos\n{install}{look}")
+    assert first == {"order": [["aa", "bb", "cc"], ["aa", "bb", "cc"], "aa", "aa"]}
+    assert ns_run(f"import nspkgutil.core\nimport davos\n{look}") == first
+    assert ns_run(f"import davos\n{look}") == first
+
+
 @pytest.mark.parametrize("version", ["1.0", "2.0"])
 @pytest.mark.parametrize("layout", ["flat", "src"])
 def test_editable_install_wins_over_the_version_beside_davos(ns_run, tmp_path, layout, version):
     """setuptools adds the one layout through a finder on `sys.meta_path`, the other through a `.pth` file's path."""
-    project = tmp_path / "checkout"
-    package = project / ("src" if layout == "src" else "") / "editable_probe"
-    package.mkdir(parents=True)
-    (package / "__init__.py").write_text("VERSION = 'checkout'\n")
-    (project / "pyproject.toml").write_text(
-        f'[project]\nname = "editable-probe"\nversion = "{version}"\n[build-system]\nrequires = ["setuptools>=77"]\n'
-        'build-backend = "setuptools.build_meta"\n')
+    project = _checkout(tmp_path / "checkout", layout, "editable_probe", version)
     smuggle = f"out['x'] = davos.smuggle('editable_probe', 'pip: -e {project}').VERSION\n"
     fresh = "sys.modules.pop('editable_probe')\nimport editable_probe\n"
     code = f"""
@@ -501,3 +659,99 @@ def test_is_shared_init(tmp_path, source, shared):
     init.write_bytes(source.encode("latin-1"))
     assert is_shared_init(init) is shared
     assert not is_shared_init(tmp_path / "none" / "__init__.py")
+
+
+# ----------------------------------------------------------------------
+# what a distribution's own `.pth` file imports when Python starts
+# ----------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def old_setuptools_python(tmp_path_factory) -> Path:
+    """A Python with davos and a setuptools whose `.pth` file imports `_distutils_hack`."""
+    venv = tmp_path_factory.mktemp("old-setuptools") / "venv"
+    subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    for what in (str(REPO), "setuptools==69.5.1"):
+        subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", what], check=True,
+                       capture_output=True, text=True)
+    return python
+
+
+SETUPTOOLS = """
+import json, sys
+out = {'hook': '_distutils_hack' in sys.modules, 'imported': 'setuptools' in sys.modules}
+def smuggle(name, onion):
+    try:
+        m = davos.smuggle(name, f'pip: {onion}')
+    except Exception as e:
+        return [type(e).__name__, str(e)]
+    return [getattr(m, 'VERSION', getattr(m, '__version__', None)), m.__file__.startswith(str(davos.project.env_dir))]
+"""
+
+
+@pytest.fixture
+def setuptools_run(old_setuptools_python, run_script):
+    def _run(code: str) -> dict[str, Any]:
+        r = run_script(SETUPTOOLS + code + "\nprint(json.dumps(out))\n", python=old_setuptools_python)
+        assert r.returncode == 0, r.stderr
+        return json.loads(r.stdout.splitlines()[-1])
+
+    return _run
+
+
+def test_smuggle_that_needs_a_newer_setuptools(setuptools_run, wheels):
+    """R23-I1: only setuptools' startup shim is imported, so setuptools can be installed into the Project."""
+    code = f"""
+import davos
+from davos.core import engine
+out['startup'] = [engine.imported_at_startup('setuptools'), engine.loaded_version('setuptools')]
+version, out['there'] = smuggle('needs_new_setuptools', 'needs-new-setuptools --find-links={wheels / "index"}')
+out['new enough'] = tuple(map(int, version.split('.')[:2])) >= (77, 0)
+import setuptools, distutils.core, distutils
+out['files'] = [m.__file__.startswith(str(davos.project.env_dir)) for m in (setuptools, distutils, distutils.core)]
+"""
+    expected = {"hook": True, "imported": False, "startup": [False, None], "there": True, "new enough": True,
+                "files": [True, True, True]}
+    assert setuptools_run(code) == setuptools_run(code) == expected
+
+
+def test_smuggling_setuptools_itself(setuptools_run, tmp_path):
+    code = "import davos\nout['x'] = smuggle('setuptools', 'setuptools==75.1.0')\n" \
+           "import distutils\nout['distutils'] = distutils.__file__.startswith(str(davos.project.env_dir))\n"
+    expected = {"hook": True, "imported": False, "x": ["75.1.0", True], "distutils": True}
+    assert setuptools_run(code) == setuptools_run(code) == expected
+    # a source build with it
+    source = _checkout(tmp_path / "source", "flat", "builtpkg")
+    res = setuptools_run(code + f"out['built'] = smuggle('builtpkg', '{source} --no-build-isolation')")
+    assert res == {**expected, "built": ["source", True]}
+    # it is a conflict if setuptools really is imported
+    res = setuptools_run("import setuptools\nimport davos\nout['x'] = smuggle('setuptools', 'setuptools==75.1.0')")
+    assert res["x"][0] == "ImportedPackageConflictError" and "setuptools 69.5.1 is already imported" in res["x"][1]
+    res = setuptools_run("import davos\ndavos.project = 'new'\nimport setuptools\nout['x'] = smuggle('setuptools', 'setuptools==75.1.0')")
+    assert res["x"][0] == "ImportedPackageConflictError" and "setuptools 69.5.1 is already imported" in res["x"][1]
+
+
+@pytest.mark.parametrize(("package", "pth", "imported"), [
+    # what exists only for the `.pth` file (setuptools, and editable installs by hatchling and scikit-build-core)
+    ("_hook_probe", "import _hook_probe", False),
+    ("_hook_probe", "import os; enabled = True; enabled and __import__('_hook_probe').x()", False),
+    # the package itself (coverage, pytest-cov)
+    ("probe", "import sys; exec('try:\\n    import probe\\nexcept ImportError:\\n    pass')", True),
+    ("probe", "import probe.startup", True),
+    # a private module that the `.pth` file does not import
+    ("_hook_probe", "import _hook_probe_other, sys", True),
+])
+def test_what_a_pth_file_imports(tmp_path, monkeypatch, package, pth, imported):
+    """Only a private module that the distribution's own `.pth` file imports doesn't count."""
+    wheel = _wheel(tmp_path, "probe", "1.0", {f"{package}/__init__.py": "def x(): pass\n", f"{package}/startup.py": "",
+                                              "other.py": "", "probe-startup.pth": pth + "\n"})
+    site_dir = tmp_path / "site"
+    with zipfile.ZipFile(wheel) as z:
+        z.extractall(site_dir)
+    monkeypatch.syspath_prepend(str(site_dir))
+    monkeypatch.delitem(sys.modules, package, raising=False)
+    __import__(package)
+    try:
+        assert engine.loaded_version("probe") == ("1.0" if imported else None)
+    finally:
+        for name in (package, f"{package}.startup"):
+            sys.modules.pop(name, None)

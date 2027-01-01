@@ -1218,13 +1218,24 @@ class Project(metaclass=ProjectChecker):
         Project (a directory, or the finder setuptools writes for one) is
         therefore moved to right after the Project's site-packages.
 
+        Those of earlier calls are taken out first and added again, so the
+        order is the one a new process gets.
+
         `site.addsitedir()` raises `UnicodeDecodeError` for a `.pth` file
         it can't decode (verified with Python 3.11 to 3.14 on macOS, where
         the locale's encoding is UTF-8 too); `import davos` (which
         activates the Project) must not raise for that.
         """
+        parents = self._parent_entries()
+        site_packages, *added = self._added_paths
+        earlier = [entry for entry in added if entry not in parents and entry in sys.path]
+        sys.path[:] = [entry for entry in sys.path if entry not in earlier]
         before = set(sys.path)
         finders = list(sys.meta_path)
+        # a finder's module is named after the package and its version, so
+        # that of another checkout, beside davos, can have the same name
+        modules = {name: sys.modules.pop(name) for name in list(sys.modules)
+                   if name.startswith('__editable__')}
         try:
             site.addsitedir(str(self.site_packages_dir))
         except (UnicodeDecodeError, OSError) as e:
@@ -1234,13 +1245,18 @@ class Project(metaclass=ProjectChecker):
                 "packages they add may not be importable.",
                 category=UserWarning
             )
+        finally:
+            for name, module in modules.items():
+                sys.modules.setdefault(name, module)
         new = [entry for entry in sys.path if entry not in before]
-        parents = self._parent_entries()
         own = [entry for entry in new if entry not in parents]
-        self._added_paths.extend(new)
+        # (what no `.pth` file added again stays, last)
+        own += [entry for entry in earlier if entry not in own]
+        self._added_paths = [
+            site_packages, *own, *(entry for entry in (*added, *new) if entry in parents)
+        ]
         if own:
             sys.path[:] = [entry for entry in sys.path if entry not in own]
-            site_packages = self._added_paths[0]
             start = sys.path.index(site_packages) + 1 if site_packages in sys.path else 0
             sys.path[start:start] = own
         self._move_editable_finders(finders)
@@ -1250,18 +1266,21 @@ class Project(metaclass=ProjectChecker):
         Put the finders of editable installs before Python's own on `sys.meta_path`.
 
         `before` is what was there before the Project's `.pth` files were
-        processed; those files add such a finder again each time.
+        processed; those files add a new finder each time, which takes the
+        place of the one from the time before.
         """
-        known = {id(finder) for finder in before} - {id(f) for f in self._editable_finders}
-        for finder in sys.meta_path:
-            if (
-                id(finder) not in known
-                and str(getattr(finder, '__module__', '')).startswith('__editable__')
-                and not any(finder is f for f in self._editable_finders)
-            ):
-                self._editable_finders.append(finder)
+        known = {id(finder) for finder in before}
+        new = [
+            finder for finder in sys.meta_path
+            if id(finder) not in known
+            and str(getattr(finder, '__module__', '')).startswith('__editable__')
+        ]
+        names = {finder.__module__ for finder in new}
+        kept = [f for f in self._editable_finders if f.__module__ not in names]
+        self._editable_finders += new
+        self._remove_editable_finders()
+        self._editable_finders = [*new, *kept]
         if self._editable_finders:
-            self._remove_editable_finders()
             start = next(
                 (i for i, finder in enumerate(sys.meta_path) if finder is PathFinder),
                 len(sys.meta_path)

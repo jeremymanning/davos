@@ -10,12 +10,14 @@ returned without a word.
 
 It compares what is smuggled and the modules imported by that smuggle.
 For a package that it only depends on, and that was imported before,
-`required_dists()` says which versions will do.
+`required_dists()` says which versions will do. Two copies of the same
+version are told apart only for editable installs (`find_other_checkout()`).
 """
 
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import re
 import sys
@@ -23,6 +25,8 @@ from collections.abc import Collection, Iterable, Iterator, Sequence
 from importlib.metadata import Distribution, distributions
 from types import ModuleType
 from typing import NamedTuple
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import SpecifierSet
@@ -37,7 +41,13 @@ from davos.core.installers.base import (
 )
 from davos.core.namespaces import is_shared_init, module_attribute, module_file, owners
 
-__all__ = ["Misload", "find_misload", "required_dists"]
+__all__ = [
+    "Misload",
+    "OtherCheckout",
+    "find_misload",
+    "find_other_checkout",
+    "required_dists",
+]
 
 
 class Misload(NamedTuple):
@@ -53,6 +63,17 @@ class Misload(NamedTuple):
     found: str | None
     #: whether the wanted version has no such module at all
     missing: bool
+
+
+class OtherCheckout(NamedTuple):
+    """A module that was imported from another copy than the Project's editable install."""
+
+    module: str
+    #: the file it was imported from
+    file: str
+    #: the distribution, and the directory the Project's editable install is of
+    dist: str
+    checkout: str
 
 
 def required_dists(
@@ -223,7 +244,11 @@ def find_misload(  # pylint: disable=too-many-arguments
     wanted = _wanted_version(copies, specifier)
     if wanted is not None:
         right = [copy for copy in copies if same_version(copy.version, wanted)]
-        misload = _requested_misload(dist, right, imported)
+        # (setuptools' startup shim can be another version's: see `_startup_hooks()` in the engine)
+        misload = _requested_misload(dist, right, {
+            module: found for module, found in imported.items()
+            if module in chain or not _continues(module, dist, found.root, new)
+        })
         if misload is not None:
             return misload
     # what was smuggled can belong to a distribution the named one depends on
@@ -236,6 +261,64 @@ def find_misload(  # pylint: disable=too-many-arguments
         if module in new and not _is_private(found.root, site_dirs)
     }
     return _other_misload(others, own, planned, smuggled, new)
+
+
+def _checkout_of(dist: Distribution) -> str | None:
+    """The directory `dist` is an editable install of (`None` if it isn't one)."""
+    try:
+        document: object = json.loads(dist.read_text("direct_url.json") or "null")
+    except (OSError, ValueError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    url, info = document.get("url"), document.get("dir_info")
+    if not isinstance(url, str) or not isinstance(info, dict) or info.get("editable") is not True:
+        return None
+    parts = urlsplit(url)
+    return os.path.realpath(url2pathname(parts.path)) if parts.scheme == "file" else None
+
+
+def find_other_checkout(
+    name: str, new: Collection[str], own: Sequence[str], visible: Sequence[str]
+) -> OtherCheckout | None:
+    """
+    The first module that should be from an editable install in `own`, but is from another copy.
+
+    That copy is beside davos (in a directory of `visible` that isn't in
+    `own`), often at the same version: another checkout, or an ordinary
+    install. Looked at are `name`, what it is in, and the modules in `new`.
+    """
+    elsewhere = [folder for folder in visible if folder not in own]
+    imported: dict[str, _Imported | None] = {}
+    for dist in distributions(path=list(own)):
+        checkout, known = _checkout_of(dist), name_and_version(dist)
+        if checkout is None or known is None:
+            continue
+        canonical = canonicalize_name(known[0])
+        # where each copy has its modules, and the copy itself if it lists them
+        places: dict[str, _Copy | None] = {checkout: None}
+        for other in distributions(name=canonical, path=elsewhere):
+            other_known = name_and_version(other)
+            if other_known is not None and canonicalize_name(other_known[0]) == canonical:
+                folder = _checkout_of(other)
+                copy = _Copy(other, other_known[1])
+                places.setdefault(folder or copy.root, None if folder else copy)
+        if len(places) == 1:
+            continue
+        imported = imported or {
+            module: _imported(module, {}) for module in (*_ancestors(name), *sorted(new))
+        }
+        for module, found in imported.items():
+            if found is None:
+                continue
+            file = os.path.realpath(found.file)
+            # (one can be inside another: a worktree, or a virtual environment)
+            inside = [place for place in places if file.startswith(os.path.join(place, ""))]
+            place = max(inside, key=len, default=checkout)
+            listed = places[place]
+            if place != checkout and (listed is None or listed.has(module)):
+                return OtherCheckout(module, found.file, canonical, checkout)
+    return None
 
 
 def _is_private(root: str, site_dirs: Sequence[str]) -> bool:

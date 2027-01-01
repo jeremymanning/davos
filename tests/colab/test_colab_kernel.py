@@ -277,9 +277,9 @@ def test_colab_conflict_shows_restart_button_and_note(tmp_path):  # Task 6 revie
 
 
 def _execute(client: Any, code: str, timeout: float = 300) -> dict[str, Any]:
-    """Run one cell; its stdout, `display_data` contents and `error` content (None if it didn't raise)."""
+    """Run one cell; its stdout and stderr, `display_data` contents and `error` content (None if it didn't raise)."""
     msg_id = client.execute(code)
-    stdout: list[str] = []
+    streams: dict[str, list[str]] = {"stdout": [], "stderr": []}
     displays: list[dict[str, Any]] = []
     error = None
     deadline = time.monotonic() + timeout
@@ -288,14 +288,14 @@ def _execute(client: Any, code: str, timeout: float = 300) -> dict[str, Any]:
         if msg["parent_header"].get("msg_id") != msg_id:
             continue
         kind, content = msg["msg_type"], msg["content"]
-        if kind == "stream" and content["name"] == "stdout":
-            stdout.append(content["text"])
+        if kind == "stream":
+            streams[content["name"]].append(content["text"])
         elif kind == "display_data":
             displays.append(content)
         elif kind == "error":
             error = content
         elif kind == "status" and content["execution_state"] == "idle":
-            return {"stdout": "".join(stdout), "displays": displays, "error": error}
+            return {**{name: "".join(texts) for name, texts in streams.items()}, "displays": displays, "error": error}
 
 
 def _colab_outputs(displays: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -651,6 +651,34 @@ def test_colab_conflict_with_a_package_colab_imports_at_startup(tmp_path):
     assert COLAB_NOTE_START not in shown and "import davos first" not in shown, shown
     assert _colab_outputs(res["displays"]) == [], res["displays"]
     assert not list((tmp_path / "projects").rglob(".davos-restart*.json"))
+
+
+def test_colab_warning_for_a_dependency_colab_imports_at_startup(tmp_path):
+    """R23-M1: the Project has another numpy than the one Colab's kernel imported, and both will do. The advice is not
+    to restart, which imports Colab's again, and it works: the warning is gone once the Project has that version too."""
+    _colab_spec_dir()
+    env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
+    script = ("import subprocess, sys\nsubprocess.run([sys.executable, '-c', \"import davos; davos.project = 'shared'; "
+              "davos.smuggle('numpy', 'pip: numpy==2.3.5')\"], check=True, capture_output=True)")
+    smuggle = "smuggle bottleneck  # pip: bottleneck"
+    with Kernel(env, KERNEL) as k:
+        _run_cells(k.client, [script, "import davos", "davos.project = 'shared'"], 300)
+        first, again = _execute(k.client, smuggle), _execute(k.client, "smuggle bottleneck as bn  # pip: bottleneck>=1")
+        version = _execute(k.client, "import numpy\nprint(numpy.__version__)")["stdout"].strip()
+        _run_cells(k.client, [f"smuggle numpy  # pip: numpy=={version}"], 300)
+        k.restart(now=True)
+        _run_cells(k.client, ["import davos", "davos.project = 'shared'"], 300)
+        after = _execute(k.client, smuggle + "\nimport importlib.metadata\nprint(importlib.metadata.version('numpy'))")
+    assert first["error"] is None, _rendered(first["error"])
+    shown = " ".join(first["stderr"].split())
+    assert version != "2.3.5" and (
+        f"UserWarning: numpy {version} is imported, but the active Project has numpy 2.3.5. bottleneck accepts both, but "
+        "a package that looks up the version of numpy is told 2.3.5, and may fail. Colab's kernel imports numpy "
+        f"{version} at every start, before any cell runs: smuggle numpy=={version}, so that the Project has that version "
+        "too.") in shown, first
+    assert "numpy" not in again["stderr"], again
+    assert after["error"] is None and "UserWarning" not in after["stderr"], after
+    assert after["stdout"].split()[-1] == version, after
 
 
 def _manual_check_cells() -> tuple[str, list[str], list[str]]:
