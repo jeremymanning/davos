@@ -581,6 +581,7 @@ def test_interrupting_the_wait_gives_a_note(nb_env, kernels):  # review M5 (Ctrl
     k.run([SMUGGLE_240])
     msg_id = k.start(conflict_cell())
     k.read(msg_id, until=WAITING)
+    k.wait_for_display(msg_id)  # the wait follows (IPython can swallow an interrupt during the display)
     k.manager.interrupt_kernel()
     res = last_json(k.read(msg_id))
     assert_restart_advice_once(res, stopped_waiting_note())
@@ -914,6 +915,7 @@ def test_two_caught_conflicts_in_one_cell_restart_once(nb_env, kernels, tmp_path
     if auto_rerun:
         msg_id = k.start(cell)
         k.read(msg_id, until=WAITING)  # termcolor's request
+        k.wait_for_display(msg_id)  # the wait follows (IPython can swallow an interrupt during the display)
         k.manager.interrupt_kernel()
         k.read(msg_id, until=WAITING)  # tabulate's request, after the interrupt
     else:
@@ -956,6 +958,7 @@ def test_loop_note_and_a_new_conflict_in_one_cell_restart_once(nb_env, kernels, 
     k.run([first_cell(setup), IMPORT_BOTH])
     msg_id = k.start(cell)
     k.read(msg_id, until=WAITING)
+    k.wait_for_display(msg_id)  # the wait follows (IPython can swallow an interrupt during the display)
     if order == "new-conflict-first":
         k.manager.interrupt_kernel()
         res = last_json(k.read(msg_id))

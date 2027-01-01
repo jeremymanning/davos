@@ -210,6 +210,20 @@ class Kernel:
         with self.stderr.attached():
             return self._read(msg_id, until, timeout)
 
+    def wait_for_display(self, msg_id: str, timeout: float = 120) -> None:
+        """Wait until `msg_id` has displayed something (a `display_data` message)."""
+        deadline = time.monotonic() + timeout
+        with self.stderr.attached():
+            while True:
+                msg = self.client.get_iopub_msg(timeout=max(0.1, deadline - time.monotonic()))
+                if msg["parent_header"].get("msg_id") != msg_id:
+                    continue
+                if msg["msg_type"] == "display_data":
+                    return
+                ended = msg["msg_type"] == "status" and msg["content"]["execution_state"] == "idle"
+                if ended or time.monotonic() > deadline:
+                    raise AssertionError(f"the cell displayed nothing ({'it ended' if ended else 'timed out'})")
+
     def _read(self, msg_id: str, until: str | None, timeout: float) -> str:
         out: list[str] = []
         deadline = time.monotonic() + timeout
