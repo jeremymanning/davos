@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.metadata import Distribution, PackagePath, distributions
 from pathlib import Path, PurePath
-from typing import ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
@@ -23,6 +23,9 @@ from packaging.version import InvalidVersion, Version
 from davos.core.exceptions import InstallerError
 from davos.core.onion import InstallerName
 from davos.core.process import run_command
+
+if TYPE_CHECKING:
+    from davos.core.installers.sources import Copy
 
 __all__ = [
     "InstallPlan",
@@ -174,6 +177,11 @@ class InstallPlan:
     """The changes an install would make to a target."""
 
     changes: tuple[PlannedChange, ...]
+    #: the distribution a VCS, URL or path requirement asks for, if known
+    requested: Copy | None = None
+    #: options to install `requested` anew with, after the other changes: the
+    #: installer takes another copy of that version for it
+    anew: tuple[str, ...] = ()
 
     @property
     def is_noop(self) -> bool:

@@ -522,7 +522,10 @@ where `installer` is the program used to install the package; `install_opt` is a
 for the given `installer` program. For example, [`pip`](https://pip.pypa.io/en/stable/) uses specific syntaxes for
 [local](https://pip.pypa.io/en/stable/cli/pip_install/#local-project-installs),
 [editable](https://pip.pypa.io/en/stable/cli/pip_install/#editable-installs), and
-[VCS-based](https://pip.pypa.io/en/stable/topics/vcs-support) installation.
+[VCS-based](https://pip.pypa.io/en/stable/topics/vcs-support) installation. To request a package's extras together with
+a URL, write `name[extra] @ <url>`, with or without quotes (`pip` and `uv` only), e.g.,
+`# pip: mypkg[extra] @ git+https://github.com/username/reponame.git@v1.0`. An environment marker may follow the URL,
+after a space and a semicolon.
 
 Less formally, **an onion comment simply consists of two parts, separated by a colon**:
 1. the name of the installer program (e.g., [`pip`](https://pip.pypa.io/en/stable/))
@@ -912,10 +915,13 @@ the namespace causes them to throw `NameError`.
 
 - <a name="notes-vcs-smuggle"></a>**Smuggling packages from version control systems**
 
-  The first time during an interpreter session that a given package is installed from a VCS URL, it is assumed not to be
-  present locally, and is therefore freshly installed. `pip` clones non-editable VCS repositories into a temporary
-  directory, runs `setup.py install`, and then immediately deletes them. Since no information is retained about the
-  state of the repository at installation, it is impossible to determine whether an existing package satisfies the state
-  (i.e., branch, tag, commit hash, etc.) requested for a smuggled package.
+  Two commits of a package often have the same version number. So if an onion comment names a repository or another URL,
+  `davos` compares the commit or archive it asks for with the one the installed package came from, which `pip` and `uv`
+  record. If they are the same, nothing is installed. Otherwise (also if nothing is recorded, e.g., for a package
+  installed from PyPI), the one asked for is installed into the Project. If another copy of the package was already
+  imported, `davos` raises an `ImportedPackageConflictError` instead, as for another version. A commit ID is compared
+  without network access. For a branch or tag, `davos` asks the repository which commit it names now; running the same
+  `smuggle` statement again in the same interpreter session doesn't ask again. With `pip`, a local directory and an
+  editable install (`-e`) are installed again in each new session.
 
 [comment]: <> (- As with _all_ code, you should use caution when running Python code containing `smuggle` statements that was not written by you or someone you know. )

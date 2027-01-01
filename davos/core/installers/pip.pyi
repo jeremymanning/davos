@@ -6,6 +6,7 @@ from typing import ClassVar, Final, Literal
 from packaging.version import Version
 
 from davos.core.installers.base import InstallPlan, Installer, InstallTarget
+from davos.core.installers.sources import Copy
 from davos.core.onion import InstallerName
 
 __all__ = [
@@ -48,6 +49,8 @@ class PipInstaller(Installer):
     def _command(self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str],
                  extra: Sequence[str]) -> list[str]: ...
     def _check_configuration(self, target: InstallTarget, args: Sequence[str]) -> None: ...
+    def _report(self, requirements: Sequence[str], target: InstallTarget,
+                args: Sequence[str]) -> tuple[dict[str, str | None], Copy | None]: ...
     def dry_run(self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str], *,
                 pins: Mapping[str, str] | None = ...) -> InstallPlan: ...
     def install(self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str], *,

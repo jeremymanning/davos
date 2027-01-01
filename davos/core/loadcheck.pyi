@@ -10,6 +10,7 @@ __all__ = [
     'find_misload',
     'find_other_checkout',
     'required_dists',
+    'requirements_met',
 ]
 
 class Misload(NamedTuple):
@@ -26,6 +27,7 @@ class OtherCheckout(NamedTuple):
     dist: str
     checkout: str
 
+def requirements_met(dist: str, extras: Iterable[str], dirs: Sequence[str]) -> bool: ...
 def required_dists(dist: str, extras: Iterable[str],
                  dirs: Sequence[str]) -> Iterator[tuple[str, SpecifierSet]]: ...
 

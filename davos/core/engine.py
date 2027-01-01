@@ -28,11 +28,13 @@ import subprocess
 import sys
 import warnings
 from collections.abc import Container, Iterable, Iterator
+from dataclasses import replace
 from importlib.metadata import Distribution, distributions
 from pathlib import Path
 from types import ModuleType
 
 from packaging.requirements import InvalidRequirement, Requirement
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
@@ -66,6 +68,16 @@ from davos.core.installers.base import (
     visible_site_dirs,
 )
 from davos.core.installers.conda import conda_parent_pins, record_python_dists
+from davos.core.installers.sources import (
+    Copy,
+    DirectRequest,
+    Source,
+    checkout_commit,
+    find_copy,
+    parse_direct,
+    same_source,
+    source_of,
+)
 from davos.core.installers.specs import conda_to_pep440
 from davos.core.loadcheck import (
     Misload,
@@ -73,6 +85,7 @@ from davos.core.loadcheck import (
     find_misload,
     find_other_checkout,
     required_dists,
+    requirements_met,
 )
 from davos.core.loaders import get_loader
 from davos.core.namespaces import finder_first, is_shared_init, owners
@@ -110,6 +123,9 @@ _resolved: set[tuple[str, str]] = set()
 _checked: dict[tuple[str, str, str], tuple[int, ...]] = {}
 # the dependencies `_check_dependencies()` has warned about
 _warned_dependencies: set[str] = set()
+# the checkout of an editable VCS install -> the commit its modules are
+# imported from (pip's dry run already checks out the one asked for)
+_checkouts: dict[str, str] = {}
 
 # the modules imported by the time `import davos` finished (by davos itself,
 # IPython, the kernel, or code that ran before): see `record_startup_modules`
@@ -355,6 +371,19 @@ def _loaded_version(
     """
     (whether a module of `canonical` is imported, the version it was loaded at).
 
+    See `_loaded_copy()`.
+    """
+    return _loaded_copy(canonical, by_dist, by_root)[:2]
+
+
+def _loaded_copy(
+    canonical: str, by_dist: dict[str, set[str]], by_root: dict[str, dict[str, str]] | None = None
+) -> tuple[bool, str | None, str | None]:
+    """
+    Whether a module of `canonical` is imported, the version it was loaded at, and from where.
+
+    The last is the directory (as on `sys.path`) that has that version.
+
     What counts is a module that `canonical` itself installed: that
     another part of a package it shares is imported (`google`) changes
     nothing for it.
@@ -381,11 +410,11 @@ def _loaded_version(
             if version is None:
                 continue
             if _has_loaded_module(canonical, root, name) is not False:
-                return True, version
+                return True, version, root
             # it is there, and only other parts of the package are imported
             shared = True
         imported = imported or not shared
-    return imported, None
+    return imported, None, None
 
 
 def _imported_at_startup(canonical: str, by_dist: dict[str, set[str]]) -> bool:
@@ -422,12 +451,16 @@ def find_conflicts(plan: InstallPlan) -> tuple[PlannedChange, ...]:
     version>)`. Installing the version that is already loaded (e.g. a
     reinstall of a dependency the parent environment has) is not a
     conflict; a new version known only after the install is (it can't
-    be shown to leave the imported package unchanged).
+    be shown to leave the imported package unchanged). For what a VCS,
+    URL or path requirement asks for, see `_requested_conflict()`.
     """
     by_dist = _modules_by_dist()
     by_root: dict[str, dict[str, str]] = {}
     conflicts = []
+    requested = plan.requested
     for change in plan.changes:
+        if requested is not None and change.name == requested.name:
+            continue
         imported, loaded = _loaded_version(change.name, by_dist, by_root)
         if imported and (
             loaded is None
@@ -435,7 +468,86 @@ def find_conflicts(plan: InstallPlan) -> tuple[PlannedChange, ...]:
             or not same_version(loaded, change.new_version)
         ):
             conflicts.append(PlannedChange(change.name, loaded, change.new_version))
-    return tuple(conflicts)
+    other = _requested_conflict(plan)
+    return tuple(conflicts) if other is None else (other, *conflicts)
+
+
+def _requested_conflict(plan: InstallPlan) -> PlannedChange | None:
+    """
+    The conflict if another copy than `plan.requested` is imported.
+
+    Its version can be the same. Then both are said with where they are
+    from: `PlannedChange(name, "1.0 (git commit 1a2b3c4d)", "1.0 (git
+    commit 5e6f7a8b)")`.
+    """
+    wanted = plan.requested
+    if wanted is None:
+        return None
+    by_dist = _modules_by_dist()
+    imported, loaded, root = _loaded_copy(wanted.name, by_dist)
+    planned = any(change.name == wanted.name for change in plan.changes)
+    if not imported or (loaded is None and not planned):
+        return None
+    from_checkout = _checkouts.get(wanted.source.path or "", wanted.source.commit)
+    source = None
+    if root is not None:
+        dist = next(iter(distributions(name=wanted.name, path=[root])), None)
+        source = source_of(dist) if dist is not None else None
+    else:
+        # an editable install whose directory has no metadata
+        for dist in distributions(name=wanted.name):
+            found, known = source_of(dist), name_and_version(dist)
+            if found is not None and found.editable and _runs_from(found, wanted.name, by_dist):
+                source, loaded = found, known[1] if known is not None else None
+                break
+    if wanted.source.is_dir and _runs_from(wanted.source, wanted.name, by_dist):
+        source = replace(wanted.source, commit=from_checkout)
+    same = source is not None and same_source(source, wanted.source) and (
+        source.commit == wanted.source.commit
+    )
+    if loaded is not None and wanted.version is not None and (
+        not same_version(loaded, wanted.version)
+    ):
+        # (an editable install whose version was changed since, too)
+        return PlannedChange(wanted.name, loaded, wanted.version) if planned or not same else None
+    if same or (wanted.source.editable and _is_beside(wanted.name, root, by_dist)):
+        # (`find_other_checkout()` finds the second case after the import)
+        return None
+    label = source.label if source is not None else root
+    old = loaded if label is None else f"{loaded or '(unknown version)'} ({label})"
+    if wanted.version is None:
+        new = f"the version of {wanted.source.label}"
+    else:
+        new = f"{wanted.version} ({wanted.source.label})"
+    return PlannedChange(wanted.name, old, new)
+
+
+def _is_beside(canonical: str, root: str | None, by_dist: dict[str, set[str]]) -> bool:
+    """Whether the imported copy of `canonical`, found in `root`, is beside the active Project."""
+    target = current_target(create=False)
+    own = own_site_dirs(target) if target is not None else []
+    beside = [folder for folder in _view_dirs(target) if folder not in own]
+    if root is not None and os.path.realpath(root) in map(os.path.realpath, beside):
+        return True
+    sources = (source_of(dist) for dist in distributions(name=canonical, path=beside))
+    return any(
+        source is not None and source.editable and _runs_from(source, canonical, by_dist)
+        for source in sources
+    )
+
+
+def _runs_from(source: Source, canonical: str, by_dist: dict[str, set[str]]) -> bool:
+    """Whether the imported modules of `canonical` are in the directory `source` itself."""
+    if source.path is None:
+        return False
+    for name in _dist_modules(canonical, by_dist):
+        module = sys.modules.get(name)
+        for root in _import_roots(module)[1] if module is not None else ():
+            inside = os.path.relpath(os.path.realpath(root), source.path)
+            # (a virtual environment in that directory has copies of its own)
+            if not {os.pardir, "site-packages"}.intersection(Path(inside).parts):
+                return True
+    return False
 
 
 @functools.cache
@@ -613,6 +725,17 @@ def _requirement(onion: Onion) -> Requirement | None:
     return None if req.url else req
 
 
+def _named(onion: Onion) -> tuple[str, tuple[str, ...], SpecifierSet | None]:
+    """The distribution the onion names (canonical), its extras and the versions allowed."""
+    req = _requirement(onion)
+    if req is not None:
+        return canonicalize_name(req.name), tuple(sorted(req.extras)), req.specifier
+    direct = parse_direct(onion.requirement, editable=onion.is_editable)
+    if direct is not None and direct.name is not None:
+        return direct.name, direct.extras, None
+    return canonicalize_name(onion.install_name), (), None
+
+
 def _forced(onion: Onion, dist: str) -> bool:
     """Whether the onion's options make the installer act even if `dist` is satisfied."""
     options = onion.options
@@ -653,7 +776,7 @@ def is_satisfied(onion: Onion) -> bool:
     distribution must be visible (`installed_view()`) at a version in
     its specifier (pre-releases included), with no option that forces
     a reinstall or upgrade. VCS, URL, path and editable requirements
-    never are.
+    never are (`_copy_there()` looks for what they ask for).
     """
     if onion.install_name in sys.stdlib_module_names:
         return True
@@ -950,6 +1073,44 @@ def _check_user_site(plan: InstallPlan, target: InstallTarget) -> None:
         )
 
 
+def _copy_there(
+    direct: DirectRequest, onion: Onion, installer: Installer, target: InstallTarget
+) -> Copy | None:
+    """
+    The installed copy that is what `direct` asks for, if nothing is left to install.
+
+    Found without the installer. That of a directory doesn't count: the
+    directory can have changed since.
+    """
+    if onion.options.get("offline"):
+        return None
+    dirs = _view_dirs(target)
+    # (uv doesn't look again at a URL it installed from either)
+    copy = find_copy(direct, dirs, trust_url=installer.name == "uv")
+    if copy is None or copy.source.is_dir or _forced(onion, copy.name):
+        return None
+    if onion.options.get("no_deps") or requirements_met(copy.name, direct.extras, dirs):
+        return copy
+    return None
+
+
+def _with_requested(plan: InstallPlan, direct: DirectRequest, target: InstallTarget) -> InstallPlan:
+    """`plan` with the distribution `direct` asks for, as far as that is known."""
+    requested = plan.requested
+    if requested is None:  # (only pip says it)
+        requested = find_copy(direct, _view_dirs(target), trust_url=True)
+        built = [c.name for c in plan.changes if c.new_version is None]
+        name = direct.name or (built[0] if len(built) == 1 else None)
+        if requested is None and name is not None:
+            version = next((c.new_version for c in plan.changes if c.name == name), None)
+            requested = Copy(name, version, direct.source)
+    elif direct.vcs is not None and direct.editable:
+        folder = requested.source.path or ""
+        source = replace(requested.source, commit=checkout_commit(folder))
+        requested = replace(requested, source=source)
+    return replace(plan, requested=requested)
+
+
 def _install(request: SmuggleRequest) -> InstallPlan | None:
     """Steps 4-7: consent, plan, conflict check, confirmation, install. The plan installed."""
     # the core module is looked up at call time, so tests (and front-ends)
@@ -968,16 +1129,36 @@ def _install(request: SmuggleRequest) -> InstallPlan | None:
     if pins is not None and installer.name in _CONDA_INSTALLERS:
         # conda pins only what the parent's conda records installed, by conda name
         pins = conda_parent_pins(pins, Path(sys.prefix), requirements)
-    if onion.is_editable and installer.name == "pip":
-        # pip checks an editable VCS requirement out into the environment
-        # in the dry run already (and always reinstalls it)
-        _check_writable(target)
-    try:
-        plan = installer.dry_run(requirements, target, args, pins=pins)
-    except InstallerError as e:
-        _note_pins(e, installer, pins)
-        raise
+    direct = None
+    if installer.name not in _CONDA_INSTALLERS:
+        direct = parse_direct(requirement or onion.requirement, editable=onion.is_editable)
+    there = _copy_there(direct, onion, installer, target) if direct is not None else None
+    if there is not None:
+        plan = InstallPlan((), requested=there)
+    else:
+        if onion.is_editable and installer.name == "pip":
+            # pip checks an editable VCS requirement out into the environment
+            # in the dry run already (and always reinstalls it)
+            _check_writable(target)
+            for folder in (target.prefix / "src").glob("*"):
+                commit = checkout_commit(str(folder))
+                if commit is not None:
+                    _checkouts.setdefault(os.path.realpath(folder), commit)
+        try:
+            plan = installer.dry_run(requirements, target, args, pins=pins)
+        except InstallerError as e:
+            _note_pins(e, installer, pins)
+            raise
+        if direct is not None:
+            plan = _with_requested(plan, direct, target)
+    requested = canonicalize_name(onion.install_name)
+    if plan.requested is not None:
+        requested = plan.requested.name
     if plan.is_noop:
+        # what is there is right, but another copy can be imported
+        other = _requested_conflict(plan)
+        if other is not None:
+            raise _conflict_error(request.name, (other,), requested)
         return None
     _check_writable(target)
     checked = _with_python_names(plan, target) if installer.name in _CONDA_INSTALLERS else plan
@@ -985,12 +1166,20 @@ def _install(request: SmuggleRequest) -> InstallPlan | None:
     _check_user_site(checked, target)
     conflicts = find_conflicts(checked)
     if conflicts:
-        raise _conflict_error(request.name, conflicts, canonicalize_name(onion.install_name))
+        raise _conflict_error(request.name, conflicts, requested)
+    if plan.requested is not None and plan.requested.source.commit is not None:
+        folder_there = plan.requested.source.path
+        if plan.requested.source.editable and folder_there is not None:
+            _checkouts[folder_there] = plan.requested.source.commit
     if config.confirm_install:
         prompt = f"davos will install into {_where(target)}:\n{plan.describe()}\nProceed?"
         if not core.prompt_input(prompt, default="y"):
             raise SmugglerError(f"package {request.top_name!r} not installed")
-    installer.install(requirements, target, args, live=not config.suppress_stdout, pins=pins)
+    live = not config.suppress_stdout
+    if not plan.anew or len(plan.changes) > 1:
+        installer.install(requirements, target, args, live=live, pins=pins)
+    if plan.anew:
+        installer.install(requirements, target, (*args, *plan.anew), live=live, pins=pins)
     _check_landed(installer, plan, target)
     if config.project is not None:
         config.project.refresh_site()
@@ -1031,15 +1220,13 @@ def _check_loaded(
     """
     from davos import config
 
-    req = _requirement(request.onion)
-    dist = canonicalize_name(req.name if req is not None else request.onion.install_name)
+    dist, extras, specifier = _named(request.onion)
     target = current_target(create=False)
     own = own_site_dirs(target) if target is not None else []
     view_dirs = _view_dirs(target)
     installed = [change.name for change in plan.changes] if plan is not None else []
     # (an editable requirement is a path: only the plan has the distribution's name)
     roots = installed if request.onion.is_editable else [dist]
-    extras = req.extras if req is not None else ()
     needed = [name for root in roots for name, _ in required_dists(root, extras, view_dirs)]
     other = find_other_checkout(
         request.name,
@@ -1053,7 +1240,7 @@ def _check_loaded(
     misload = find_misload(
         request.name,
         dist,
-        req.specifier if req is not None else None,
+        specifier,
         visible=[*(own if plan is not None else ()), *view_dirs],
         own=own,
         # (the running environment may have had two versions of something before)
@@ -1087,13 +1274,12 @@ def _check_dependencies(request: SmuggleRequest) -> None:
     target = current_target(create=False)
     if target is None or config.project is None:
         return
-    req = _requirement(request.onion)
-    dist = canonicalize_name(req.name if req is not None else request.onion.install_name)
+    dist, extras, _ = _named(request.onion)
     own = own_site_dirs(target)
     elsewhere = [entry for entry in sys.path if entry and entry not in own]
     versions: dict[str, tuple[str | None, str | None]] = {}
     accepted: dict[str, tuple[str, str]] = {}
-    for name, allowed in required_dists(dist, req.extras if req else (), _view_dirs(target)):
+    for name, allowed in required_dists(dist, extras, _view_dirs(target)):
         if name not in versions:
             wanted = next(iter(_versions_of(name, own)), None)
             suspect = wanted is not None and any(

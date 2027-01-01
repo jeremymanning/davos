@@ -41,6 +41,10 @@ def _resolve(path: str) -> str:
 
 def _split_spec(full_spec: str) -> tuple[str, str]:
     """Split a requirement into `(install_name, version_spec)`."""
+    if ' @ ' in full_spec:
+        # `name[extra] @ <url>`, spaced this way by the parser
+        name, _sep, url = full_spec.partition(' @ ')
+        return name.partition('[')[0], f'@ {url}'
     if '+' in full_spec:
         # installing from local/remote VCS: `@<ref>` (not a setuptools
         # extra) is the version spec and is removed from the name
@@ -121,7 +125,10 @@ class Onion:
         args_str = ' '.join(args_str.split())
         parser = get_parser(installer)
         parsed = dict(vars(parser.parse_args(args_str.split())))
-        requirement = parsed.pop('spec').strip("'\"")
+        spec = parsed.pop('spec')
+        # (`name @ <url>` has no quotes around it here, but can end in one
+        # of its environment marker's)
+        requirement = spec if ' @ ' in spec else spec.strip("'\"")
         is_editable = parsed.pop('editable', False)
         options = {
             dest: tuple(value) if isinstance(value, list) else value

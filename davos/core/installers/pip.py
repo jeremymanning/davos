@@ -13,8 +13,11 @@ import sys
 import tempfile
 from pathlib import Path
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from importlib.metadata import distributions
 from typing import ClassVar, Final
 
+from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from davos.core.exceptions import InstallerError, UnsafeTargetError
@@ -25,6 +28,14 @@ from davos.core.installers.base import (
     InstallTarget,
     installer_env,
     same_path,
+    visible_site_dirs,
+)
+from davos.core.installers.sources import (
+    Copy,
+    parse_direct,
+    same_source,
+    source_from,
+    source_of,
 )
 from davos.core.onion import InstallerName
 from davos.core.process import run_command
@@ -417,21 +428,50 @@ class PipInstaller(Installer):
         pins: Mapping[str, str] | None = None,
     ) -> InstallPlan:
         self._check_configuration(target, args)
+        new, requested = self._report(requirements, target, args)
+        anew: tuple[str, ...] = ()
+        if requested is None and any(parse_direct(req) is not None for req in requirements):
+            # pip takes any copy of the same version for what a URL asks for,
+            # wherever that copy is from: ask it what the URL has
+            probe = [*args, "--ignore-installed", "--no-deps"]
+            _, requested = self._report(requirements, target, probe)
+            if requested is not None:
+                dirs = visible_site_dirs(target)
+                dist = next(iter(distributions(name=requested.name, path=dirs)), None)
+                installed = source_of(dist) if dist is not None else None
+                if installed is None or not same_source(installed, requested.source):
+                    new[requested.name] = requested.version
+                    anew = ("--force-reinstall", "--no-deps")
+        plan = self._plan_from_new_versions(new, target)
+        return replace(plan, requested=requested, anew=anew)
+
+    def _report(
+        self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str]
+    ) -> tuple[dict[str, str | None], Copy | None]:
+        """
+        What pip would install (name -> version), according to a dry run.
+
+        Also the one of them that a VCS, URL or path requirement asks for.
+        """
         with tempfile.TemporaryDirectory(prefix="davos-pip-") as tmp:
             report_file = Path(tmp) / "report.json"
             extra = ["--dry-run", "--quiet", "--report", str(report_file)]
             cmd = self._command(requirements, target, args, extra)
             self._run(cmd, live=False)
+            new: dict[str, str | None] = {}
+            requested = None
             try:
                 report = json.loads(report_file.read_text(encoding="utf-8"))
-                new = {
-                    item["metadata"]["name"]: item["metadata"]["version"]
-                    for item in report["install"]
-                }
+                for item in report["install"]:
+                    name, version = item["metadata"]["name"], item["metadata"]["version"]
+                    new[name] = version
+                    source = source_from(item["download_info"])
+                    if item["requested"] and item["is_direct"] and source is not None:
+                        requested = Copy(canonicalize_name(name), version, source)
             except (OSError, ValueError, KeyError, TypeError) as e:
-                version, _ = self._version()
-                raise self._unreadable_output(cmd, "installation report", version, e) from e
-        return self._plan_from_new_versions(new, target)
+                found, _ = self._version()
+                raise self._unreadable_output(cmd, "installation report", found, e) from e
+        return new, requested
 
     def install(
         self,

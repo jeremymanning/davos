@@ -332,7 +332,7 @@ def test_cancelled_restart_times_out_with_note(notebook_page):
 
     Run again at once, the cell asks again. The page ignores what a kernel process asks up to 10 s after its restart
     ended or failed, but a cancelled restart doesn't count: so the second request is made well within 10 s of Cancel
-    (review 16, M2: davos's wait is 3 s, and nothing is waited for between its note and the second run)."""
+    (review 16, M2: davos's wait is 3 s, and between its note and the second run only the cell's end is waited for)."""
     page = notebook_page("lab", [c0.replace("davos.auto_rerun = True", "davos.auto_rerun = True; davos.restart_timeout = 3"), c1, c2])
     pid1 = start_conflict(page)
 
@@ -342,6 +342,9 @@ def test_cancelled_restart_times_out_with_note(notebook_page):
                  message=lambda: f"{cell_outputs(page)}\n{page_log(page)}")
         assert "ImportedPackageConflictError" in cell_outputs(page)[1]
         assert restart_requests(page) == [], page_log(page)
+        # the error is shown a moment before the cell ends, and ipykernel aborts a cell that reaches it in between
+        # (the cells queued after a failed one don't run): that one would never ask (wave 24)
+        wait_idle(page)
 
     cancel_and_wait_for_the_note()
     run_cell(page, 1, wait=False)

@@ -34,7 +34,20 @@ from argparse import (
     SUPPRESS
 )
 
+from packaging.markers import InvalidMarker, Marker
+
 from davos.core.exceptions import OnionArgumentError, OnionParserError
+
+
+# `name[extra] @ <url>` (PEP 508), and what follows it. The spaces are
+# optional, except that one comes before what ends the URL.
+_DIRECT_REFERENCE_RE = re.compile(
+    r'''(?<!\S)(?P<quote>['"]?)'''
+    r'(?P<name>[A-Za-z0-9](?:[\w.-]*[A-Za-z0-9])?) ?(?P<extras>\[[^\]]*\])?'
+    r' ?@ ?(?P<url>[A-Za-z][\w+.-]+:[^\s\'"]+)(?P<rest>.*)'
+)
+# the options after an unquoted environment marker
+_NEXT_OPTION_RE = re.compile(r' (?=-)')
 
 
 class OnionParser(ArgumentParser):
@@ -153,6 +166,7 @@ class OnionParser(ArgumentParser):
         args = list(args)
         self._args = ' '.join(args)
         try:
+            args = self._join_direct_reference(args)
             ns, extras = super().parse_known_args(args=args,
                                                   namespace=namespace)
         except (ArgumentError, ArgumentTypeError) as e:
@@ -184,6 +198,68 @@ class OnionParser(ArgumentParser):
         finally:
             # noinspection PyAttributeOutsideInit
             self._args = None
+
+    def _join_direct_reference(self, args):
+        """
+        `args` with a `name[extra] @ <url>` requirement as one argument.
+
+        An environment marker (`; python_version >= "3.12"`) is part of
+        it. One that is false here is an error: the installer would
+        install nothing.
+        """
+        text = ' '.join(args)
+        match = _DIRECT_REFERENCE_RE.search(text)
+        if match is None:
+            return args
+        if not any(isinstance(a, EditableAction) for a in self._actions):
+            tool = self.prog.partition(' ')[0]
+            raise OnionArgumentError(
+                msg=f"{tool} can't install '<name> @ <url>'. Use a 'pip:' or "
+                    "'uv:' onion comment for it",
+                argument=match['url'],
+                onion_txt=text
+            )
+        quote, rest = match['quote'], match['rest']
+        if quote:
+            rest, closed, after = rest.partition(quote)
+            if not closed or after[:1].strip():
+                raise OnionArgumentError(msg='No closing quotation',
+                                         argument=match['url'],
+                                         onion_txt=text)
+        elif rest.startswith(' ;'):
+            rest, *options = _NEXT_OPTION_RE.split(rest, maxsplit=1)
+            after = ''.join(options)
+        else:
+            rest, after = '', rest
+        requirement = (f"{match['name']}{(match['extras'] or '').replace(' ', '')}"
+                       f" @ {match['url']}")
+        if rest.strip():
+            requirement += f' ; {self._checked_marker(rest, text)}'
+        return [*text[:match.start()].split(), requirement, *after.split()]
+
+    @staticmethod
+    def _checked_marker(rest, text):
+        """The environment marker in `rest` (what follows a URL), if it is true here."""
+        separator, _, marker_text = rest.strip().partition(';')
+        try:
+            if separator:
+                raise InvalidMarker(f"unexpected {separator!r} after the URL")
+            marker = Marker(marker_text.strip())
+        except InvalidMarker as e:
+            reason = str(e).partition('\n')[0]
+            raise OnionArgumentError(
+                msg=f"Invalid environment marker: {reason}",
+                argument=rest.strip(),
+                onion_txt=text
+            ) from None
+        if not marker.evaluate({'extra': ''}):
+            raise OnionArgumentError(
+                msg=f"The environment marker '{marker}' is false here, so "
+                    "nothing would be installed",
+                argument=rest.strip(),
+                onion_txt=text
+            )
+        return str(marker)
 
     def _reject_dash_values(self, ns):
         """

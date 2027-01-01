@@ -10,6 +10,7 @@ from typing import ClassVar, Final, Literal
 from packaging.version import Version
 
 from davos.core.exceptions import InstallerError
+from davos.core.installers.sources import Copy
 from davos.core.onion import InstallerName
 
 __all__ = [
@@ -67,6 +68,8 @@ class PlannedChange:
 @dataclass(frozen=True)
 class InstallPlan:
     changes: tuple[PlannedChange, ...]
+    requested: Copy | None = ...
+    anew: tuple[str, ...] = ...
     @property
     def is_noop(self) -> bool: ...
     def describe(self) -> str: ...

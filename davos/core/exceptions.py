@@ -256,7 +256,8 @@ class ImportedPackageConflictError(SmugglerError):
     conflicts : tuple of davos.core.installers.base.PlannedChange
         Each imported distribution, with the version that is loaded
         (`old_version`) and the version smuggling would give it
-        (`new_version`).
+        (`new_version`). If only the commit, URL or directory differs,
+        both have it after the version, in parentheses.
     """
 
     def __init__(self, msg, conflicts):

@@ -325,3 +325,46 @@ def test_cache_key_keeps_value_order_of_repeated_options():
     assert (
         Onion.parse("uv: --no-deps -U tabulate").cache_key == Onion.parse("uv: -U --no-deps tabulate").cache_key
     )
+
+
+URL = "git+https://github.com/org/pkg@8b2168b6"
+
+
+@pytest.mark.parametrize("installer", ["pip", "uv"])
+@pytest.mark.parametrize(("text", "requirement"), [
+    (f"pkg[x] @ {URL}", f"pkg[x] @ {URL}"),
+    (f"'pkg[x] @ {URL}'", f"pkg[x] @ {URL}"),
+    (f'"pkg[x]@{URL}"', f"pkg[x] @ {URL}"),
+    (f"pkg[x, y]@ {URL}#subdirectory=a/b", f"pkg[x,y] @ {URL}#subdirectory=a/b"),
+    ("pkg @ https://h.org/pkg-1-py3-none-any.whl", "pkg @ https://h.org/pkg-1-py3-none-any.whl"),
+    (f"pkg @ {URL} ; python_version >= '3.8'", f'pkg @ {URL} ; python_version >= "3.8"'),
+    (f"""'pkg @ {URL} ; python_version >= "3.8" and os_name != "x"'""",
+     f'pkg @ {URL} ; python_version >= "3.8" and os_name != "x"'),
+])
+def test_direct_reference(installer, text, requirement):
+    """R24-M1: one requirement however it is spaced and quoted, with options on both sides."""
+    for onion in (f"{installer}: {text}", f"{installer}: --no-index {text} -f here"):
+        o = Onion.parse(onion)
+        assert (o.requirement, o.install_name, o.is_editable) == (requirement, "pkg", False)
+        assert o.version_spec == requirement.partition(" ")[2]
+    assert dict(o.options) == {"no_index": True, "find_links": ("here",)}
+    assert Onion.parse(f"{installer}: {text}").cache_key == Onion.parse(f"{installer}: {requirement}").cache_key
+    editable = Onion.parse(f"{installer}: -e {text} --no-deps")
+    assert (editable.requirement, editable.is_editable) == (requirement, True) and editable.options["no_deps"]
+
+
+@pytest.mark.parametrize(("onion", "message"), [
+    (f"pip: 'pkg @ {URL}", "No closing quotation"),
+    (f"pip: 'pkg @ {URL}'x", "No closing quotation"),
+    (f"uv: 'pkg @ {URL} extra'", "Invalid environment marker: unexpected 'extra' after the URL"),
+    (f"pip: pkg @ {URL} extra", "Unrecognized arguments: extra"),
+    (f"pip: pkg @ {URL} ; python", "Invalid environment marker"),
+    (f"pip: pkg @ {URL} ; python_version < '3'", """The environment marker 'python_version < "3"' is false here"""),
+    (f"pip: pkg @ {URL} -t /x", "reserved by davos"),
+    (f"conda: pkg[x] @ {URL}", "conda can't install '<name> @ <url>'. Use a 'pip:' or 'uv:' onion comment for it"),
+    (f"mamba: 'pkg @ {URL}'", "mamba can't install '<name> @ <url>'"),
+])
+def test_direct_reference_errors(onion, message):
+    with pytest.raises(OnionArgumentError) as e:
+        Onion.parse(onion)
+    assert message in str(e.value)

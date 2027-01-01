@@ -11,7 +11,9 @@ returned without a word.
 It compares what is smuggled and the modules imported by that smuggle.
 For a package that it only depends on, and that was imported before,
 `required_dists()` says which versions will do. Two copies of the same
-version are told apart only for editable installs (`find_other_checkout()`).
+version are told apart here only for editable installs (`find_other_checkout()`);
+for what a VCS, URL or path requirement asks for, the engine does it before
+the import (`davos.core.installers.sources`).
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ from davos.core.installers.base import (
     requirements_of,
     same_version,
     version_in,
+    versions_in,
 )
 from davos.core.namespaces import is_shared_init, module_attribute, module_file, owners
 
@@ -47,6 +50,7 @@ __all__ = [
     "find_misload",
     "find_other_checkout",
     "required_dists",
+    "requirements_met",
 ]
 
 
@@ -104,6 +108,18 @@ def required_dists(
             if needed not in seen:
                 seen.add(needed)
                 waiting.append(needed)
+
+
+def requirements_met(dist: str, extras: Iterable[str], dirs: Sequence[str]) -> bool:
+    """Whether all that `dist` needs (with `extras`) is installed in `dirs`, as needed."""
+    there = versions_in(dirs)
+    for name, allowed in required_dists(dist, extras, dirs):
+        try:
+            if name not in there or not allowed.contains(Version(there[name]), prereleases=True):
+                return False
+        except InvalidVersion:
+            return False
+    return True
 
 
 class _Copy:    # pylint: disable=too-few-public-methods
