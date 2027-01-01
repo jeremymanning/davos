@@ -92,15 +92,29 @@ def repo(tmp_path) -> Repo:
     return Repo(tmp_path / "repo")
 
 
+def _python_with_davos(folder: Path, *pip: str) -> Path:
+    subprocess.run([sys.executable, "-m", "venv", str(folder)], check=True)
+    python = folder / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    for what in ([str(REPO)], pip):
+        if what:
+            subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", *what], check=True,
+                           capture_output=True, text=True)
+    return python
+
+
 @pytest.fixture(scope="module")
 def src_python(tmp_path_factory) -> Path:
-    """A Python with davos and pip."""
-    venv = tmp_path_factory.mktemp("src-python") / "venv"
-    subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
-    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", str(REPO)], check=True,
-                   capture_output=True, text=True)
-    return python
+    """A Python with davos and the pip that comes with it."""
+    return _python_with_davos(tmp_path_factory.mktemp("src-python") / "venv")
+
+
+@pytest.fixture(scope="module")
+def new_pip_python(tmp_path_factory) -> Path:
+    """A Python with davos and a pip that knows every form of `name[extra] @ <url>`.
+
+    pip before 24.1 refuses it with `git+file:`, and pip before 25.3 after `-e`.
+    """
+    return _python_with_davos(tmp_path_factory.mktemp("new-pip") / "venv", "pip>=25.3")
 
 
 PRELUDE = """
@@ -352,7 +366,7 @@ def test_conda_project(src_run, conda_parent, repo, installer):
 @pytest.mark.parametrize("quote", ["", '"', "'"])
 @pytest.mark.parametrize("kind", ["git", "marker", "wheel", "subdirectory", "editable"])
 @pytest.mark.parametrize("installer", INSTALLERS)
-def test_extra_of_a_direct_reference(src_run, repo, tmp_path, installer, kind, quote):
+def test_extra_of_a_direct_reference(src_run, new_pip_python, repo, tmp_path, installer, kind, quote):
     """R24-M1: `name[extra] @ <url>` installs the extra's packages, also when the package is there without them."""
     _wheel(tmp_path, "gadget", "3.0", {"gadget.py": ""})
     plain, expected = repo.at(repo.c2), "c2"
@@ -370,15 +384,26 @@ def test_extra_of_a_direct_reference(src_run, repo, tmp_path, installer, kind, q
     onion = f"{installer}: {flag}{quote}samever[widget] @ {plain}{marker}{quote} --no-index --find-links={tmp_path}"
     look = "import importlib.util\nout['gadget'] = importlib.util.find_spec('gadget') is not None"
     bare = f"{installer}: {flag}samever @ {plain}"
-    assert src_run(f"import davos\nout['x'] = smuggle({bare!r})[0]\n{look}") == {"x": expected, "gadget": False}
+    res = src_run(f"import davos\nout['x'] = smuggle({bare!r})[0]\n{look}", python=new_pip_python)
+    assert res == {"x": expected, "gadget": False}
     code = f"import davos\nout['x'] = smuggle({onion!r})\nout['n'] = len(RUNS)\n{look}"
-    res = src_run(code)
+    res = src_run(code, python=new_pip_python)
     assert res["x"][0] == expected, res
     assert res["gadget"] is True and res["n"]
-    res = src_run(code)
+    res = src_run(code, python=new_pip_python)
     assert res["x"][0] == expected and res["gadget"] is True
     if kind in ("git", "marker", "subdirectory"):
         assert res["n"] == 0
+
+
+def test_direct_reference_that_an_older_pip_refuses(src_run, repo, tmp_path):
+    """R24-M1: its own error is shown."""
+    python = _python_with_davos(tmp_path / "old-pip", "pip==24.0")
+    res = src_run(f"import davos\nout['git'] = smuggle('pip: samever[widget] @ {repo.at(repo.c2)}')\n"
+                  f"out['editable'] = smuggle('pip: -e samever[widget] @ {repo.folder.as_uri()}')", python=python)
+    assert {kind for kind, _ in res.values()} == {"InstallerError"}
+    assert "Invalid requirement: 'samever[widget] @ git+file:" in res["git"][1], res["git"]
+    assert "is not a valid editable requirement" in res["editable"][1], res["editable"]
 
 
 @pytest.mark.parametrize(("text", "expected"), [

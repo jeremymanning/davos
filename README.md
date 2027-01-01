@@ -523,9 +523,9 @@ for the given `installer` program. For example, [`pip`](https://pip.pypa.io/en/s
 [local](https://pip.pypa.io/en/stable/cli/pip_install/#local-project-installs),
 [editable](https://pip.pypa.io/en/stable/cli/pip_install/#editable-installs), and
 [VCS-based](https://pip.pypa.io/en/stable/topics/vcs-support) installation. To request a package's extras together with
-a URL, write `name[extra] @ <url>`, with or without quotes (`pip` and `uv` only), e.g.,
-`# pip: mypkg[extra] @ git+https://github.com/username/reponame.git@v1.0`. An environment marker may follow the URL,
-after a space and a semicolon.
+a URL, write `name[extra] @ <url>`, with or without quotes (`pip` and `uv` only; after `-e`, `pip` needs to be 25.3 or
+later), e.g., `# pip: mypkg[extra] @ git+https://github.com/username/reponame.git@v1.0`. An environment marker may
+follow the URL, after a space and a semicolon.
 
 Less formally, **an onion comment simply consists of two parts, separated by a colon**:
 1. the name of the installer program (e.g., [`pip`](https://pip.pypa.io/en/stable/))
