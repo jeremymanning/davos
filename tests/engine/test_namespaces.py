@@ -246,10 +246,10 @@ out['conflict'] = smuggle('{ns}.part', '{ns}-part')
 
 def test_native_namespace_and_a_part_with_an_init_file(ns_run):
     """Python takes the Project's `__init__.py` for another package, and stops following `sys.path`."""
-    res = ns_run("import nsnative.core, nsnative.part\nbefore = paths('nsnative')\nimport davos\n"
+    res = ns_run("import nsnative.core, nsnative.part\nbefore, own = paths('nsnative'), nsnative.__path__\nimport davos\n"
                  "out['old'] = smuggle('nsnative.old', 'nsnative-old')\nimport nsnative.cloud.first\n"
-                 "davos.project = None\nout['off'] = [paths('nsnative') == before, type(nsnative.__path__).__name__]")
-    assert res == {"old": ["2.0", True], "off": [True, "_NamespacePath"]}
+                 "davos.project = None\nout['off'] = [paths('nsnative') == before, nsnative.__path__ is own]")
+    assert res == {"old": ["2.0", True], "off": [True, True]}
 
 
 def test_pth_file_that_adds_to_a_namespace(ns_run):
