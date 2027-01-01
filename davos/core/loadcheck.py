@@ -23,6 +23,7 @@ import re
 import sys
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from importlib.metadata import Distribution, distributions
+from pathlib import Path
 from types import ModuleType
 from typing import NamedTuple
 from urllib.parse import urlsplit
@@ -290,7 +291,10 @@ def find_other_checkout(
     """
     elsewhere = [folder for folder in visible if folder not in own]
     imported: dict[str, _Imported | None] = {}
-    for dist in distributions(path=list(own)):
+    # (few distributions have that file, so none of the others' files are read)
+    found_in = [Path(folder).glob("*.dist-info/direct_url.json") for folder in own]
+    for file_there in (file for files in found_in for file in files):
+        dist = Distribution.at(file_there.parent)
         checkout, known = _checkout_of(dist), name_and_version(dist)
         if checkout is None or known is None:
             continue

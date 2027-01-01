@@ -819,6 +819,7 @@ from davos.core.installers import base
 from davos.core.installers.base import InstallPlan, PlannedChange
 from davos.core.onion import Onion
 target = davos.project.ensure_env()
+IN_THE_PROJECT
 reads, on = collections.Counter(), False
 def hook(event, args):
     if on and event == 'open' and isinstance(args[0], str) and '-info' in args[0]:
@@ -850,10 +851,11 @@ print('AGAIN', True, *count)
 """
 
 
-def test_each_site_packages_directory_is_read_once(run_script):
+@pytest.mark.parametrize("first", ["", "davos.smuggle('termcolor', 'pip: termcolor==2.3.0 --ignore-installed')"])
+def test_each_site_packages_directory_is_read_once(run_script, first):
     """Counted with the interpreter's own audit events: the METADATA of each distribution is opened a fixed number of
-    times, however many distributions are imported; a smuggle that installs nothing reads only its own one's files."""
-    r = run_script(_COUNT_READS)
+    times, however many distributions are imported; a smuggle that installs nothing reads only its own one's files, whatever the Project has (a conda one has pip from the start)."""
+    r = run_script(_COUNT_READS.replace("IN_THE_PROJECT", first))
     assert r.returncode == 0, r.stderr
     found = {line.split()[0]: line.split()[1:] for line in r.stdout.splitlines() if line.split()[0].isupper()}
     # (`packages_distributions()` opens it once per module; once per imported distribution would be over 60)
