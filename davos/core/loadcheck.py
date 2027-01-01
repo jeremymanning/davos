@@ -23,7 +23,6 @@ import re
 import sys
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from importlib.metadata import Distribution, distributions
-from pathlib import Path
 from types import ModuleType
 from typing import NamedTuple
 from urllib.parse import urlsplit
@@ -280,25 +279,28 @@ def _checkout_of(dist: Distribution) -> str | None:
 
 
 def find_other_checkout(
-    name: str, new: Collection[str], own: Sequence[str], visible: Sequence[str]
+    name: str,
+    dists: Iterable[str],
+    *,
+    visible: Sequence[str],
+    own: Sequence[str],
+    new: Collection[str],
 ) -> OtherCheckout | None:
     """
     The first module that should be from an editable install in `own`, but is from another copy.
 
     That copy is beside davos (in a directory of `visible` that isn't in
     `own`), often at the same version: another checkout, or an ordinary
-    install. Looked at are `name`, what it is in, and the modules in `new`.
+    install. Looked at are `dists` (canonical names), and of the modules
+    `name`, what it is in, and those in `new`.
     """
     elsewhere = [folder for folder in visible if folder not in own]
     imported: dict[str, _Imported | None] = {}
-    # (few distributions have that file, so none of the others' files are read)
-    found_in = [Path(folder).glob("*.dist-info/direct_url.json") for folder in own]
-    for file_there in (file for files in found_in for file in files):
-        dist = Distribution.at(file_there.parent)
-        checkout, known = _checkout_of(dist), name_and_version(dist)
-        if checkout is None or known is None:
+    for canonical in dict.fromkeys(dists):
+        dist = next(iter(distributions(name=canonical, path=list(own))), None)
+        checkout = _checkout_of(dist) if dist is not None else None
+        if checkout is None:
             continue
-        canonical = canonicalize_name(known[0])
         # where each copy has its modules, and the copy itself if it lists them
         places: dict[str, _Copy | None] = {checkout: None}
         for other in distributions(name=canonical, path=elsewhere):

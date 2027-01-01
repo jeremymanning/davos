@@ -1035,14 +1035,26 @@ def _check_loaded(
     dist = canonicalize_name(req.name if req is not None else request.onion.install_name)
     target = current_target(create=False)
     own = own_site_dirs(target) if target is not None else []
-    other = find_other_checkout(request.name, sys.modules.keys() - before, own, _view_dirs(target))
+    view_dirs = _view_dirs(target)
+    installed = [change.name for change in plan.changes] if plan is not None else []
+    # (an editable requirement is a path: only the plan has the distribution's name)
+    roots = installed if request.onion.is_editable else [dist]
+    extras = req.extras if req is not None else ()
+    needed = [name for root in roots for name, _ in required_dists(root, extras, view_dirs)]
+    other = find_other_checkout(
+        request.name,
+        [dist, *installed, *needed],
+        visible=view_dirs,
+        own=own,
+        new=sys.modules.keys() - before,
+    )
     if other is not None:
         raise SmugglerError(_other_checkout_message(other, before))
     misload = find_misload(
         request.name,
         dist,
         req.specifier if req is not None else None,
-        visible=[*(own if plan is not None else ()), *_view_dirs(target)],
+        visible=[*(own if plan is not None else ()), *view_dirs],
         own=own,
         # (the running environment may have had two versions of something before)
         planned=None if config.project is not None

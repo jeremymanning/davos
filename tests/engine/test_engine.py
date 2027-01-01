@@ -851,7 +851,16 @@ print('AGAIN', True, *count)
 """
 
 
-@pytest.mark.parametrize("first", ["", "davos.smuggle('termcolor', 'pip: termcolor==2.3.0 --ignore-installed')"])
+_TERMCOLOR_URL = ("https://files.pythonhosted.org/packages/67/e1/434566ffce04448192369c1a282931cf4ae593e91907558eaecd2e9f2801/"
+                  "termcolor-2.3.0-py3-none-any.whl")
+
+
+@pytest.mark.parametrize("first", [
+    "",
+    "davos.smuggle('termcolor', 'pip: termcolor==2.3.0 --ignore-installed')",
+    # (this one has a `direct_url.json`, as conda's pip has)
+    f"davos.smuggle('termcolor', 'pip: {_TERMCOLOR_URL} --ignore-installed')",
+], ids=["empty", "index", "url"])
 def test_each_site_packages_directory_is_read_once(run_script, first):
     """Counted with the interpreter's own audit events: the METADATA of each distribution is opened a fixed number of
     times, however many distributions are imported; a smuggle that installs nothing reads only its own one's files, whatever the Project has (a conda one has pip from the start)."""
