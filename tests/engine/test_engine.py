@@ -876,7 +876,10 @@ def test_what_was_just_installed_is_seen(run_script):
         "import davos\nfrom davos.core import engine\n"
         "from davos.core.exceptions import ImportedPackageConflictError\n"
         "def seen():\n    return engine.installed_view().get('termcolor'), engine.loaded_version('termcolor')\n"
-        "print(seen())\n"
+        # the Project's parent can have a termcolor of its own (as Colab does)
+        "from importlib import metadata\n"
+        "parent = [d.version for d in metadata.distributions(name='termcolor')]\n"
+        "assert seen() == (parent[0] if parent else None, None), parent\n"
         "davos.smuggle('termcolor', 'pip: termcolor==2.3.0')\nprint(seen())\n"
         "try:\n    davos.smuggle('termcolor', 'pip: termcolor==2.4.0')\n"
         "except ImportedPackageConflictError as e:\n    print([(c.old_version, c.new_version) for c in e.conflicts])\n"
@@ -885,4 +888,4 @@ def test_what_was_just_installed_is_seen(run_script):
     )
     assert r.returncode == 0, r.stderr
     lines = [line for line in r.stdout.splitlines() if line[0] in "(["]
-    assert lines == ["(None, None)", "('2.3.0', '2.3.0')", "[('2.3.0', '2.4.0')]", "('2.4.0', '2.4.0')"], r.stdout
+    assert lines == ["('2.3.0', '2.3.0')", "[('2.3.0', '2.4.0')]", "('2.4.0', '2.4.0')"], r.stdout
