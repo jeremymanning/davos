@@ -8,9 +8,12 @@ import http.server
 import json
 import os
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -18,6 +21,7 @@ from typing import Any
 import pytest
 
 from davos.core.installers.sources import Source, _remote_commit, parse_direct, same_source, source_from
+from davos.core.installers.uv import MIN_UV_VERSION
 
 from .helpers import REPO
 from .test_namespaces import _wheel
@@ -335,6 +339,236 @@ def test_changed_commit_of_an_editable_checkout(src_run, repo):
     assert res["second"][0] == res["option"][0] == "c2"
 
 
+@pytest.mark.parametrize("fragment", ["", "&subdirectory=sub"])
+@pytest.mark.parametrize("ref", ["full", "short", "main", "v1"])
+def test_imported_editable_checkout_is_left_alone(src_run, repo, ref, fragment):
+    """R25-M2: another commit is refused before pip's dry run checks it out, so the old onion still works after it."""
+    _git(repo.folder, "tag", "v1")
+    if fragment:
+        # (that of the top folder would import)
+        for commit in ("c3", "c4"):
+            (repo.folder / "sub/samever").mkdir(exist_ok=True)
+            repo.commit(commit)
+        repo.c1, repo.c2 = (_git(repo.folder, "rev-parse", r) for r in ("HEAD~1", "HEAD"))
+        _git(repo.folder, "tag", "-f", "v1")
+    at = {"full": repo.c2, "short": repo.c2[:8]}.get(ref, ref)
+    first, second = (f"pip: -e {repo.at(c, 'egg=samever' + fragment)}" for c in (repo.c1, at))
+    code = f"""
+import davos, subprocess
+def head():
+    folder = davos.project.env_dir / 'src/samever'
+    return subprocess.run(['git', '-C', str(folder), 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+for name, onion in (('first', {first!r}), ('second', {second!r}), ('back', {first!r}), ('other', {first + ' --no-deps'!r})):
+    out[name] = smuggle(onion)
+    out[name + ' head'] = head()
+"""
+    res = src_run(code)
+    _conflict(res["second"], f"samever 1.0 (git commit {repo.c1[:8]})", f"1.0 (git commit {repo.c2[:8]})")
+    assert {res[f"{name} head"] for name in ("first", "second", "back", "other")} == {repo.c1}
+    assert res["first"] == res["back"] == res["other"] and res["first"][0].endswith("c3" if fragment else "c1"), res
+    # not imported: the other commit is checked out and loaded; the branch or tag is then the one imported
+    res = src_run(f"import davos\nout['x'] = smuggle({second!r})\nout['again'] = smuggle({second + ' --no-deps'!r})")
+    assert res["x"] == res["again"] and res["x"][0].endswith("c4" if fragment else "c2"), res
+
+
+def test_imported_editable_checkout_and_a_repository_that_is_gone(src_run, repo):
+    """R25-M2: what a branch names can't be looked up: pip's own error, and the checkout stays as it is."""
+    first, second = (f"pip: -e {repo.at(c, 'egg=samever')}" for c in (repo.c1, "main"))
+    res = src_run(f"""
+import davos, os, subprocess
+out['first'] = smuggle({first!r})
+os.rename({str(repo.folder)!r}, {str(repo.folder) + '-gone'!r})
+out['second'] = smuggle({second!r})
+folder = str(davos.project.env_dir / 'src/samever')
+out['head'] = subprocess.run(['git', '-C', folder, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+out['back'] = smuggle({first!r})
+""")
+    assert res["second"][0] == "InstallerError" and "git" in res["second"][1], res
+    assert res["head"] == repo.c1 and res["first"] == res["back"] and res["first"][0] == "c1"
+
+
+def test_uv_refuses_an_editable_repository(src_run, repo):
+    """R25-M2: uv never has a checkout that an install could change."""
+    res = src_run(f"import davos\nout['x'] = smuggle('uv: -e {repo.at(repo.c1, 'egg=samever')}')")
+    assert res["x"][0] == "InstallerError" and "Git sources cannot be editable" in res["x"][1], res
+
+
+@pytest.fixture(scope="module")
+def oldest_uv(tmp_path_factory) -> Path:
+    """The oldest uv that davos supports."""
+    # (an environment of its own: with `--prefix`, pip uninstalls the uv of the running one)
+    folder = tmp_path_factory.mktemp("oldest-uv") / "venv"
+    subprocess.run([sys.executable, "-m", "venv", str(folder)], check=True)
+    scripts = folder / ("Scripts" if os.name == "nt" else "bin")
+    subprocess.run([str(scripts / "python"), "-m", "pip", "install", "-q", "--disable-pip-version-check",
+                    f"uv=={MIN_UV_VERSION}"], check=True, capture_output=True)
+    return scripts / ("uv.exe" if os.name == "nt" else "uv")
+
+
+SOURCES = ["git+http", "git+file", "http zip", "http sdist"]
+
+
+@pytest.fixture(params=["installed", "oldest"])
+def unnamed(request, served, tmp_path, src_python) -> tuple[dict[str, str], Callable[..., None], Callable[..., str]]:
+    """For a uv onion without the distribution's name: the environment, a function that fills uv's cache, and the URLs.
+
+    What uv's plan says depends on its cache (each test has its own): a
+    version only if uv has built that commit or archive before.
+    """
+    folder, url = served
+    uv = request.getfixturevalue("uv_exe" if request.param == "installed" else "oldest_uv")
+    env = {"PATH": f"{uv.parent}{os.pathsep}{os.environ['PATH']}", "UV_CACHE_DIR": str(tmp_path / "uv-cache")}
+    repo = Repo(folder / "repo")
+    _git(repo.folder, "update-server-info")  # (so that a plain HTTP server will do)
+    for where in ("c1", "c2"):
+        # (gadget is a dependency of these, not only an extra)
+        project = _project(tmp_path / "archives" / where / "samever-1.0", where)
+        backend = project / "backend.py"
+        backend.write_text(backend.read_text().replace("; extra == 'widget'", ""))
+        for kind in ("zip", "gztar"):
+            shutil.make_archive(str(folder / f"samever-{where}"), kind, tmp_path / "archives" / where)
+
+    def at(source: str, which: int) -> str:
+        commit = (repo.c1, repo.c2)[which - 1]
+        return {"git+http": f"git+{url}/repo/.git@{commit}", "git+file": repo.at(commit),
+                "http zip": f"{url}/samever-c{which}.zip", "http sdist": f"{url}/samever-c{which}.tar.gz"}[source]
+
+    def fill(*urls: str) -> None:
+        for number, what in enumerate(urls):
+            subprocess.run([str(uv), "pip", "install", "-q", "--no-config", "--no-deps", "--python", str(src_python),
+                            "--target", str(tmp_path / f"fill{number}"), what],
+                           check=True, capture_output=True, env={**os.environ, **env})
+
+    return env, fill, at
+
+
+RECORD = """
+def record():
+    site = next(iter(davos.project.env_dir.rglob('site-packages')))
+    found = [f.read_text() for f in site.glob('samever-1.0.dist-info/direct_url.json')]
+    return [found, (site / 'samever').exists(), (site / 'gadget').exists()]
+"""
+
+
+@pytest.mark.parametrize("cache", ["empty", "filled"])
+@pytest.mark.parametrize("source", SOURCES)
+def test_unnamed_url_with_uv(src_run, unnamed, tmp_path, source, cache):
+    """R25-I1: an error while another copy is imported, whether or not uv's plan gives the version."""
+    env, fill, at = unnamed
+    _wheel(tmp_path, "gadget", "1.0", {"gadget/__init__.py": ""})
+    options = f"--find-links={tmp_path}"
+    first, second = (f"uv: {at(source, n)} {options}" for n in (1, 2))
+    if cache == "filled":
+        fill(at(source, 1), at(source, 2))
+    res = src_run(f"""
+import davos
+{RECORD}
+out['first'] = smuggle({first!r})
+out['before'] = record()
+out['second'] = smuggle({second!r})
+out['after'] = record()
+out['back'] = smuggle({first!r})
+out['option'] = smuggle({first + ' --no-build-isolation'!r})
+""", **env)
+    assert res["first"] == res["back"] == res["option"] == ["c1", "project"], res
+    _conflict(res["second"], "samever 1.0 (", repr(at(source, 2).rpartition("@")[2][:8])[1:-1])
+    assert res["after"] == res["before"]
+    # a new session: installed and loaded, then found without uv
+    code = f"import davos\nout['x'] = smuggle({second!r})\nout['runs'] = len(RUNS)"
+    res = src_run(code, **env)
+    assert res["x"] == ["c2", "project"] and res["runs"]
+    assert src_run(code, **env) == {"x": ["c2", "project"], "runs": 0}
+
+
+@pytest.mark.parametrize("where", ["beside", "project"])
+@pytest.mark.parametrize("cache", ["empty", "filled"])
+@pytest.mark.parametrize("source", SOURCES)
+def test_unnamed_url_with_uv_and_an_index_copy(src_run, unnamed, beside, tmp_path, source, cache, where):
+    """R25-I1: the copy imported first is from an index (Colab's case: a package that is there from the start)."""
+    env, fill, at = unnamed
+    _wheel(tmp_path, "gadget", "1.0", {"gadget/__init__.py": ""})
+    _wheel(tmp_path, "samever", "1.0", {"samever/__init__.py": "WHERE = 'index'\n"})
+    onion = f"uv: {at(source, 1)} --find-links={tmp_path}"
+    if cache == "filled":
+        fill(at(source, 1))
+    if where == "beside":
+        beside("--no-index", f"--find-links={tmp_path}", "samever")
+        start = "import samever\nout['index'] = ['index', 'project']"
+    else:
+        start = f"out['index'] = smuggle('uv: samever --no-index --find-links={tmp_path}')"
+    res = src_run(f"import davos\n{RECORD}\n{start}\nout['x'] = smuggle({onion!r})\nout['after'] = record()", **env)
+    assert res["index"] == ["index", "project"]
+    _conflict(res["x"], "samever 1.0 (", repr(at(source, 1).rpartition("@")[2][:8])[1:-1])
+    assert res["after"] == [[], where == "project", False]
+    assert src_run(f"import davos\nout['x'] = smuggle({onion!r})", **env) == {"x": ["c1", "project"]}
+
+
+@pytest.mark.parametrize("cache", ["empty", "filled"])
+def test_unnamed_url_with_uv_and_another_kind_of_source(src_run, unnamed, tmp_path, cache):
+    """R25-I1: an archive after a commit."""
+    env, fill, at = unnamed
+    _wheel(tmp_path, "gadget", "1.0", {"gadget/__init__.py": ""})
+    git, archive = at("git+http", 1), at("http zip", 2)
+    if cache == "filled":
+        fill(git, archive)
+    res = src_run(f"import davos\nout['x'] = smuggle('uv: {git}')\n"
+                  f"out['y'] = smuggle('uv: {archive} --find-links={tmp_path}')", **env)
+    assert res["x"] == ["c1", "project"]
+    _conflict(res["y"], "samever 1.0 (git commit", "samever-c2.zip")
+
+
+@pytest.mark.parametrize("name", ["", "samever @ "])
+def test_ref_that_only_uv_can_tell(src_run, repo, name):
+    """R25-I1: uv finds that the imported copy is the one asked for (a branch and a tag at different commits have this name)."""
+    _git(repo.folder, "branch", "both", repo.c1)
+    _git(repo.folder, "tag", "both", repo.c2)
+    onion = f"uv: {name}{repo.at('both')}"
+    res = src_run(f"import davos\nout['x'] = smuggle({onion!r})\nout['y'] = smuggle({onion + ' --no-build-isolation'!r})")
+    assert res["x"] == res["y"] and res["x"][0] in ("c1", "c2") and res["x"][1] == "project"
+
+
+@pytest.mark.parametrize("cache", ["empty", "filled"])
+def test_unnamed_url_with_uv_and_its_dependencies(src_run, unnamed, tmp_path, cache):
+    """R25-I1: a dependency in the plan, also alone in it, isn't taken for what the URL asks for."""
+    env, fill, at = unnamed
+    for version in ("1.0", "2.0"):
+        _wheel(tmp_path, "gadget", version, {"gadget/__init__.py": ""})
+    first, second = (f"uv: {at('http zip', n)} --find-links={tmp_path}" for n in (1, 2))
+    if cache == "filled":
+        fill(at("http zip", 1), at("http zip", 2))
+    remove = "subprocess.run(['uv', 'pip', 'uninstall', '-q', '--python', str(davos.project.env_dir), 'gadget'], check=True)"
+    res = src_run(f"""
+import davos, subprocess
+{RECORD}
+out['first'] = smuggle({first!r})
+{remove}
+out['removed'] = record()[2]
+out['with a dependency'] = smuggle({second!r})
+out['still removed'] = record()[2]
+out['only the dependency'] = smuggle({first + ' --no-build-isolation'!r})
+out['installed'] = record()[2]
+import gadget
+gadget_onion = {second + ' --reinstall-package gadget'!r}
+out['equal version'] = smuggle(gadget_onion)
+""", **env)
+    assert res["first"] == res["only the dependency"] == ["c1", "project"], res
+    assert (res["removed"], res["still removed"], res["installed"]) == (False, False, True)
+    for name in ("with a dependency", "equal version"):
+        _conflict(res[name], "samever 1.0 (", "samever-c2.zip")
+        assert "gadget" not in res[name][1]
+
+
+def test_unnamed_url_with_uv_and_another_version_beside_davos(src_run, unnamed, beside, tmp_path):
+    """R25-I1: the conflict, not uv's "no solution" for the version davos asks it to keep."""
+    env, _, at = unnamed
+    _wheel(tmp_path, "samever", "0.9", {"samever/__init__.py": "WHERE = 'index'\n"})
+    beside("--no-index", f"--find-links={tmp_path}", "samever")
+    onion = f"uv: {at('git+http', 1)}"
+    res = src_run(f"import samever, davos\nout['x'] = smuggle({onion!r})", **env)
+    _conflict(res["x"], "samever 0.9", "1.0" if "1.0 " in res["x"][1] else "the version of git commit")
+    assert src_run(f"import davos\nout['x'] = smuggle({onion!r})", **env) == {"x": ["c1", "project"]}
+
+
 @pytest.mark.parametrize("installer", INSTALLERS)
 def test_projects_off(src_run, src_python, repo, beside, installer):
     """R24-I1: in the running environment too."""
@@ -451,3 +685,63 @@ def test_branch_and_tag_of_one_name(repo):
     assert commit("part") is None and commit("none") is None
     _git(repo.folder, "tag", "old", repo.c2)
     assert commit("old") is None
+
+
+@pytest.fixture
+def silent_server() -> Iterator[int]:
+    """The port of a real server that accepts connections and never answers."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        accepted = []
+
+        def _accept() -> None:
+            while True:
+                try:
+                    accepted.append(server.accept()[0])
+                except OSError:
+                    return
+
+        threading.Thread(target=_accept, daemon=True).start()
+        yield server.getsockname()[1]
+        for connection in accepted:
+            connection.close()
+
+
+def _processes(port: int) -> list[str]:
+    """The git processes that talk to `port`."""
+    listed = subprocess.run(["ps", "-axww", "-o", "pid=,args="], check=True, capture_output=True, text=True).stdout
+    return [line for line in listed.splitlines() if f"http://127.0.0.1:{port}/" in line and "git" in line]
+
+
+def _wait_for_processes(port: int, *, there: bool) -> list[str]:
+    deadline = time.monotonic() + 10
+    while bool(found := _processes(port)) != there and time.monotonic() < deadline:
+        time.sleep(0.1)
+    return found
+
+
+@pytest.mark.skipif(os.name == "nt", reason="lists the processes with ps")
+def test_no_git_process_is_left_when_a_repository_does_not_answer(silent_server):
+    """R25-M1: git's helper processes end with it."""
+    request = parse_direct(f"git+http://127.0.0.1:{silent_server}/r.git@main")
+    assert request is not None
+    found: list[str | None] = ["nothing yet"]
+    thread = threading.Thread(target=lambda: found.append(_remote_commit(request, timeout=4)))
+    started = time.monotonic()
+    thread.start()
+    assert len(_wait_for_processes(silent_server, there=True)) >= 1
+    thread.join(30)
+    assert found[1:] == [None] and 4 <= time.monotonic() - started < 15
+    assert _wait_for_processes(silent_server, there=False) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="sends SIGINT to another process, and lists the processes with ps")
+def test_no_git_process_is_left_after_an_interrupt(silent_server):
+    """R25-M1: git is in a session of its own, so Ctrl-C reaches only Python."""
+    code = ("from davos.core.installers.sources import _remote_commit, parse_direct\n"
+            f"_remote_commit(parse_direct('git+http://127.0.0.1:{silent_server}/r.git@main'))")
+    with subprocess.Popen([sys.executable, "-c", code], stderr=subprocess.PIPE, text=True) as proc:
+        assert len([p for p in _wait_for_processes(silent_server, there=True)]) >= 1
+        proc.send_signal(signal.SIGINT)
+        stderr = proc.communicate(timeout=30)[1]
+    assert "KeyboardInterrupt" in stderr
+    assert _wait_for_processes(silent_server, there=False) == []

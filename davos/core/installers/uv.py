@@ -169,8 +169,9 @@ class UvInstaller(Installer):
             for change in document["changes"]:
                 action = change["action"]
                 if action == "installed":
-                    # no "version" for editable, path and URL requirements
-                    # (uv 0.13.13): known only once uv has built them
+                    # no "version" for what uv has yet to build (uv 0.13.0 to
+                    # 0.13.13): an editable, path or URL requirement whose
+                    # wheel isn't in uv's cache
                     version = change.get("version")
                     new[str(change["name"])] = None if version is None else str(version)
                 elif action != "uninstalled":
@@ -179,6 +180,30 @@ class UvInstaller(Installer):
             version, _ = self._version(exe)
             raise self._unreadable_output(cmd, "dry-run output", version, e) from e
         return self._plan_from_new_versions(new, target)
+
+    def requested_name(
+        self, requirements: Sequence[str], target: InstallTarget, args: Sequence[str]
+    ) -> str:
+        """
+        The name of the distribution that a requirement without one (a URL or path) asks for.
+
+        A plan doesn't say which of its changes that is, and can have only
+        dependencies. Without dependencies it is the only change, or none
+        if what is there is right; then uv plans to install that again.
+        """
+        alone = list(args)
+        if "--no-deps" not in alone:  # (uv accepts it only once)
+            alone.append("--no-deps")
+        changes = self.dry_run(requirements, target, alone).changes
+        if not changes:
+            alone.append("--reinstall")
+            changes = self.dry_run(requirements, target, alone).changes
+        if len(changes) != 1:
+            exe = self._executable()
+            cmd = self._command(exe, requirements, target, alone, ["--dry-run"])
+            error = ValueError(f"expected one package, got {[change.name for change in changes]}")
+            raise self._unreadable_output(cmd, "dry-run output", self._version(exe)[0], error)
+        return changes[0].name
 
     def install(
         self,

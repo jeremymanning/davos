@@ -17,7 +17,9 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import sys
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from importlib.metadata import Distribution, distributions
@@ -36,6 +38,7 @@ __all__ = [
     "Source",
     "checkout_commit",
     "find_copy",
+    "names_commit",
     "parse_direct",
     "same_source",
     "source_from",
@@ -100,6 +103,19 @@ class DirectRequest:
     subdirectory: str
     editable: bool
     sha256: str | None
+
+    @property
+    def not_editable(self) -> str:
+        """The requirement of the same commit for an ordinary install, without extras."""
+        parts = urlsplit(self.url)
+        fields = [("egg", self.name), ("subdirectory", self.subdirectory)]
+        return urlunsplit((
+            f"{self.vcs}+{parts.scheme}",
+            parts.netloc,
+            f"{parts.path}@{self.ref}" if self.ref is not None else parts.path,
+            parts.query,
+            "&".join(f"{key}={value}" for key, value in fields if value),
+        ))
 
     @property
     def source(self) -> Source:
@@ -229,23 +245,45 @@ def _git_env() -> dict[str, str]:
     return {**installer_env(("GIT_DIR", "GIT_WORK_TREE")), "GIT_TERMINAL_PROMPT": "0"}
 
 
-def _remote_commit(request: DirectRequest) -> str | None:
+def _end_group(proc: subprocess.Popen[str]) -> None:
+    """End `proc`, which was started in a session of its own, and every process it started."""
+    if sys.platform == "win32":
+        # (ends a process with its child processes)
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False
+        )
+    else:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    proc.kill()
+
+
+def _remote_commit(request: DirectRequest, timeout: float = _REMOTE_TIMEOUT) -> str | None:
     """
     The commit that the branch or tag `request` names has now (`None` if that isn't clear).
 
-    Only the repository's list of branches and tags is read.
+    Only the repository's list of branches and tags is read. git leaves
+    the connection to helper processes, which are ended too when there is
+    no answer within `timeout` seconds or Python is interrupted.
     """
     git = shutil.which("git")
     if git is None or request.vcs != "git":
         return None
     ref = request.ref or "HEAD"
     try:
-        listed = subprocess.run(
+        with subprocess.Popen(
             [git, "ls-remote", "--", request.url, ref, f"{ref}^{{}}"],
-            capture_output=True, text=True, check=True, env=_git_env(),
-            stdin=subprocess.DEVNULL, start_new_session=True, timeout=_REMOTE_TIMEOUT,
-        ).stdout
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, env=_git_env(), start_new_session=True,
+        ) as proc:
+            try:
+                listed = proc.communicate(timeout=timeout)[0]
+            except BaseException:
+                _end_group(proc)
+                raise
     except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
         return None
     refs = {name: commit for commit, _, name in (x.partition("\t") for x in listed.splitlines())}
     tag = f"refs/tags/{ref}"
@@ -256,6 +294,13 @@ def _remote_commit(request: DirectRequest) -> str | None:
         if name in refs
     }
     return commits.pop() if len(commits) == 1 else None
+
+
+def names_commit(request: DirectRequest, commit: str) -> bool:
+    """Whether `request` asks for `commit` (a branch or tag: the repository is asked)."""
+    if _COMMIT_RE.fullmatch(request.ref or "") and commit.startswith(request.ref or ""):
+        return True
+    return request.source.commit is None and _remote_commit(request) == commit
 
 
 def _repository(url: str) -> str:

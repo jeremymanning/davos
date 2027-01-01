@@ -74,11 +74,13 @@ from davos.core.installers.sources import (
     Source,
     checkout_commit,
     find_copy,
+    names_commit,
     parse_direct,
     same_source,
     source_of,
 )
 from davos.core.installers.specs import conda_to_pep440
+from davos.core.installers.uv import UvInstaller
 from davos.core.loadcheck import (
     Misload,
     OtherCheckout,
@@ -124,8 +126,10 @@ _checked: dict[tuple[str, str, str], tuple[int, ...]] = {}
 # the dependencies `_check_dependencies()` has warned about
 _warned_dependencies: set[str] = set()
 # the checkout of an editable VCS install -> the commit its modules are
-# imported from (pip's dry run already checks out the one asked for)
+# imported from
 _checkouts: dict[str, str] = {}
+# a URL or path requirement without the distribution's name -> that name
+_url_names: dict[str, str] = {}
 
 # the modules imported by the time `import davos` finished (by davos itself,
 # IPython, the kernel, or code that ran before): see `record_startup_modules`
@@ -726,13 +730,20 @@ def _requirement(onion: Onion) -> Requirement | None:
 
 
 def _named(onion: Onion) -> tuple[str, tuple[str, ...], SpecifierSet | None]:
-    """The distribution the onion names (canonical), its extras and the versions allowed."""
+    """
+    The distribution the onion asks for (canonical), its extras and the versions allowed.
+
+    For a URL or path without a name, that is the one found when it was
+    installed (before that, the URL or path).
+    """
     req = _requirement(onion)
     if req is not None:
         return canonicalize_name(req.name), tuple(sorted(req.extras)), req.specifier
     direct = parse_direct(onion.requirement, editable=onion.is_editable)
-    if direct is not None and direct.name is not None:
-        return direct.name, direct.extras, None
+    if direct is not None:
+        name = direct.name or _url_names.get(onion.requirement)
+        if name is not None:
+            return name, direct.extras, None
     return canonicalize_name(onion.install_name), (), None
 
 
@@ -1096,16 +1107,53 @@ def _with_requested(plan: InstallPlan, direct: DirectRequest, target: InstallTar
     requested = plan.requested
     if requested is None:  # (only pip says it)
         requested = find_copy(direct, _view_dirs(target), trust_url=True)
-        built = [c.name for c in plan.changes if c.new_version is None]
-        name = direct.name or (built[0] if len(built) == 1 else None)
-        if requested is None and name is not None:
-            version = next((c.new_version for c in plan.changes if c.name == name), None)
-            requested = Copy(name, version, direct.source)
+        if requested is None and direct.name is not None:
+            change = next((c for c in plan.changes if c.name == direct.name), None)
+            version = change.new_version if change is not None else None
+            source = None
+            if change is None:
+                # the installer finds that what is there is the one asked for
+                dist = next(iter(distributions(name=direct.name, path=own_site_dirs(target))), None)
+                source = source_of(dist) if dist is not None else None
+            requested = Copy(direct.name, version, source or direct.source)
     elif direct.vcs is not None and direct.editable:
         folder = requested.source.path or ""
         source = replace(requested.source, commit=checkout_commit(folder))
         requested = replace(requested, source=source)
     return replace(plan, requested=requested)
+
+
+def _refuse_other_commit(
+    request: SmuggleRequest, direct: DirectRequest, installer: Installer, target: InstallTarget
+) -> None:
+    """
+    Raise the conflict error if `direct` asks for another commit of an imported checkout.
+
+    `direct` is an editable VCS requirement. pip's dry run of it checks
+    the commit out already, below the imported modules, so this is found
+    out before. For a branch or tag the repository is asked; if that
+    doesn't show that it is the imported commit, pip is asked with an
+    ordinary install's dry run, which uses a directory of its own. (If
+    that fails too, its error is raised: the checkout would have failed.)
+    """
+    if direct.name is None:
+        return  # (pip refuses it)
+    folder = os.path.realpath(target.prefix / "src" / direct.name)
+    loaded = _checkouts.get(folder)
+    checkout = Source(Path(folder).as_uri(), is_dir=True, editable=True)
+    if loaded is None or not _runs_from(checkout, direct.name, _modules_by_dist()):
+        return
+    if names_commit(direct, loaded):
+        return
+    args = (*request.onion.option_args(), "--no-deps")
+    wanted = installer.dry_run([direct.not_editable], target, args).requested
+    if wanted is None or wanted.source.commit == loaded:
+        return
+    wanted = replace(wanted, source=replace(checkout, commit=wanted.source.commit))
+    change = PlannedChange(wanted.name, None, wanted.version)
+    other = _requested_conflict(InstallPlan((change,), requested=wanted))
+    if other is not None:
+        raise _conflict_error(request.name, (other,), wanted.name)
 
 
 def _install(request: SmuggleRequest) -> InstallPlan | None:
@@ -1122,10 +1170,6 @@ def _install(request: SmuggleRequest) -> InstallPlan | None:
     assert target is not None  # create=True
     installer, args, requirement = select_installer(onion, target)
     requirements = [requirement] if requirement else []
-    pins = _imported_parent_pins(target, onion) if installer.takes_pins else None
-    if pins is not None and installer.name in _CONDA_INSTALLERS:
-        # conda pins only what the parent's conda records installed, by conda name
-        pins = conda_parent_pins(pins, Path(sys.prefix), requirements)
     direct = None
     if installer.name not in _CONDA_INSTALLERS:
         direct = parse_direct(requirement or onion.requirement, editable=onion.is_editable)
@@ -1133,14 +1177,25 @@ def _install(request: SmuggleRequest) -> InstallPlan | None:
     if there is not None:
         plan = InstallPlan((), requested=there)
     else:
+        if direct is not None and direct.name is None and isinstance(installer, UvInstaller):
+            name = installer.requested_name(requirements, target, args)
+            direct = replace(direct, name=name)
+            _url_names[onion.requirement] = name  # (for the pins)
+        pins = _imported_parent_pins(target, onion) if installer.takes_pins else None
+        if pins is not None and installer.name in _CONDA_INSTALLERS:
+            # conda pins only what the parent's conda records installed, by conda name
+            pins = conda_parent_pins(pins, Path(sys.prefix), requirements)
         if onion.is_editable and installer.name == "pip":
             # pip checks an editable VCS requirement out into the environment
-            # in the dry run already (and always reinstalls it)
+            # in the dry run already (and always reinstalls it), so what is
+            # to be found out before is found out here
             _check_writable(target)
             for folder in (target.prefix / "src").glob("*"):
                 commit = checkout_commit(str(folder))
                 if commit is not None:
                     _checkouts.setdefault(os.path.realpath(folder), commit)
+            if direct is not None and direct.vcs is not None:
+                _refuse_other_commit(request, direct, installer, target)
         try:
             plan = installer.dry_run(requirements, target, args, pins=pins)
         except InstallerError as e:
@@ -1151,6 +1206,7 @@ def _install(request: SmuggleRequest) -> InstallPlan | None:
     requested = canonicalize_name(onion.install_name)
     if plan.requested is not None:
         requested = plan.requested.name
+        _url_names[onion.requirement] = requested
     if plan.is_noop:
         # what is there is right, but another copy can be imported
         other = _requested_conflict(plan)
@@ -1164,10 +1220,12 @@ def _install(request: SmuggleRequest) -> InstallPlan | None:
     conflicts = find_conflicts(checked)
     if conflicts:
         raise _conflict_error(request.name, conflicts, requested)
-    if plan.requested is not None and plan.requested.source.commit is not None:
-        folder_there = plan.requested.source.path
-        if plan.requested.source.editable and folder_there is not None:
-            _checkouts[folder_there] = plan.requested.source.commit
+    if direct is not None and direct.editable and direct.vcs is not None:
+        # (the package can be in a subdirectory of the checkout)
+        checkout = os.path.realpath(target.prefix / "src" / (direct.name or requested))
+        commit = checkout_commit(checkout)
+        if commit is not None:
+            _checkouts[checkout] = commit
     if config.confirm_install:
         prompt = f"davos will install into {_where(target)}:\n{plan.describe()}\nProceed?"
         if not core.prompt_input(prompt, default="y"):
@@ -1222,9 +1280,7 @@ def _check_loaded(
     own = own_site_dirs(target) if target is not None else []
     view_dirs = _view_dirs(target)
     installed = [change.name for change in plan.changes] if plan is not None else []
-    # (an editable requirement is a path: only the plan has the distribution's name)
-    roots = installed if request.onion.is_editable else [dist]
-    needed = [name for root in roots for name, _ in required_dists(root, extras, view_dirs)]
+    needed = [name for name, _ in required_dists(dist, extras, view_dirs)]
     other = find_other_checkout(
         request.name,
         [dist, *installed, *needed],

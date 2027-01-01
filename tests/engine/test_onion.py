@@ -363,6 +363,26 @@ def test_direct_reference_without_spaces(installer):
     assert direct is not None and (direct.name, direct.extras, direct.ref) == ("pkg", ("x",), "8b2168b6")
 
 
+@pytest.mark.parametrize(("text", "option", "value"), [
+    ("conda: -c user@chan:x numpy", "channel", ("user@chan:x",)),
+    ("mamba: numpy -c user@host:8080/chan", "channel", ("user@host:8080/chan",)),
+    ("conda: -c 'user@chan:x' numpy", "channel", ("'user@chan:x'",)),
+    ("pip: --proxy user@proxy.example.com:8080 numpy", "proxy", "user@proxy.example.com:8080"),
+])
+def test_option_value_that_looks_like_a_direct_reference(text, option, value):
+    """R25-M3: a channel or proxy with a user name isn't `<name> @ <url>`."""
+    o = Onion.parse(text)
+    assert (o.requirement, o.options[option]) == ("numpy", value)
+
+
+def test_direct_reference_after_an_option_value_that_looks_like_one():
+    o = Onion.parse(f"pip: --proxy user@proxy.example.com:8080 pkg[x] @ {URL}")
+    assert (o.requirement, o.options["proxy"]) == (f"pkg[x] @ {URL}", "user@proxy.example.com:8080")
+    for text in (f"pkg @ {URL}", f"pkg@{URL}"):
+        with pytest.raises(OnionArgumentError, match="conda can't install '<name> @ <url>'"):
+            Onion.parse(f"conda: -c user@chan:x {text}")
+
+
 @pytest.mark.parametrize(("onion", "message"), [
     (f"pip: 'pkg @ {URL}", "No closing quotation"),
     (f"pip: 'pkg @ {URL}'x", "No closing quotation"),

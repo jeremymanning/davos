@@ -209,6 +209,9 @@ class OnionParser(ArgumentParser):
         """
         text = ' '.join(args)
         match = _DIRECT_REFERENCE_RE.search(text)
+        while match is not None and self._is_option_value(text[:match.start()]):
+            # e.g. a proxy or a channel: `user@host:8080`
+            match = _DIRECT_REFERENCE_RE.search(text, match.start('rest'))
         if match is None:
             return args
         if not any(isinstance(a, EditableAction) for a in self._actions):
@@ -239,6 +242,13 @@ class OnionParser(ArgumentParser):
         if rest.strip():
             requirement += f' ; {self._checked_marker(rest, text)}'
         return [*text[:match.start()].split(), requirement, *after.split()]
+
+    def _is_option_value(self, before):
+        """Whether what follows `before` is the value of an option (other than `-e`)."""
+        last = before.split()[-1:]
+        action = self._option_string_actions.get(last[0]) if last else None
+        return (action is not None and action.nargs != 0 and
+                not isinstance(action, EditableAction))
 
     @staticmethod
     def _checked_marker(rest, text):
