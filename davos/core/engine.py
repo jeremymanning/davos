@@ -970,10 +970,7 @@ def _imported_parent_pins(target: InstallTarget, onion: Onion) -> dict[str, str]
     if target.kind == "interpreter":
         return {}  # the installer sees everything the interpreter does
     own = installed_versions(target, own_only=True)
-    req = _requirement(onion)
-    requested = {canonicalize_name(onion.install_name)}
-    if req is not None:
-        requested.add(canonicalize_name(req.name))
+    requested = {canonicalize_name(onion.install_name), _named(onion)[0]}
     by_dist = _modules_by_dist()
     by_root: dict[str, dict[str, str]] = {}
     pins = {}

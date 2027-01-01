@@ -8,6 +8,7 @@ import pytest
 from packaging.version import Version
 
 from davos.core.exceptions import OnionArgumentError, OnionParserError
+from davos.core.installers.sources import parse_direct
 from davos.core.onion import Onion, SmuggleRequest
 from davos.core.parsers import PINNED_VERSIONS, RESERVED_OPTIONS, get_parser
 from davos.core.regexps import smuggle_statement_regex
@@ -351,6 +352,15 @@ def test_direct_reference(installer, text, requirement):
     assert Onion.parse(f"{installer}: {text}").cache_key == Onion.parse(f"{installer}: {requirement}").cache_key
     editable = Onion.parse(f"{installer}: -e {text} --no-deps")
     assert (editable.requirement, editable.is_editable) == (requirement, True) and editable.options["no_deps"]
+
+
+@pytest.mark.parametrize("installer", ["pip", "uv"])
+def test_direct_reference_without_spaces(installer):
+    """It is one argument already, and stays as it is."""
+    o = Onion.parse(f"{installer}: pkg[x]@{URL} --no-deps")
+    assert o.requirement == f"pkg[x]@{URL}" and o.options["no_deps"]
+    direct = parse_direct(o.requirement)
+    assert direct is not None and (direct.name, direct.extras, direct.ref) == ("pkg", ("x",), "8b2168b6")
 
 
 @pytest.mark.parametrize(("onion", "message"), [

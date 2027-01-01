@@ -220,6 +220,9 @@ class OnionParser(ArgumentParser):
                 onion_txt=text
             )
         quote, rest = match['quote'], match['rest']
+        written = text[match.start():match.start('rest')]
+        if not quote and ' ' not in written and not rest.startswith(' ;'):
+            return args  # (one argument already)
         if quote:
             rest, closed, after = rest.partition(quote)
             if not closed or after[:1].strip():
