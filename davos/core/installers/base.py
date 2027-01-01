@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import re
@@ -11,7 +12,7 @@ import sysconfig
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from importlib.metadata import distributions
+from importlib.metadata import Distribution, PackagePath, distributions
 from pathlib import Path, PurePath
 from typing import ClassVar, Literal
 
@@ -28,8 +29,11 @@ __all__ = [
     "Installer",
     "PlannedChange",
     "conda_python_version",
+    "dist_files",
     "installed_versions",
     "installer_env",
+    "name_and_version",
+    "records_file",
     "same_path",
     "same_version",
     "unwritable_dir",
@@ -242,14 +246,49 @@ def unwritable_dir(target: InstallTarget) -> Path | None:
     return None
 
 
+def name_and_version(dist: Distribution) -> tuple[str, str] | None:
+    """
+    The name and version in the metadata of `dist`, or `None` if it is incomplete.
+
+    An interrupted install can leave a `*.dist-info` directory without
+    (all of) its metadata. Python 3.15 raises an error for that, and older
+    versions return nothing or warn.
+    """
+    try:
+        metadata = dist.metadata  # (read from the file by each access)
+        # (`get`, unlike `[...]`, is the same in every Python version)
+        name, version = metadata.get("Name"), metadata.get("Version")
+    except (OSError, ValueError, KeyError, AttributeError):
+        # no metadata file, or one that can't be read or decoded
+        return None
+    return (str(name), str(version)) if name and version else None
+
+
+def dist_files(dist: Distribution) -> list[PackagePath]:
+    """The files `dist` records having installed (none if that can't be read)."""
+    try:
+        return list(dist.files or ())
+    except (OSError, ValueError, csv.Error):
+        return []
+
+
+def records_file(dist: Distribution, file: str) -> bool:
+    """Whether `dist` records having installed `file` (relative to its directory, with `/`)."""
+    try:
+        record = dist.read_text("RECORD") or ""
+    except (OSError, ValueError):
+        return False
+    # (much faster than `dist.files`)
+    return record.startswith(f"{file},") or f"\n{file}," in record
+
+
 def versions_in(paths: Iterable[str]) -> dict[str, str]:
     """Canonical distribution name -> version found in `paths` (first wins)."""
     found: dict[str, str] = {}
     for dist in distributions(path=list(paths)):
-        metadata = dist.metadata  # (read from the file by each access)
-        name = metadata["Name"]
-        if name:
-            found.setdefault(canonicalize_name(name), metadata["Version"])
+        known = name_and_version(dist)
+        if known is not None:
+            found.setdefault(canonicalize_name(known[0]), known[1])
     return found
 
 
@@ -302,6 +341,10 @@ class Installer(ABC):
         if reason:
             raise InstallerError(returncode=1, cmd=self.name, stderr=reason, show_output=True)
 
+    def _env(self) -> dict[str, str]:
+        """The environment every command of this installer runs in."""
+        return installer_env(self.drop_env)
+
     def _run(
         self, cmd: list[str], *, live: bool, set_env: Mapping[str, str] | None = None
     ) -> subprocess.CompletedProcess[str]:
@@ -313,7 +356,7 @@ class Installer(ABC):
         failed.
         """
         try:
-            env = {**installer_env(self.drop_env), **(set_env or {})}
+            env = {**self._env(), **(set_env or {})}
             return run_command(cmd, live=live, env=env)
         except subprocess.CalledProcessError as e:
             raise InstallerError.from_error(e, show_output=not live) from e
@@ -336,7 +379,7 @@ class Installer(ABC):
         if key in cache:
             return cache[key], ""
         try:
-            version = parse(run_command(cmd, live=False, env=installer_env(self.drop_env)).stdout)
+            version = parse(run_command(cmd, live=False, env=self._env()).stdout)
         except (OSError, subprocess.CalledProcessError, ValueError) as e:
             return None, f"`{' '.join(cmd)}` failed: {e}"
         cache[key] = version

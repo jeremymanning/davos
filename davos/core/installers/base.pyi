@@ -3,6 +3,7 @@ import subprocess
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from importlib.metadata import Distribution, PackagePath
 from pathlib import Path, PurePath
 from typing import ClassVar, Final, Literal
 
@@ -17,8 +18,11 @@ __all__ = [
     'Installer',
     'PlannedChange',
     'conda_python_version',
+    'dist_files',
     'installed_versions',
     'installer_env',
+    'name_and_version',
+    'records_file',
     'same_path',
     'same_version',
     'unwritable_dir',
@@ -66,6 +70,9 @@ def _parent_paths(site_packages: Path) -> list[Path]: ...
 def _own_site_dirs(target: InstallTarget) -> list[str]: ...
 def unwritable_dir(target: InstallTarget) -> Path | None: ...
 
+def name_and_version(dist: Distribution) -> tuple[str, str] | None: ...
+def dist_files(dist: Distribution) -> list[PackagePath]: ...
+def records_file(dist: Distribution, file: str) -> bool: ...
 def versions_in(paths: Iterable[str]) -> dict[str, str]: ...
 
 def installed_versions(target: InstallTarget, *, own_only: bool = ...) -> dict[str, str]: ...

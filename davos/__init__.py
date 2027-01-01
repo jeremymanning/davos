@@ -52,6 +52,7 @@ from davos.core.engine import smuggle
 from davos.core.exceptions import DavosConfigError, DavosError, warn_safely
 from davos.core.project import (
     DAVOS_CONFIG_DIR,
+    DAVOS_HOME_ADVICE,
     DAVOS_PROJECT_DIR,
     get_project,
     Project,
@@ -442,7 +443,7 @@ except OSError as _e:
         f"davos could not create its projects directory {DAVOS_PROJECT_DIR} "
         f"({type(_e).__name__}: {_e}). Set the DAVOS_HOME environment "
         "variable to a writable directory; installing packages will fail "
-        "until then.",
+        f"until then. {DAVOS_HOME_ADVICE}",
         category=UserWarning
     )
 

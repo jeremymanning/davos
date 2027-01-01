@@ -141,7 +141,7 @@ packages, changing existing package versions, etc.).
 By default, each notebook's virtual environment is stored in a "projects" folder
 inside `davos`'s home directory, which is a hidden ".davos" folder inside the
 current user's home directory unless the `DAVOS_HOME` environment variable is
-set (i.e., `$DAVOS_HOME/projects`). The default environment name is computed to
+set before `davos` is imported (i.e., `$DAVOS_HOME/projects`). The default environment name is computed to
 uniquely identify each notebook, according to its filename and path: the
 Project's folder is named `<file name>-<digest>`, where `<file name>` is the
 notebook's file name without `.ipynb` (with every character other than ASCII

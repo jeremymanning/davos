@@ -24,7 +24,7 @@ import pytest
 
 from davos.core.exceptions import DavosProjectError, ProjectEnvironmentError
 from davos.core.installers import get_installer
-from davos.core.project import METADATA_FILENAME, _filepath_to_safename, _safename_to_filepath, project_dirname
+from davos.core.project import DAVOS_HOME_ADVICE, METADATA_FILENAME, _filepath_to_safename, _safename_to_filepath, project_dirname
 
 from .helpers import (
     IDE_ENV_VARS, REPO, make_notebook, read_line, run_in_kernel, run_with_pty, wait_for_file,
@@ -1554,7 +1554,7 @@ def test_lock_errors_name_the_project(run_script, tmp_path):  # M2
 
 
 NO_LOCKS_ADVICE = ("Set the DAVOS_HOME environment variable to a directory on a file system that supports them (e.g., "
-                   "on a local disk).")
+                   f"on a local disk). {DAVOS_HOME_ADVICE}")
 
 
 def test_file_system_without_locks_says_so(tmp_path):  # M2
@@ -1624,10 +1624,28 @@ def test_tilde_user_in_paths(tmp_path):  # M4
     assert f"UserWarning: {why}, so it has no place to keep its projects." in r.stderr, r.stderr
     unusable, bad_name, bad_pip = r.stdout.splitlines()
     assert unusable.startswith("ProjectEnvironmentError davos can't use ") and f"({why}). Set the" in unusable
+    assert unusable.endswith(f". {DAVOS_HOME_ADVICE}") and f"installing packages will fail until then. {DAVOS_HOME_ADVICE}" in r.stderr
     assert bad_name == ("DavosProjectError invalid project name '~no-such-user/nb.ipynb': davos could not find the home "
                         "directory it starts with. Use the full path.")
     assert bad_pip.startswith("DavosConfigError 'davos.config.pip_executable': can't find '~no-such-user/pip' ("), bad_pip
     assert os.listdir(tmp_path) == ["h"]  # (the first run's)
+
+
+@pytest.mark.parametrize("home", ["~no-such-user/alt", "/dev/null/davos"])
+def test_davos_home_set_after_the_import(tmp_path, home):  # R21-M4
+    """The error is about the value davos was imported with, and says when a new one counts."""
+    code = ("import os, davos\nfrom davos.core.exceptions import ProjectEnvironmentError\n"
+            "os.environ['DAVOS_HOME'] = os.environ['TEST_LATER']\n"
+            "try:\n    davos.project.ensure_env()\nexcept ProjectEnvironmentError as e:\n    print(e)\n")
+    env = {**os.environ, "DAVOS_HOME": home, "TEST_LATER": str(tmp_path / "new")}
+    r = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True, timeout=120, env=env)
+    assert r.returncode == 0, r.stderr
+    message = r.stdout.strip()
+    assert str(tmp_path / "new") not in message and message.endswith(f" {DAVOS_HOME_ADVICE}"), message
+    reason = {"~no-such-user/alt": "could not find the home directory that DAVOS_HOME ('~no-such-user/alt') starts with",
+              "/dev/null/davos": "can't use /dev/null/davos/projects/"}[home]
+    assert f"davos {reason}" in message, message
+    assert DAVOS_HOME_ADVICE in r.stderr and not (tmp_path / "new").exists()
 
 
 def test_waiting_helpers_have_a_deadline(tmp_path):  # M5

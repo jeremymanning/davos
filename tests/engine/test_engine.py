@@ -870,6 +870,65 @@ def test_modules_of_one_distribution_are_those_of_all():
     assert engine._modules_of("davos-no-such-dist") == by_dist
 
 
+def _python_with_davos(version: str, folder: Path, uv: Path) -> Path | None:
+    """A virtual environment of Python `version` with davos (`None` if that Python isn't installed here)."""
+    if subprocess.run([str(uv), "python", "find", "--no-config", "--no-python-downloads", "--system", version],
+                      capture_output=True, check=False).returncode:
+        return None
+    python = folder / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    subprocess.run([str(uv), "venv", "--no-config", "--no-python-downloads", "-q", "--python", version, "--seed", str(folder)],
+                   check=True)
+    subprocess.run([str(uv), "pip", "install", "--no-config", "-q", "--python", str(python), str(REPO), "six==1.16.0"],
+                   check=True)
+    return python
+
+
+def test_incomplete_metadata_never_stops_a_smuggle(uv_exe, run_script, tmp_path):  # R21-M3
+    """What an interrupted install leaves behind, in the environment and in the Project: a smuggle that needs no
+    install works, and so does everything else that reads metadata (and no warning is given, e.g. as an error).
+
+    With each Python installed here, as they differ in what they do with such metadata (CI has a job for each)."""
+    code = """
+import pathlib, sysconfig, sys, warnings
+warnings.simplefilter('error', DeprecationWarning)
+def leave_behind(folder):
+    for name, files in {
+        'empty': {}, 'noname': {'METADATA': b'Metadata-Version: 2.1\\nVersion: 1.0\\n'},
+        'nover': {'METADATA': b'Metadata-Version: 2.1\\nName: nover\\n'},
+        'latin': {'METADATA': b'Metadata-Version: 2.1\\nName: lat\\xe9\\nVersion: 1.0\\n'},
+        'top': {'top_level.txt': b'six\\n'}, 'record': {'RECORD': b'six.py,,\\n'},
+        'badrecord': {'METADATA': b'Metadata-Version: 2.1\\nName: badrecord\\nVersion: 1.0\\n', 'RECORD': b'six\\xe9.py,,\\n'},
+        # beside the complete one
+        'six': {},
+    }.items():
+        info = pathlib.Path(folder) / f'{name}-1.0.dist-info'
+        info.mkdir()
+        for file, content in files.items():
+            (info / file).write_bytes(content)
+leave_behind(sysconfig.get_path('purelib'))
+import davos
+from davos.core import engine
+from davos.core.installers.base import InstallPlan, PlannedChange
+davos.project.ensure_env()
+leave_behind(davos.project.site_packages_dir)
+print(davos.smuggle('six', 'pip: six==1.16.0').__version__, engine.loaded_version('six'))
+print(davos.project.installed_packages, [(c.name, c.old_version) for c in engine.find_conflicts(InstallPlan((
+    PlannedChange('six', None, '1.17.0'), PlannedChange('nover', None, '1.0'), PlannedChange('empty', None, '1.0'))))])
+print(engine._imported_parent_pins(davos.project.ensure_env(), engine._parse('x', 'uv: x')).get('six'))
+davos.project = None
+print(davos.smuggle('six', 'pip: six').__version__, 'nover' in engine.installed_view())
+"""
+    versions = dict.fromkeys(["{}.{}".format(*sys.version_info), "3.11", "3.12", "3.13", "3.14", "3.15"])
+    pythons = {v: _python_with_davos(v, tmp_path / v, uv_exe) for v in versions}
+    assert list(pythons.values())[0] is not None
+    for version, python in pythons.items():
+        if python is not None:
+            r = run_script(code, python=python, env={"DAVOS_HOME": str(tmp_path / f"home-{version}")})
+            assert r.returncode == 0, (version, r.stderr)
+            assert r.stdout.splitlines() == ["1.16.0 1.16.0", "[('badrecord', '1.0')] [('six', '1.16.0')]", "1.16.0",
+                                             "1.16.0 False"], (version, r.stdout)
+
+
 def test_what_was_just_installed_is_seen(run_script):
     """No answer is kept between smuggles: the installed and the loaded version are right after each install."""
     r = run_script(

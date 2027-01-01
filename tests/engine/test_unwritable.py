@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import subprocess
 import sys
@@ -178,6 +179,57 @@ def test_project_environment_not_writable(shared_python, run_script, tmp_path):
     assert err.endswith("/site-packages. Nothing was installed. Make that directory writable, or use another Project "
                         "(davos.project = <name>)."), err
     assert not user_base.exists()
+
+
+@pytest.mark.parametrize(("flags", "env_vars", "outcome"), [
+    (["-s"], {}, "OK"), (["-I"], {}, "OK"), ([], {"PYTHONNOUSERSITE": "1"}, "OK"), (["-P", "-s"], {}, "OK"),
+    # Python ignores the variable here, and sees the per-user site; so must pip
+    (["-E"], {"PYTHONNOUSERSITE": "1"}, "ERR UnsafeTargetError"), (["-P"], {}, "ERR UnsafeTargetError"),
+], ids=["s", "I", "NOUSERSITE", "P-s", "E-NOUSERSITE", "P"])
+def test_user_site_that_this_python_ignores_is_left_alone(conda_parent, run_script, tmp_path, flags, env_vars, outcome):
+    """R21-M2: Projects off, and Python started without the per-user site: pip doesn't see it either, so it installs
+    into the environment and doesn't uninstall the package's other version from the per-user site."""
+    python = conda_parent("")
+    env = {**os.environ, **OFF, "PYTHONUSERBASE": str(tmp_path / "user-base"), "DAVOS_HOME": str(tmp_path / "home")}
+    pip = [str(python), "-m", "pip", "-q", "--disable-pip-version-check"]
+    subprocess.run([*pip, "install", "--user", "termcolor==2.3.0"], check=True, env=env)
+    installed = sorted(p for p in (tmp_path / "user-base").rglob("*") if "__pycache__" not in p.parts)
+    before = _contents(python)
+    script = tmp_path / "script.py"
+    script.write_text(SMUGGLE.format(name="termcolor", onion="pip: termcolor==2.4.0")
+                      + "print(sys.modules['termcolor'].__file__ if 'termcolor' in sys.modules else '')\n")
+    try:
+        r = subprocess.run([str(python), *flags, str(script)], env={**env, **env_vars}, cwd=tmp_path,
+                           capture_output=True, text=True, timeout=600, check=False)
+        result, file = r.stdout.split("\n")[-3:-1]
+        assert result.startswith(outcome), r.stdout + r.stderr
+        assert sorted(p for p in (tmp_path / "user-base").rglob("*") if "__pycache__" not in p.parts) == installed
+        if outcome == "OK":
+            assert Path(file).parents[1] == _site_packages(python), file
+        else:
+            assert _contents(python) == before
+    finally:  # (the environment is shared)
+        if _contents(python) != before:
+            subprocess.run([*pip[:1], "-s", *pip[1:], "uninstall", "-y", "termcolor"], check=True, env=env)
+    assert _contents(python) == before
+
+
+@pytest.mark.parametrize("flags", [["-E"], ["-I"], ["-s"], ["-P"], []])
+def test_pip_sees_the_sites_of_this_python(tmp_path, flags):
+    """What a Python in pip's environment sees: the same per-user site, also if the variables changed since."""
+    code = ("import json, os, site, subprocess, sys\nimport davos\nfrom davos.core.installers import pip\n"
+            "ask = 'import json, site, sys; print(json.dumps([site.ENABLE_USER_SITE, site.getuserbase(), "
+            "site.getusersitepackages()]))'\n"
+            "def seen():\n    return json.loads(subprocess.check_output([sys._base_executable, '-c', ask], env=pip._pip_env()))\n"
+            "here = [not sys.flags.no_user_site, site.getuserbase(), site.getusersitepackages()]\n"
+            "first = seen() == here\nos.environ |= {'PYTHONUSERBASE': sys.argv[1], 'PYTHONNOUSERSITE': '1'}\n"
+            "print(json.dumps([first, seen() == here, '-P' in pip._pip_command(), 'PYTHONPATH' in pip._pip_env()]))")
+    env = {**os.environ, "PYTHONUSERBASE": str(tmp_path / "base"), "DAVOS_HOME": str(tmp_path / "home")}
+    # (`-I` and `-E` ignore PYTHONPATH)
+    env = {k: v for k, v in env.items() if k != "PYTHONNOUSERSITE"} | {"PYTHONPATH": str(tmp_path)}
+    r = subprocess.run([sys.executable, *flags, "-c", code, str(tmp_path / "other")], env=env, cwd=tmp_path,
+                       capture_output=True, text=True, timeout=120, check=True)
+    assert json.loads(r.stdout) == [True, True, flags in (["-I"], ["-P"]), flags not in (["-I"], ["-E"])], r.stdout
 
 
 def test_conda_python_never_uses_or_changes_the_user_site(conda_parent, run_script, tmp_path, monkeypatch):

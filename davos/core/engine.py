@@ -9,20 +9,25 @@ planned packages landed there, and loads the module through the
 pluggable loader (`davos.core.loaders`).
 """
 
+# pylint: disable=too-many-lines
+# (the steps of a smuggle together exceed pylint's 1000-line default)
+
 from __future__ import annotations
 
+import contextlib
 import functools
 import importlib.metadata
 import importlib.util
 import inspect
 import json
+import os
 import re
 import site
 import subprocess
 import sys
 import warnings
-from collections.abc import Iterable
-from importlib.metadata import distributions, packages_distributions
+from collections.abc import Container, Iterable
+from importlib.metadata import Distribution, distributions
 from pathlib import Path
 from types import ModuleType
 
@@ -48,7 +53,10 @@ from davos.core.installers.base import (
     Installer,
     InstallTarget,
     PlannedChange,
+    dist_files,
     installed_versions,
+    name_and_version,
+    records_file,
     same_version,
     unwritable_dir,
     versions_in,
@@ -56,6 +64,7 @@ from davos.core.installers.base import (
 from davos.core.installers.conda import conda_parent_pins, record_python_dists
 from davos.core.installers.specs import conda_to_pep440
 from davos.core.loaders import get_loader
+from davos.core.namespaces import is_shared_init
 from davos.core.onion import InstallerName, Onion, SmuggleRequest
 
 __all__ = [
@@ -122,9 +131,9 @@ def current_target(*, create: bool) -> InstallTarget | None:
 def _version_in(path: str, canonical: str) -> str | None:
     """`versions_in([path]).get(canonical)`, reading only that distribution if possible."""
     for dist in distributions(name=canonical, path=[path]):
-        metadata = dist.metadata
-        if canonicalize_name(metadata["Name"] or "") == canonical:
-            return metadata["Version"]
+        known = name_and_version(dist)
+        if known is not None and canonicalize_name(known[0]) == canonical:
+            return known[1]
     return versions_in([path]).get(canonical)
 
 
@@ -150,12 +159,33 @@ def installed_view() -> dict[str, str]:
 # what is imported
 # ----------------------------------------------------------------------
 def _modules_by_dist() -> dict[str, set[str]]:
-    """Canonical distribution name -> its top-level import names (on `sys.path`)."""
-    inverse: dict[str, set[str]] = {}
-    for module, dists in packages_distributions().items():
-        for dist in dists:
-            inverse.setdefault(canonicalize_name(dist), set()).add(module)
-    return inverse
+    """
+    Canonical distribution name -> its top-level import names (on `sys.path`).
+
+    As `importlib.metadata.packages_distributions()`, which fails if the
+    metadata of any distribution is incomplete.
+    """
+    found: dict[str, set[str]] = {}
+    for dist in distributions():
+        known = name_and_version(dist)
+        if known is not None:
+            names = _top_level_names(dist)
+            if names:
+                found.setdefault(canonicalize_name(known[0]), set()).update(names)
+    return found
+
+
+def _top_level_names(dist: Distribution) -> set[str]:
+    """The top-level import names of `dist`, from its `top_level.txt` or else its files."""
+    try:
+        declared = (dist.read_text("top_level.txt") or "").split()
+    except (OSError, ValueError):
+        declared = []
+    names = declared or [
+        file.parts[0] if len(file.parts) > 1 else inspect.getmodulename(str(file)) or str(file)
+        for file in dist_files(dist)
+    ]
+    return {name for name in names if "." not in name}
 
 
 def dist_modules(dist: str) -> tuple[str, ...]:
@@ -176,13 +206,8 @@ def _modules_of(canonical: str) -> dict[str, set[str]]:
     found = False
     for dist in distributions(name=canonical):
         found = True
-        # as `packages_distributions()` does it
-        declared = (dist.read_text("top_level.txt") or "").split()
-        names.update(declared or (
-            file.parts[0] if len(file.parts) > 1 else inspect.getmodulename(str(file)) or str(file)
-            for file in dist.files or ()
-        ))
-    return {canonical: {name for name in names if "." not in name}} if found else _modules_by_dist()
+        names |= _top_level_names(dist)
+    return {canonical: names} if found else _modules_by_dist()
 
 
 def _dist_modules(canonical: str, by_dist: dict[str, set[str]]) -> tuple[str, ...]:
@@ -191,19 +216,90 @@ def _dist_modules(canonical: str, by_dist: dict[str, set[str]]) -> tuple[str, ..
     return tuple(sorted(names))
 
 
+def _module_names(dist: Distribution, top: str) -> set[str] | None:
+    """
+    The dotted names of the modules below (and of) the top-level package `top` in `dist`'s files.
+
+    `None` if `dist` records no modules at all. Left out are packages
+    whose `__init__` file only declares a namespace: other distributions
+    have that file too, so it is not one of `dist`'s modules.
+    """
+    names = None
+    for file in dist_files(dist):
+        module = inspect.getmodulename(file.name)
+        if module is None:
+            continue
+        names = names or set()
+        package = module == "__init__"
+        parts = file.parts[:-1] if package else (*file.parts[:-1], module)
+        if not parts or parts[0] != top:
+            continue
+        if not (package and is_shared_init(str(dist.locate_file(file)))):
+            names.add(".".join(parts))
+    return names
+
+
+def _any_module_in(
+    canonical: str, by_dist: dict[str, set[str]], modules: Container[str]
+) -> bool:
+    """Whether `modules` (names) has a module of `canonical`, in any version on `sys.path`."""
+    for top in _dist_modules(canonical, by_dist):
+        if top not in modules:
+            continue
+        installed = [_module_names(dist, top) for dist in distributions(name=canonical)]
+        known = [names for names in installed if names is not None]
+        # (without a list of its files, all that is known is `top`)
+        if not known or any(name in modules for names in known for name in names):
+            return True
+    return False
+
+
 def _import_roots(module: ModuleType) -> tuple[bool, tuple[Path, ...]]:
     """
     (whether `module` is a namespace package, the `sys.path` directories
     the imported top-level module was loaded from).
+
+    More than one only for a package with parts in several directories.
     """
-    file = module.__file__
+    file: str | None = getattr(module, "__file__", None)
+    namespace = file is None or is_shared_init(file)
+    roots = []
     if file is not None:
         path = Path(file)
         # a package's `__init__` lives one level further down
-        return False, (path.parent.parent if path.name.startswith("__init__.") else path.parent,)
-    spec = module.__spec__
-    locations = (spec.submodule_search_locations if spec is not None else None) or ()
-    return True, tuple(Path(entry).parent for entry in locations)
+        roots.append(path.parent.parent if path.name.startswith("__init__.") else path.parent)
+    roots += [Path(entry).parent for entry in getattr(module, "__path__", ())]
+    return namespace, tuple(dict.fromkeys(roots))
+
+
+def _has_loaded_module(canonical: str, root: str, top: str) -> bool | None:
+    """
+    Whether a module of `top` that `canonical` installed in `root` is imported from there.
+
+    `None` if the modules of `canonical` are not known.
+    """
+    known = None
+    file = getattr(sys.modules[top], "__file__", None)
+    own_file = None  # of `top`, if that is a package or module of its own
+    if isinstance(file, str) and not is_shared_init(file):
+        with contextlib.suppress(ValueError):
+            own_file = Path(file).relative_to(root).as_posix()
+    for dist in distributions(name=canonical, path=[root]):
+        if own_file is not None and records_file(dist, own_file):
+            return True
+        names = _module_names(dist, top)
+        if names is None:
+            continue
+        known = False
+        for name in names:
+            module = sys.modules.get(name)
+            if module is None:
+                continue
+            file = getattr(module, "__file__", None)
+            # (an object that replaced its module may have no `__file__`)
+            if not isinstance(file, str) or file.startswith(os.path.join(root, "")):
+                return True
+    return known
 
 
 def _loaded_version(
@@ -211,6 +307,10 @@ def _loaded_version(
 ) -> tuple[bool, str | None]:
     """
     (whether a module of `canonical` is imported, the version it was loaded at).
+
+    What counts is a module that `canonical` itself installed: that
+    another part of a package it shares is imported (`google`) changes
+    nothing for it.
 
     `by_root` holds what is installed in each directory read so far
     (`versions_in()`), and gets the ones read here: a caller asking about
@@ -223,7 +323,7 @@ def _loaded_version(
         module = sys.modules.get(name)
         if module is None:
             continue
-        namespace, roots = _import_roots(module)
+        shared, roots = _import_roots(module)
         for root in map(str, roots):
             if by_root is None:
                 version = _version_in(root, canonical)
@@ -231,17 +331,19 @@ def _loaded_version(
                 if root not in by_root:
                     by_root[root] = versions_in([root])
                 version = by_root[root].get(canonical)
-            if version is not None:
+            if version is None:
+                continue
+            if _has_loaded_module(canonical, root, name) is not False:
                 return True, version
-        # a namespace package (e.g. `google`) is shared by many
-        # distributions: it counts only where `canonical` is installed
-        imported = imported or not namespace
+            # it is there, and only other parts of the package are imported
+            shared = True
+        imported = imported or not shared
     return imported, None
 
 
 def _imported_at_startup(canonical: str, by_dist: dict[str, set[str]]) -> bool:
     """Whether a module of `canonical` was imported when `import davos` finished."""
-    return any(module in _startup_modules for module in _dist_modules(canonical, by_dist))
+    return _any_module_in(canonical, by_dist, _startup_modules)
 
 
 def imported_at_startup(dist: str) -> bool:
@@ -258,7 +360,7 @@ def imported_at_startup(dist: str) -> bool:
 def loaded_version(dist: str) -> str | None:
     """
     The version of `dist` that is imported: the version installed in the
-    `sys.path` directory its top-level module was loaded from (`None` if
+    `sys.path` directory its modules were loaded from (`None` if
     no module of `dist` is imported, or its version can't be found).
     """
     canonical = canonicalize_name(dist)
@@ -344,15 +446,24 @@ def _imported_by_colab_kernel(canonical: str, by_dist: dict[str, set[str]]) -> b
 
     if config.environment != "Colaboratory":
         return False
-    kernel_modules = _colab_kernel_modules()
-    return any(module in kernel_modules for module in _dist_modules(canonical, by_dist))
+    return _any_module_in(canonical, by_dist, _colab_kernel_modules())
+
+
+def _is_from(name: str, canonical: str, by_dist: dict[str, set[str]]) -> bool:
+    """Whether the smuggled `name` is (in) a module of `canonical`."""
+    parts = name.split(".")
+    return _any_module_in(
+        canonical, by_dist, {".".join(parts[:end]) for end in range(1, len(parts) + 1)}
+    )
 
 
 def _conflict_error(
-    name: str, conflicts: tuple[PlannedChange, ...]
+    name: str, conflicts: tuple[PlannedChange, ...], requested: str | None = None
 ) -> ImportedPackageConflictError:
     """
     The error for smuggling `name` when that would change imported packages.
+
+    `requested` is the distribution the onion comment names (canonical).
 
     A package that was imported before `import davos` finished (by davos
     itself, IPython, the kernel, or code that ran earlier) can't be
@@ -374,7 +485,7 @@ def _conflict_error(
                 f"after every restart, so neither a restart nor importing davos earlier can change "
                 f"{c.name} in this session. "
             )
-            if name.partition(".")[0] in _dist_modules(c.name, by_dist):
+            if c.name == requested or _is_from(name, c.name, by_dist):
                 line += f"Use {c.name} {old}, "
             else:
                 line += f"Smuggle a version of {name} that works with {c.name} {old}, "
@@ -388,7 +499,7 @@ def _conflict_error(
                 f"that ran first), so it can't be smuggled before importing {c.name}: change "
                 f"{c.name} in the environment that runs this code"
             )
-            if name.partition(".")[0] in _dist_modules(c.name, by_dist):
+            if c.name == requested or _is_from(name, c.name, by_dist):
                 # the conflicting package is the one being smuggled
                 line += "."
                 imported = name
@@ -827,7 +938,7 @@ def _install(request: SmuggleRequest) -> InstallPlan | None:
     _check_user_site(checked, target)
     conflicts = find_conflicts(checked)
     if conflicts:
-        raise _conflict_error(request.name, conflicts)
+        raise _conflict_error(request.name, conflicts, canonicalize_name(onion.install_name))
     if config.confirm_install:
         prompt = f"davos will install into {_where(target)}:\n{plan.describe()}\nProceed?"
         if not core.prompt_input(prompt, default="y"):
@@ -837,6 +948,20 @@ def _install(request: SmuggleRequest) -> InstallPlan | None:
     if config.project is not None:
         config.project.refresh_site()
     return plan
+
+
+def _load(request: SmuggleRequest, plan: InstallPlan | None) -> object:
+    """Step 8: import what was smuggled."""
+    from davos import config
+
+    try:
+        return get_loader().load(request, plan)
+    except ImportError:
+        # a namespace package may have been imported (by this, too) since
+        # the Project's packages were last linked to those that were
+        if config.project is None or not config.project.link_namespaces():
+            raise
+    return get_loader().load(request, plan)
 
 
 def smuggle(name: str, onion: str | None = None, *, top_level: bool = False) -> object:
@@ -904,12 +1029,12 @@ def smuggle(name: str, onion: str | None = None, *, top_level: bool = False) -> 
             elif dist is not None:
                 loaded = loaded_version(dist)
                 if loaded is not None and not same_version(loaded, view[dist]):
-                    raise _conflict_error(name, (PlannedChange(dist, loaded, view[dist]),))
+                    raise _conflict_error(name, (PlannedChange(dist, loaded, view[dist]),), dist)
         except ImportedPackageConflictError as e:
             # a restart may resolve it: say how (or ask the notebook to)
             restart.handle_conflict(e)
             raise
-    obj = get_loader().load(request, plan)
+    obj = _load(request, plan)
     if not (_is_bare(parsed) and top in smuggled):
         smuggled[top] = parsed.cache_key
     return obj

@@ -7,6 +7,7 @@ import json
 import locale
 import os
 import re
+import site
 import subprocess
 import sys
 import tempfile
@@ -190,7 +191,32 @@ def _pip_command() -> list[str]:
 
     if config.pip_executable_explicit and config.pip_executable is not None:
         return [config.pip_executable]
-    return [sys.executable, "-m", "pip"]
+    # `-m` puts the working directory on `sys.path`, unless `-P` is given
+    safe_path = ["-P"] if sys.flags.safe_path else []
+    return [sys.executable, *safe_path, "-m", "pip"]
+
+
+def _pip_env() -> dict[str, str]:
+    """
+    The environment pip runs in, in which it sees the same directories as this Python.
+
+    The options this Python was started with decide which those are, and a
+    new process doesn't get them (nor does the target's Python, which
+    pip's `--python` starts). pip uninstalls a package it replaces from
+    the per-user site, if it sees that; davos checks only what this
+    Python sees.
+    """
+    env = installer_env(PIP_LOCATION_ENV)
+    user_base = env.get("PYTHONUSERBASE")
+    if sys.flags.ignore_environment:  # `-E`, `-I`
+        env = {k: v for k, v in env.items() if not k.upper().startswith("PYTHON")}
+    env.pop("PYTHONNOUSERSITE", None)
+    if sys.flags.no_user_site:  # `-s`, `-I`, PYTHONNOUSERSITE
+        env["PYTHONNOUSERSITE"] = "1"
+    if user_base is not None:
+        # (read at startup, with `-E` too; it may have been set since)
+        env["PYTHONUSERBASE"] = site.getuserbase()
+    return env
 
 
 def _linked_parent_prefix(target: InstallTarget) -> str | None:
@@ -244,7 +270,7 @@ def _pip_runner() -> Path:
     key = tuple(cmd)
     if key not in _location_cache:
         try:
-            out = run_command(cmd, live=False, env=installer_env(PIP_LOCATION_ENV)).stdout
+            out = run_command(cmd, live=False, env=_pip_env()).stdout
         except (OSError, subprocess.CalledProcessError) as e:
             raise InstallerError(
                 returncode=1, cmd=" ".join(cmd), stderr=f"could not run pip: {e}", show_output=True
@@ -293,6 +319,9 @@ class PipInstaller(Installer):
 
     name: ClassVar[InstallerName] = "pip"
     drop_env: ClassVar[tuple[str, ...]] = PIP_LOCATION_ENV
+
+    def _env(self) -> dict[str, str]:
+        return _pip_env()
 
     def _version(self) -> tuple[Version | None, str]:
         """(pip's version, "") or (None, why it could not be determined).

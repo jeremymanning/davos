@@ -107,8 +107,10 @@ from davos.core.installers.base import (
     InstallTarget,
     conda_python_version,
     installer_env,
+    name_and_version,
     same_path
 )
+from davos.core.namespaces import link_namespaces, unlink_namespaces
 from davos.core.notebook_path import get_notebook_path, non_notebook_session
 from davos.core.process import run_command
 
@@ -132,6 +134,12 @@ _FALLBACK_WARNED = []
 # absolute path that can never be created (its parent, `os.devnull`, is
 # not a directory); used as DAVOS_CONFIG_DIR when there is no home
 NO_HOME_DIR = Path(os.devnull, 'davos-home-unavailable')
+
+# the end of every message that advises to set DAVOS_HOME
+DAVOS_HOME_ADVICE = (
+    "davos reads DAVOS_HOME only when it is imported: restart the kernel (or "
+    "Python) and set it before `import davos`."
+)
 
 
 def _davos_config_dir():
@@ -159,7 +167,7 @@ def _davos_config_dir():
                 f"({davos_home!r}) starts with, so it has no place to keep its "
                 "projects. Set the DAVOS_HOME environment variable to the full "
                 "path of a writable directory; installing packages will fail "
-                "until then.",
+                f"until then. {DAVOS_HOME_ADVICE}",
                 category=UserWarning
             )
             return NO_HOME_DIR
@@ -177,12 +185,14 @@ def _davos_config_dir():
             f"davos could not determine your home directory ({e}), so it has "
             "no place to keep its projects. Set the DAVOS_HOME environment "
             "variable to a writable directory; installing packages will fail "
-            "until then.",
+            f"until then. {DAVOS_HOME_ADVICE}",
             category=UserWarning
         )
         return NO_HOME_DIR
 
 
+# the value DAVOS_CONFIG_DIR was made from
+_DAVOS_HOME_AT_IMPORT = os.environ.get('DAVOS_HOME')
 DAVOS_CONFIG_DIR = _davos_config_dir()
 DAVOS_PROJECT_DIR = DAVOS_CONFIG_DIR.joinpath('projects')
 PATHSEP = os.sep               # '/' for Unix, '\' for Windows
@@ -572,7 +582,7 @@ def _parent_site_dirs():
 def _unusable_home_message(path, error):
     """Text of the `ProjectEnvironmentError` for an unusable `DAVOS_HOME`."""
     if DAVOS_CONFIG_DIR == NO_HOME_DIR:
-        davos_home = os.environ.get('DAVOS_HOME')
+        davos_home = _DAVOS_HOME_AT_IMPORT
         reason = (
             f"davos could not find the home directory that DAVOS_HOME ({davos_home!r}) starts with"
             if davos_home else "davos could not determine your home directory"
@@ -582,7 +592,7 @@ def _unusable_home_message(path, error):
     return (
         f"davos can't use {path} ({reason}). Set the DAVOS_HOME environment "
         "variable to a writable directory (currently "
-        f"{DAVOS_CONFIG_DIR})."
+        f"{DAVOS_CONFIG_DIR}). {DAVOS_HOME_ADVICE}"
     )
 
 
@@ -1050,7 +1060,7 @@ class Project(metaclass=ProjectChecker):
                     f"{len(os.fsencode(env_path))} bytes long; conda environments "
                     f"need a path of at most {CONDA_MAX_PREFIX_BYTES} bytes. Set the "
                     "DAVOS_HOME environment variable to a shorter directory, or use "
-                    "a shorter project name."
+                    f"a shorter project name. {DAVOS_HOME_ADVICE}"
                 )
             # mamba 2 registers every environment it `create`s in
             # ~/.conda/environments.txt, with no setting against it, but
@@ -1179,6 +1189,21 @@ class Project(metaclass=ProjectChecker):
             if entry not in before and entry != site_packages
         ]
         importlib.invalidate_caches()
+        self.link_namespaces()
+
+    def link_namespaces(self):
+        """
+        Let imported namespace packages (e.g., `google`) find their parts in the Project.
+
+        `activate()` and `refresh_site()` do this. Returns whether it
+        changed anything. See `davos.core.namespaces`.
+        """
+        changed = False
+        # the Project's own packages come first, as on `sys.path`; what its
+        # `.pth` files add (e.g., an editable install) is at the end there
+        for i, entry in reversed(list(enumerate(self._added_paths))):
+            changed = link_namespaces(entry, first=i == 0) or changed
+        return changed
 
     def _process_pth_files(self):
         """
@@ -1261,9 +1286,10 @@ class Project(metaclass=ProjectChecker):
 
         Re-runs `site.addsitedir()` on the site-packages directory so
         `.pth` files (e.g., from editable installs) take effect, records
-        every new `sys.path` entry so `deactivate()` removes it, and
-        invalidates import caches. Does nothing unless the Project is
-        active and on `sys.path`.
+        every new `sys.path` entry so `deactivate()` removes it,
+        invalidates import caches and links namespace packages
+        (`link_namespaces()`). Does nothing unless the Project is active
+        and on `sys.path`.
         """
         if not self._active or not self._added_paths:
             return
@@ -1271,16 +1297,25 @@ class Project(metaclass=ProjectChecker):
         self._process_pth_files()
         self._added_paths.extend(entry for entry in sys.path if entry not in before)
         importlib.invalidate_caches()
+        self.link_namespaces()
 
     def deactivate(self):
-        """Remove exactly the `sys.path` entries `activate()` and `refresh_site()` added."""
-        for entry in self._added_paths:
+        """
+        Undo what `activate()` and `refresh_site()` did.
+
+        Removes exactly the `sys.path` entries they added, and the
+        Project's directories from the `__path__` of namespace packages.
+        """
+        added = self._added_paths
+        for entry in added:
             try:
                 sys.path.remove(entry)
             except ValueError:
                 pass
         self._added_paths = []
         self._active = False
+        # (the Project's own Python has its site-packages on `sys.path` anyway)
+        unlink_namespaces([entry for entry in added if entry not in sys.path])
         importlib.invalidate_caches()
 
     # ------------------------------------------------------------------
@@ -1304,9 +1339,9 @@ class Project(metaclass=ProjectChecker):
             return []
         found = {}
         for dist in distributions(path=[str(site_packages)]):
-            name = dist.metadata['Name']
-            if name:
-                found.setdefault(canonicalize_name(name), (name, dist.version))
+            known = name_and_version(dist)
+            if known is not None:
+                found.setdefault(canonicalize_name(known[0]), known)
         return [found[k] for k in sorted(found)]
 
     def freeze(self):
@@ -1431,7 +1466,7 @@ class Project(metaclass=ProjectChecker):
                 message += f" Delete {self.project_dir} yourself when nothing uses it."
             message += (
                 " Set the DAVOS_HOME environment variable to a directory on a file "
-                "system that supports them (e.g., on a local disk)."
+                f"system that supports them (e.g., on a local disk). {DAVOS_HOME_ADVICE}"
             )
         return message
 

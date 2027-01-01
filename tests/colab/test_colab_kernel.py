@@ -553,6 +553,74 @@ def test_colab_smuggled_dependency_wins_over_colabs(tmp_path):
     _loaded_from_project(later_cell, "2.3.0")
 
 
+# where modules come from, and that google.colab still works (`import google.colab.files` runs its submodules' code)
+_GOOGLE = (
+    "import google.colab, google.colab.files, google.colab.userdata, importlib.metadata, json, sys\n"
+    "print(json.dumps([{{n: sys.modules[n].__file__ for n in {modules!r}}}, str(davos.config.project.env_dir),"
+    " google.colab.__file__, {{d: importlib.metadata.version(d) for d in {dists!r}}}]))"
+)
+
+
+def test_colab_smuggles_into_googles_namespace(tmp_path):
+    """R21-I1: Colab's kernel imports `google.colab`, whose `google` has a fixed `__path__`. A distribution in
+    `google` that Colab lacks, one in `google.cloud` with its dependencies, and another version of one that Colab
+    has are loaded from the Project, in the same session and after a restart, and google.colab still works."""
+    _colab_spec_dir()
+    colab = _colab_pin("google-auth")
+    assert colab != "2.40.0"
+    env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
+    runs = {
+        # (google-auth, which it needs too, is Colab's own)
+        "cloud": (["smuggle google.cloud.client  # pip: google-cloud-core==2.4.3"],
+                  ["google.cloud.client", "google.api_core"], {"google-cloud-core": "2.4.3", "google-auth": colab}),
+        "other": (["smuggle google.protobuf  # pip: protobuf==6.31.0",
+                   "from google smuggle auth  # pip: google-auth==2.40.0\nimport google.auth.transport"],
+                  ["google.protobuf", "google.auth", "google.auth.transport"],
+                  {"protobuf": "6.31.0", "google-auth": "2.40.0"}),
+    }
+    with Kernel(env, KERNEL) as k:
+        for name, (smuggles, modules, dists) in runs.items():
+            k.restart(now=True)
+            at_start = _execute(k.client, "import google, sys\nprint(type(google.__path__).__name__, 'google.auth' in sys.modules)")
+            assert at_start["stdout"].split() == ["list", "False"], at_start
+            for _ in range(2):
+                for cell in ("import davos", f"davos.project = {name!r}", *smuggles):
+                    res = _execute(k.client, cell)
+                    assert res["error"] is None, _rendered(res["error"])
+                res = _execute(k.client, _GOOGLE.format(modules=modules, dists=list(dists)))
+                assert res["error"] is None, _rendered(res["error"])
+                files, project, colab_file, versions = json.loads(res["stdout"].splitlines()[-1])
+                assert all(Path(f).is_relative_to(project) for f in files.values()), files
+                assert versions == dists and not Path(colab_file).is_relative_to(project), (versions, colab_file)
+                off = _execute(k.client, "davos.project = 'another'\nprint(google.__path__)")
+                assert project not in off["stdout"] and "google" in off["stdout"], off
+                k.restart(now=True)
+
+
+def test_colab_conflict_in_googles_namespace(tmp_path):
+    """R21-I1: a part of `google` that a cell imported, at another version: restarting and smuggling first does
+    help, as Colab's kernel imports only google.colab, and the message doesn't blame Colab's kernel."""
+    _colab_spec_dir()
+    colab = _colab_pin("google-auth")
+    env = {k: v for k, v in _kernel_env(tmp_path).items() if k not in IDE_ENV_VARS}
+    smuggle = "smuggle google.auth  # pip: google-auth==2.40.0"
+    with Kernel(env, KERNEL) as k:
+        _run_cells(k.client, ["import davos, json", "import google.auth"], 300)
+        res = _execute(k.client, f"try:\n    {smuggle}\n"
+                                 "except davos.core.exceptions.ImportedPackageConflictError as e:\n"
+                                 "    print(json.dumps({'notes': getattr(e, '__notes__', []), 'msg': str(e)}))")
+        k.restart(now=True)
+        after = _run_cells(k.client, ["import davos", smuggle, "import google.auth\nprint(google.auth.__version__)"], 300)
+    assert res["error"] is None, _rendered(res["error"])
+    out = json.loads(res["stdout"].splitlines()[-1])
+    assert out["notes"] == [colab_restart_note("google-auth")], out
+    assert out["msg"].splitlines()[0] == (
+        f"google-auth {colab} is already imported; smuggling google.auth would change it to 2.40.0 "
+        "(running this smuggle before google-auth is imported avoids this)."
+    ), out
+    assert after.splitlines()[-1] == "2.40.0", after
+
+
 def test_colab_conflict_with_a_package_colab_imports_at_startup(tmp_path):
     """G8 (3), E10: Colab's kernel imports numpy when it starts, before the first cell, and again after a
     restart, so no restart (and no earlier `import davos`) can change it. davos says so, and offers no
