@@ -207,15 +207,14 @@ def _pip_env() -> dict[str, str]:
     Python sees.
     """
     env = installer_env(PIP_LOCATION_ENV)
-    user_base = env.get("PYTHONUSERBASE")
     if sys.flags.ignore_environment:  # `-E`, `-I`
         env = {k: v for k, v in env.items() if not k.upper().startswith("PYTHON")}
     env.pop("PYTHONNOUSERSITE", None)
     if sys.flags.no_user_site:  # `-s`, `-I`, PYTHONNOUSERSITE
         env["PYTHONNOUSERSITE"] = "1"
-    if user_base is not None:
-        # (read at startup, with `-E` too; it may have been set since)
-        env["PYTHONUSERBASE"] = site.getuserbase()
+    # (Python read the variable when it started, with `-E` too; it may have
+    # been set, changed or removed since)
+    env["PYTHONUSERBASE"] = site.getuserbase()
     return env
 
 

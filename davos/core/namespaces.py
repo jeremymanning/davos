@@ -1,14 +1,21 @@
 """
-Namespace packages that were imported before the Project's packages came.
+Packages with modules both in the Project and outside it.
 
 A namespace package (`google`, `google.cloud`, ...) is shared by several
 distributions, each of which adds modules to it. Python finds its parts
-on `sys.path`, but keeps that up to date only for a native one (PEP 420,
-without an `__init__` file). Any other has a fixed list as `__path__`,
-made when it was imported: one that Colab's kernel imported when it
-started never finds what davos installs into the Project later.
-`link_namespaces()` adds the Project's part to such a `__path__`, and
-`unlink_namespaces()` takes it out again.
+on `sys.path`, but only for a native one (PEP 420, without an `__init__`
+file) does it look in all of them, in that order, whenever a module is
+imported. Any other has a fixed list as `__path__`, made when it was
+imported. One that Colab's kernel imported when it started never finds
+what davos installs into the Project later. One with an ordinary
+`__init__` file (as `airflow` has) only ever has the directory that file
+is in: a part that is installed there too, at another version, is found
+instead of the Project's.
+
+`link_namespaces()` puts the Project's part first in such a `__path__`:
+at once for what is imported, and for any other package when the first
+module in it is imported (`_ProjectFinder`). Nothing is imported for
+that. `unlink_namespaces()` undoes it.
 
 An ordinary package (numpy) never gets a second directory: its modules
 would then come from two versions. What counts as a namespace is decided
@@ -19,14 +26,12 @@ from __future__ import annotations
 
 import ast
 import contextlib
-import importlib
-import importlib.util
+import functools
 import inspect
 import os
 import sys
-import warnings
 from collections.abc import Iterable, Sequence
-from importlib.machinery import all_suffixes
+from importlib.machinery import ModuleSpec, PathFinder, all_suffixes
 from importlib.metadata import distributions
 from pathlib import Path
 from types import ModuleType
@@ -35,7 +40,15 @@ from packaging.utils import canonicalize_name
 
 from davos.core.installers.base import dist_files, name_and_version, records_file
 
-__all__ = ["is_shared_init", "link_namespaces", "unlink_namespaces"]
+__all__ = [
+    "finder_first",
+    "is_shared_init",
+    "link_namespaces",
+    "module_attribute",
+    "module_file",
+    "owners",
+    "unlink_namespaces",
+]
 
 # What a package's `__init__` file says about it (`_init_kind()`):
 #   "shared": it only declares a namespace package (the pkgutil or
@@ -139,10 +152,23 @@ def _init_of(package_dir: str) -> str | None:
     return None
 
 
+def module_file(root: str, name: str) -> str | None:
+    """The file that module or package `name` (dotted) has in `root`, relative to it with `/`."""
+    parts = name.split(".")
+    path = os.path.join(root, *parts)
+    init = _init_of(path)
+    if init is not None:
+        return "/".join((*parts, os.path.basename(init)))
+    for suffix in all_suffixes():
+        if os.path.isfile(f"{path}{suffix}"):
+            return "/".join(parts) + suffix
+    return None
+
+
 # ----------------------------------------------------------------------
 # which packages are namespaces
 # ----------------------------------------------------------------------
-def _module_attribute(module: ModuleType, name: str) -> object:
+def module_attribute(module: ModuleType, name: str) -> object:
     """`module`'s own attribute `name` (`None` if missing); runs no code of a lazy module."""
     try:
         attributes: dict[str, object] = object.__getattribute__(module, "__dict__")
@@ -151,15 +177,15 @@ def _module_attribute(module: ModuleType, name: str) -> object:
     return attributes.get(name)
 
 
-def _owners(root: str, file: str) -> set[str]:
+def owners(root: str, file: str) -> set[str]:
     """The distributions in `root` that record installing `file` (relative, with `/`)."""
-    owners = set()
+    found_in = set()
     for dist in distributions(path=[root]):
         if records_file(dist, file):
             found = name_and_version(dist)
             if found is not None:
-                owners.add(canonicalize_name(found[0]))
-    return owners
+                found_in.add(canonicalize_name(found[0]))
+    return found_in
 
 
 def _tenants(site_dir: str, package: str) -> set[str]:
@@ -177,7 +203,10 @@ def _tenants(site_dir: str, package: str) -> set[str]:
     return tenants
 
 
-def _takes_portion(package: str, init: str | None, site_dir: str, portion: str) -> bool:
+@functools.lru_cache(maxsize=None)
+def _takes_portion(
+    package: str, init: str | None, site_dir: str, portion: str, changed: int
+) -> bool:
     """
     Whether `package` is a namespace package that `portion` is a part of.
 
@@ -195,7 +224,11 @@ def _takes_portion(package: str, init: str | None, site_dir: str, portion: str) 
       tests` may have found the notebook's own `tests` folder), and not
       by one that is in `portion` too: that is another version of the
       same package, which must not be mixed with this one.
+
+    The answer is kept until `site_dir` changes (`changed`: when it last
+    did), as it is asked for each module imported from `package`.
     """
+    del changed  # (only a part of the cache's key)
     portion_init = _init_of(portion)
     portion_kind = None if portion_init is None else _init_kind(portion_init)
     if init is None:
@@ -209,8 +242,8 @@ def _takes_portion(package: str, init: str | None, site_dir: str, portion: str) 
     if not tenants:
         return False
     root = Path(init).parents[len(parts)]
-    owners = _owners(str(root), "/".join((*parts, Path(init).name)))
-    return bool(owners) and not owners & tenants
+    installed_by = owners(str(root), "/".join((*parts, Path(init).name)))
+    return bool(installed_by) and not installed_by & tenants
 
 
 # ----------------------------------------------------------------------
@@ -228,121 +261,145 @@ def _subdirs(folder: str) -> list[tuple[str, str]]:
         return []
 
 
-def _extends_itself_last(init: str) -> bool:
-    """
-    Whether the package of `init` puts the parts it finds on `sys.path` after its own directory.
-
-    `pkgutil.extend_path()` does. `pkg_resources.declare_namespace()`
-    sorts them as on `sys.path`; it is used wherever it can be imported.
-    """
-    if _init_kind(init) != "shared":
-        return False
-    try:
-        source = Path(init).read_bytes()
-    except OSError:
-        return False
-    if b"pkg_resources" not in source:
-        return True
-    return "pkg_resources" not in sys.modules and importlib.util.find_spec("pkg_resources") is None
-
-
-def _needs_import(package: str, locations: Iterable[str], portion: str) -> bool:
-    """
-    Whether `package`, not imported yet, has to be imported for `portion` to come first in it.
-
-    That is so if it is found (in `locations`) with an `__init__` file
-    that only declares a namespace, outside `portion`: its own directory
-    then comes first in the `__path__` it gets, so a version of a package
-    there would win over the Project's. The same goes for a package in
-    `package`.
-    """
-    name = package.rpartition(".")[2]
-    folders = [os.path.join(location, name) for location in locations]
-    for folder in folders:
-        init = _init_of(folder)
-        if init is not None:
-            if folder != portion:
-                return _extends_itself_last(init)
-            if _init_kind(init) != "shared":
-                return False
-            break
-        if any(os.path.isfile(f"{folder}{suffix}") for suffix in all_suffixes()):
-            return False
-    return any(
-        _needs_import(f"{package}.{child}", folders, path) for child, path in _subdirs(portion)
-    )
-
-
-def _put_in_path(module: ModuleType, portion: str, *, first: bool) -> bool:
-    """Make `portion` the first (or last) part of `module.__path__`; whether that changed it."""
-    path = _module_attribute(module, "__path__")
+def _put_in_path(module: ModuleType, portion: str, *, first: bool) -> None:
+    """Make `portion` the first (or last) part of `module.__path__`."""
+    path = module_attribute(module, "__path__")
     if isinstance(path, list):
         if first and path[:1] != [portion]:
             path[:] = [portion, *(entry for entry in path if entry != portion)]
         elif portion not in path:
             path.append(portion)
-        else:
-            return False
-        return True
+        return
     # a native namespace package follows `sys.path` by itself, unless
     # `portion` has an `__init__` file (Python then sees another package)
     current = [str(entry) for entry in path] if isinstance(path, Iterable) else []
     if portion in current:
-        return False
+        return
     linked = [portion, *current] if first else [*current, portion]
     module.__path__ = linked
     _replaced.append((module, path, linked))
-    return True
 
 
-def _link(package: str, locations: Iterable[str], site_dir: str, portion: str, first: bool) -> bool:
-    """Add `portion` to `package` if it is a namespace, and go on with what is in it."""
-    if first and package not in sys.modules and _needs_import(package, locations, portion):
-        # (nothing but the declaration runs; if that fails, it is for the
-        # code that imports the package to see)
-        with warnings.catch_warnings(), contextlib.suppress(Exception):
-            warnings.simplefilter("ignore")
-            importlib.import_module(package)
+def _link_package(package: str, site_dir: str, portion: str, first: bool) -> bool:
+    """
+    Add `portion` to `package` if that is a namespace; whether it is one that has it now.
+
+    `portion` is the directory for `package` in `site_dir` (of a Project).
+    """
     module = sys.modules.get(package)
-    if not isinstance(module, ModuleType) or _module_attribute(module, "__path__") is None:
+    if not isinstance(module, ModuleType) or module_attribute(module, "__path__") is None:
         return False
-    file = _module_attribute(module, "__file__")
+    file = module_attribute(module, "__file__")
     init = file if isinstance(file, str) else None
     if init is not None and os.path.dirname(init) == portion:
         # imported from `portion` itself
         if _init_kind(init) != "shared":
             return False
-    elif not _takes_portion(package, init, site_dir, portion):
+    elif not _takes_portion(package, init, site_dir, portion, os.stat(site_dir).st_mtime_ns):
         return False
-    changed = _put_in_path(module, portion, first=first)
-    path = _module_attribute(module, "__path__")
-    inner = [str(entry) for entry in path] if isinstance(path, Iterable) else []
-    for name, folder in _subdirs(portion):
-        changed = _link(f"{package}.{name}", inner, site_dir, folder, first) or changed
-    return changed
+    _put_in_path(module, portion, first=first)
+    return True
 
 
-def link_namespaces(site_dir: str, *, first: bool = True) -> bool:
+def _link(package: str, site_dir: str, portion: str, first: bool) -> None:
+    """Link `package`, if it is imported, and the packages in it."""
+    if _link_package(package, site_dir, portion, first):
+        for name, folder in _subdirs(portion):
+            _link(f"{package}.{name}", site_dir, folder, first)
+
+
+def _entries(package: str) -> list[str]:
+    """The `__path__` of `package` (empty if it isn't imported or is no package)."""
+    module = sys.modules.get(package)
+    path = module_attribute(module, "__path__") if isinstance(module, ModuleType) else None
+    return [str(entry) for entry in path] if isinstance(path, Iterable) else []
+
+
+class _ProjectFinder:    # pylint: disable=too-few-public-methods
     """
-    Let imported namespace packages find their parts in `site_dir`; whether one did not before.
+    Links a package at the moment a module in it is imported.
 
-    `site_dir` is a directory a Project added to `sys.path`. Its parts
-    come first if `first` (else last), as on `sys.path`. A package that
-    isn't imported yet finds them by itself, when it is imported. One
-    that would then put them last is imported here (its `__init__` file
-    only declares the namespace), so that the Project's version of what
-    is in it wins then too.
+    It is the first finder on `sys.meta_path`, and only adds to the
+    `__path__` in which those after it look: it finds no module itself.
     """
-    changed = False
-    for name, folder in _subdirs(site_dir):
-        locations = [entry or os.curdir for entry in sys.path]
-        changed = _link(name, locations, site_dir, folder, first) or changed
-    return changed
+
+    def __init__(self, site_dirs: Sequence[tuple[str, bool]]) -> None:
+        """`site_dirs`: the Project's directories on `sys.path`, each with whether it goes first."""
+        self.site_dirs = tuple(site_dirs)
+
+    def find_spec(
+        self, fullname: str, path: Sequence[str] | None = None, target: ModuleType | None = None
+    ) -> ModuleSpec | None:
+        """Link the package of module `fullname` (`path` is its `__path__`)."""
+        del target
+        package = fullname.rpartition(".")[0]
+        if path is None or package.partition(".")[0] in sys.stdlib_module_names:
+            return None
+        with contextlib.suppress(Exception):  # (an import must never fail because of this)
+            module = sys.modules[package]
+            old = module_attribute(module, "__path__")
+            self._link_parent(package)
+            now = module_attribute(module, "__path__")
+            if old is path and now is not old and isinstance(now, list):
+                # not extended but replaced (see `_put_in_path()`): the
+                # finders after this one are given the old one
+                return PathFinder.find_spec(fullname, now)
+        return None
+
+    def _link_parent(self, package: str) -> None:
+        above, _, _ = package.rpartition(".")
+        parts = package.split(".")
+        leading = {os.path.join(site_dir, *parts) for site_dir, first in self.site_dirs if first}
+        for site_dir, first in self.site_dirs:
+            portion = os.path.join(site_dir, *parts)
+            entries = _entries(package)
+            if portion in entries and (
+                not first or leading.issuperset(entries[:entries.index(portion)])
+            ):
+                continue  # it is in its place (as nearly always for a package of the Project)
+            # (a folder in an ordinary package is not shared if that isn't)
+            if os.path.isdir(portion) and (
+                not above or os.path.dirname(portion) in _entries(above)
+            ):
+                _link_package(package, site_dir, portion, first)
+
+
+# the finder of the active Project (none or one)
+_finders: list[_ProjectFinder] = []
+
+
+def _remove_finder() -> None:
+    sys.meta_path[:] = [
+        finder for finder in sys.meta_path if not any(finder is ours for ours in _finders)
+    ]
+
+
+def finder_first() -> None:
+    """Move the active Project's finder before those that were added to `sys.meta_path` since."""
+    if _finders and sys.meta_path[:1] != _finders:
+        _remove_finder()
+        sys.meta_path[:0] = _finders
+
+
+def link_namespaces(site_dirs: Sequence[tuple[str, bool]]) -> None:
+    """
+    Let namespace packages find their parts in the active Project.
+
+    `site_dirs` are the directories it added to `sys.path`, each with
+    whether its parts come first (else last), as on `sys.path`. Of several
+    that come first, the last one is the very first.
+    """
+    _remove_finder()
+    _finders[:] = [_ProjectFinder(site_dirs)]
+    finder_first()
+    for site_dir, first in site_dirs:
+        for name, folder in _subdirs(site_dir):
+            _link(name, site_dir, folder, first)
 
 
 def unlink_namespaces(site_dirs: Iterable[str]) -> None:
     """
-    Take the parts in `site_dirs` out of every imported namespace package.
+    Undo `link_namespaces()`: take the parts in `site_dirs` out of every imported namespace package.
 
     Called when a Project's directories have left `sys.path`. That is
     what `link_namespaces()` added, and what Python or a `.pth` file did
@@ -350,23 +407,25 @@ def unlink_namespaces(site_dirs: Iterable[str]) -> None:
     Project's part too). An ordinary package imported from `site_dirs`
     keeps its directory, as every module that is imported stays usable.
     """
+    _remove_finder()
+    _finders.clear()
     gone = tuple(os.path.join(site_dir, "") for site_dir in site_dirs)
     if not gone:
         return
     for module, original, linked in reversed(_replaced):
-        if _module_attribute(module, "__path__") is linked:
+        if module_attribute(module, "__path__") is linked:
             module.__path__ = original
     _replaced.clear()
     for module in list(sys.modules.values()):
         if not isinstance(module, ModuleType):
             continue
-        path = _module_attribute(module, "__path__")
+        path = module_attribute(module, "__path__")
         if not isinstance(path, list):
             continue
         kept = [entry for entry in path if not str(entry).startswith(gone)]
         if len(kept) == len(path):
             continue
-        file = _module_attribute(module, "__file__")
+        file = module_attribute(module, "__file__")
         if isinstance(file, str) and file.startswith(gone) and _init_kind(file) != "shared":
             continue
         path[:] = kept

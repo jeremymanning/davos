@@ -815,6 +815,7 @@ _COUNT_READS = """
 import collections, os, sys
 import davos, pytest, tqdm, jupyter_client, nbformat, tornado, zmq, traitlets, packaging
 from davos.core import engine
+from davos.core.installers import base
 from davos.core.installers.base import InstallPlan, PlannedChange
 from davos.core.onion import Onion
 target = davos.project.ensure_env()
@@ -823,9 +824,11 @@ def hook(event, args):
     if on and event == 'open' and isinstance(args[0], str) and '-info' in args[0]:
         reads[args[0]] += 1
 sys.addaudithook(hook)
-def counted(call):
+def counted(call, *, again=False):
     global on
     reads.clear()
+    if not again:
+        base._read_metadata.clear()
     on = True
     try:
         value = call()
@@ -833,7 +836,7 @@ def counted(call):
         on = False
     metadata = {f: n for f, n in reads.items() if f.endswith(('METADATA', 'PKG-INFO'))}
     others = {os.path.dirname(f) for f in reads if not f.endswith(('METADATA', 'PKG-INFO'))}
-    return value, max(metadata.values()), len(metadata), len(others)
+    return value, max(metadata.values(), default=0), len(metadata), len(others)
 pins, *count = counted(lambda: engine._imported_parent_pins(target, Onion.parse('uv: no-such-dist')))
 print('PINS', len(pins) >= 8, *count)
 plan = InstallPlan(tuple(PlannedChange(name, None, '9999') for name in pins))
@@ -841,6 +844,9 @@ conflicts, *count = counted(lambda: engine.find_conflicts(plan))
 print('CONFLICTS', [(c.name, c.old_version) for c in conflicts] == list(pins.items()), *count)
 _, *count = counted(lambda: davos.smuggle('tqdm', 'pip: tqdm'))
 print('NOTHING', True, *count)
+davos.config.smuggled.clear()
+_, *count = counted(lambda: davos.smuggle('tqdm', 'pip: tqdm'), again=True)
+print('AGAIN', True, *count)
 """
 
 
@@ -855,6 +861,7 @@ def test_each_site_packages_directory_is_read_once(run_script):
         right, times, dists, _ = found[step]
         assert right == "True" and int(dists) > 20 and int(times) <= most, r.stdout
     assert int(found["NOTHING"][3]) == 1, r.stdout
+    assert found["AGAIN"] == ["True", "0", "0", "1"], r.stdout  # (no METADATA has changed)
 
 
 def test_modules_of_one_distribution_are_those_of_all():

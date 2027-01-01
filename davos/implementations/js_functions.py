@@ -41,9 +41,10 @@ whose values are function definitions:
     browser (however many views of the notebook run the output). If the
     running cell can't be selected in the notebook (e.g. it is out of
     the page), the kernel is restarted and the cells are not rerun. It
-    reads one test-only switch, `window.__davos_test_options__ =
-    {skipRegistry: true}`, which only davos's browser tests set (to run
-    the REST fallback); davos never sets it.
+    reads two test-only switches in `window.__davos_test_options__`,
+    which only davos's browser tests set: `{skipRegistry: true}` runs
+    the REST fallback, and `{dialogWait: <ms>}` replaces the 10 minutes
+    it waits for an open dialog to close. davos never sets them.
 
 - `JS_FUNCTIONS.jupyter.displayButtonPrompt`
     Displays any number of buttons in the output area of the current

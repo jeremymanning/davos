@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import json
 import os
@@ -32,12 +33,17 @@ __all__ = [
     "dist_files",
     "installed_versions",
     "installer_env",
+    "linked_parent_paths",
     "name_and_version",
+    "own_site_dirs",
     "records_file",
+    "requirements_of",
     "same_path",
     "same_version",
     "unwritable_dir",
+    "version_in",
     "versions_in",
+    "visible_site_dirs",
 ]
 
 PARENT_PTH = "_davos_parent.pth"
@@ -187,7 +193,8 @@ class InstallPlan:
         return "\n".join(lines)
 
 
-def _parent_paths(site_packages: Path) -> list[Path]:
+def linked_parent_paths(site_packages: Path) -> list[Path]:
+    """The existing directories `_davos_parent.pth` in `site_packages` lists."""
     pth = site_packages / PARENT_PTH
     if not pth.is_file():
         return []
@@ -210,7 +217,7 @@ def _parent_paths(site_packages: Path) -> list[Path]:
     return paths
 
 
-def _own_site_dirs(target: InstallTarget) -> list[str]:
+def own_site_dirs(target: InstallTarget) -> list[str]:
     """The site-packages directories of `target` itself (purelib and platlib)."""
     if target.kind == "interpreter":
         return list(dict.fromkeys([sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]))
@@ -221,6 +228,13 @@ def _own_site_dirs(target: InstallTarget) -> list[str]:
     )
     platlib = _site_packages(target.prefix, version, "platlib")
     return list(dict.fromkeys([str(target.site_packages), str(platlib)]))
+
+
+def visible_site_dirs(target: InstallTarget) -> list[str]:
+    """The directories whose packages `target` sees: its own and, for a Project, its parent's."""
+    if target.kind == "interpreter":
+        return [p for p in sys.path if p]
+    return [str(p) for p in (target.site_packages, *linked_parent_paths(target.site_packages))]
 
 
 def unwritable_dir(target: InstallTarget) -> Path | None:
@@ -238,12 +252,55 @@ def unwritable_dir(target: InstallTarget) -> Path | None:
     else:
         scripts = str(target.python.parent)
     meta = [str(target.prefix / "conda-meta")] if target.kind == "conda" else []
-    for needed in (*_own_site_dirs(target), scripts, *meta):
+    for needed in (*own_site_dirs(target), scripts, *meta):
         path = Path(needed)
         existing = next((p for p in (path, *path.parents) if p.exists()), path)
         if not os.access(existing, os.W_OK | os.X_OK):
             return existing
     return None
+
+
+# what `_metadata()` read: (the file, when it changed, its size) -> that
+_read_metadata: dict[tuple[str, int, int], tuple[tuple[str, str] | None, list[str]]] = {}
+
+
+def _metadata(dist: Distribution) -> tuple[tuple[str, str] | None, list[str]]:
+    """
+    (`name_and_version()`, `requirements_of()`) of `dist`.
+
+    A `METADATA` file is read again only if it has changed: a smuggle
+    needs those of the whole environment, and some more than once.
+    """
+    folder: object = getattr(dist, "_path", None)  # (a private attribute, so not relied on)
+    key = None
+    if isinstance(folder, Path):
+        with contextlib.suppress(OSError, ValueError):
+            file = os.stat(folder / "METADATA")
+            key = (str(folder), file.st_mtime_ns, file.st_size)
+    if key is not None and key in _read_metadata:
+        return _read_metadata[key]
+    try:
+        metadata = dist.metadata  # (read from the file by each access)
+        # (`get`, unlike `[...]`, is the same in every Python version)
+        name, version = metadata.get("Name"), metadata.get("Version")
+        requires = metadata.get_all("Requires-Dist") or []
+    except (OSError, ValueError, KeyError, AttributeError):
+        # no metadata file, or one that can't be read or decoded
+        return None, []
+    if key is None:
+        # an `*.egg-info` directory has them in a file of its own
+        with contextlib.suppress(OSError, ValueError, KeyError, AttributeError):
+            requires = dist.requires or []
+    found = (str(name), str(version)) if name and version else None
+    result = found, [str(line) for line in requires]
+    if key is not None:
+        _read_metadata[key] = result
+    return result
+
+
+def requirements_of(dist: Distribution | None) -> list[str]:
+    """What `dist` requires, as in its metadata (nothing for `None`, or if that can't be read)."""
+    return [] if dist is None else _metadata(dist)[1]
 
 
 def name_and_version(dist: Distribution) -> tuple[str, str] | None:
@@ -254,14 +311,7 @@ def name_and_version(dist: Distribution) -> tuple[str, str] | None:
     (all of) its metadata. Python 3.15 raises an error for that, and older
     versions return nothing or warn.
     """
-    try:
-        metadata = dist.metadata  # (read from the file by each access)
-        # (`get`, unlike `[...]`, is the same in every Python version)
-        name, version = metadata.get("Name"), metadata.get("Version")
-    except (OSError, ValueError, KeyError, AttributeError):
-        # no metadata file, or one that can't be read or decoded
-        return None
-    return (str(name), str(version)) if name and version else None
+    return _metadata(dist)[0]
 
 
 def dist_files(dist: Distribution) -> list[PackagePath]:
@@ -292,6 +342,15 @@ def versions_in(paths: Iterable[str]) -> dict[str, str]:
     return found
 
 
+def version_in(path: str, canonical: str) -> str | None:
+    """`versions_in([path]).get(canonical)`, reading only that distribution if possible."""
+    for dist in distributions(name=canonical, path=[path]):
+        known = name_and_version(dist)
+        if known is not None and canonicalize_name(known[0]) == canonical:
+            return known[1]
+    return versions_in([path]).get(canonical)
+
+
 def installed_versions(target: InstallTarget, *, own_only: bool = False) -> dict[str, str]:
     """Canonical distribution name -> version visible in `target` (first path entry wins).
 
@@ -299,13 +358,7 @@ def installed_versions(target: InstallTarget, *, own_only: bool = False) -> dict
     site-packages count (not those it sees through `_davos_parent.pth`,
     the user site or other `sys.path` entries).
     """
-    if own_only:
-        paths = _own_site_dirs(target)
-    elif target.kind == "interpreter":
-        paths = [p for p in sys.path if p]
-    else:
-        paths = [str(p) for p in (target.site_packages, *_parent_paths(target.site_packages))]
-    return versions_in(paths)
+    return versions_in(own_site_dirs(target) if own_only else visible_site_dirs(target))
 
 
 class Installer(ABC):

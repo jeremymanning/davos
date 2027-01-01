@@ -216,20 +216,21 @@ def test_user_site_that_this_python_ignores_is_left_alone(conda_parent, run_scri
 
 @pytest.mark.parametrize("flags", [["-E"], ["-I"], ["-s"], ["-P"], []])
 def test_pip_sees_the_sites_of_this_python(tmp_path, flags):
-    """What a Python in pip's environment sees: the same per-user site, also if the variables changed since."""
+    """What a Python in pip's environment sees: the same per-user site, also if the variables were changed or removed since."""
     code = ("import json, os, site, subprocess, sys\nimport davos\nfrom davos.core.installers import pip\n"
             "ask = 'import json, site, sys; print(json.dumps([site.ENABLE_USER_SITE, site.getuserbase(), "
             "site.getusersitepackages()]))'\n"
             "def seen():\n    return json.loads(subprocess.check_output([sys._base_executable, '-c', ask], env=pip._pip_env()))\n"
             "here = [not sys.flags.no_user_site, site.getuserbase(), site.getusersitepackages()]\n"
             "first = seen() == here\nos.environ |= {'PYTHONUSERBASE': sys.argv[1], 'PYTHONNOUSERSITE': '1'}\n"
-            "print(json.dumps([first, seen() == here, '-P' in pip._pip_command(), 'PYTHONPATH' in pip._pip_env()]))")
+            "second = seen() == here\ndel os.environ['PYTHONUSERBASE']\n"
+            "print(json.dumps([first, second, seen() == here, '-P' in pip._pip_command(), 'PYTHONPATH' in pip._pip_env()]))")
     env = {**os.environ, "PYTHONUSERBASE": str(tmp_path / "base"), "DAVOS_HOME": str(tmp_path / "home")}
     # (`-I` and `-E` ignore PYTHONPATH)
     env = {k: v for k, v in env.items() if k != "PYTHONNOUSERSITE"} | {"PYTHONPATH": str(tmp_path)}
     r = subprocess.run([sys.executable, *flags, "-c", code, str(tmp_path / "other")], env=env, cwd=tmp_path,
                        capture_output=True, text=True, timeout=120, check=True)
-    assert json.loads(r.stdout) == [True, True, flags in (["-I"], ["-P"]), flags not in (["-I"], ["-E"])], r.stdout
+    assert json.loads(r.stdout) == [True, True, True, flags in (["-I"], ["-P"]), flags not in (["-I"], ["-E"])], r.stdout
 
 
 def test_conda_python_never_uses_or_changes_the_user_site(conda_parent, run_script, tmp_path, monkeypatch):

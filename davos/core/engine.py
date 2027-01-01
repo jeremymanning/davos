@@ -5,8 +5,9 @@ The smuggle pipeline shared by every front-end.
 installer for a dry-run plan, refuses plans that would change an
 already-imported package, installs into the active Project (never
 anywhere else; with Projects off, only after consent), checks that the
-planned packages landed there, and loads the module through the
-pluggable loader (`davos.core.loaders`).
+planned packages landed there, loads the module through the pluggable
+loader (`davos.core.loaders`), and checks that it came from there
+(`davos.core.loadcheck`).
 """
 
 # pylint: disable=too-many-lines
@@ -26,7 +27,7 @@ import site
 import subprocess
 import sys
 import warnings
-from collections.abc import Container, Iterable
+from collections.abc import Container, Iterable, Iterator
 from importlib.metadata import Distribution, distributions
 from pathlib import Path
 from types import ModuleType
@@ -56,15 +57,19 @@ from davos.core.installers.base import (
     dist_files,
     installed_versions,
     name_and_version,
+    own_site_dirs,
     records_file,
     same_version,
     unwritable_dir,
+    version_in,
     versions_in,
+    visible_site_dirs,
 )
 from davos.core.installers.conda import conda_parent_pins, record_python_dists
 from davos.core.installers.specs import conda_to_pep440
+from davos.core.loadcheck import Misload, find_misload, required_dists
 from davos.core.loaders import get_loader
-from davos.core.namespaces import is_shared_init
+from davos.core.namespaces import finder_first, is_shared_init
 from davos.core.onion import InstallerName, Onion, SmuggleRequest
 
 __all__ = [
@@ -88,6 +93,15 @@ _CONDA_INSTALLERS: tuple[InstallerName, ...] = ("conda", "mamba")
 
 # (from, to) pairs already warned about in this process
 _warned_fallbacks: set[tuple[InstallerName, InstallerName]] = set()
+
+# modules a smuggle imported from the wrong version (`_check_loaded()`):
+# the distribution they should come from, its version, and the error message
+_misloaded: dict[str, tuple[str, str, str]] = {}
+# (an onion's cache key, a Project's environment): resolved in this process
+_resolved: set[tuple[str, str]] = set()
+# what `_check_loaded()` found to be right: (name, and those two) -> the
+# modules on the way to `name`
+_checked: dict[tuple[str, str, str], tuple[int, ...]] = {}
 
 # the modules imported by the time `import davos` finished (by davos itself,
 # IPython, the kernel, or code that ran before): see `record_startup_modules`
@@ -128,15 +142,6 @@ def current_target(*, create: bool) -> InstallTarget | None:
         return None
 
 
-def _version_in(path: str, canonical: str) -> str | None:
-    """`versions_in([path]).get(canonical)`, reading only that distribution if possible."""
-    for dist in distributions(name=canonical, path=[path]):
-        known = name_and_version(dist)
-        if known is not None and canonicalize_name(known[0]) == canonical:
-            return known[1]
-    return versions_in([path]).get(canonical)
-
-
 def installed_view() -> dict[str, str]:
     """
     Distributions visible to the active Project (or the running
@@ -146,13 +151,17 @@ def installed_view() -> dict[str, str]:
     interpreter's site-packages (what the environment will see through
     its `_davos_parent.pth`).
     """
-    target = current_target(create=False)
+    return versions_in(_view_dirs(current_target(create=False)))
+
+
+def _view_dirs(target: InstallTarget | None) -> list[str]:
+    """The directories `installed_view()` reads, with `target` from `current_target()`."""
     if target is not None:
-        return installed_versions(target)
+        return visible_site_dirs(target)
     dirs = list(site.getsitepackages())
     if site.ENABLE_USER_SITE:
         dirs.append(site.getusersitepackages())
-    return versions_in(dirs)
+    return dirs
 
 
 # ----------------------------------------------------------------------
@@ -326,7 +335,7 @@ def _loaded_version(
         shared, roots = _import_roots(module)
         for root in map(str, roots):
             if by_root is None:
-                version = _version_in(root, canonical)
+                version = version_in(root, canonical)
             else:
                 if root not in by_root:
                     by_root[root] = versions_in([root])
@@ -951,17 +960,131 @@ def _install(request: SmuggleRequest) -> InstallPlan | None:
 
 
 def _load(request: SmuggleRequest, plan: InstallPlan | None) -> object:
-    """Step 8: import what was smuggled."""
+    """Step 8: import what was smuggled, and check that it is what was installed or found."""
     from davos import config
 
-    try:
-        return get_loader().load(request, plan)
-    except ImportError:
-        # a namespace package may have been imported (by this, too) since
-        # the Project's packages were last linked to those that were
-        if config.project is None or not config.project.link_namespaces():
-            raise
-    return get_loader().load(request, plan)
+    before = frozenset(sys.modules)
+    finder_first()
+    obj = get_loader().load(request, plan)
+    if plan is None and _is_bare(request.onion):
+        return obj
+    onion_key = (request.onion.cache_key, str(config.project and config.project.env_dir))
+    if onion_key not in _resolved:
+        # repeated after a switch to another Project: what was loaded from
+        # the first one stays (and the second needn't have it)
+        return obj
+    # (so that a smuggle repeated in a loop stays fast)
+    key = (request.name, *onion_key)
+    parts = request.name.split(".")
+    modules = tuple(id(sys.modules.get(".".join(parts[:end]))) for end in range(1, len(parts) + 1))
+    if plan is not None or _checked.get(key) != modules or sys.modules.keys() - before:
+        _check_loaded(request, plan, before)
+        _checked[key] = modules
+    return obj
+
+
+def _check_loaded(
+    request: SmuggleRequest, plan: InstallPlan | None, before: frozenset[str]
+) -> None:
+    """
+    Raise an error if a module was imported from another version than it should be.
+
+    `before`: the modules that were imported before this smuggle's.
+    """
+    from davos import config
+
+    req = _requirement(request.onion)
+    dist = canonicalize_name(req.name if req is not None else request.onion.install_name)
+    target = current_target(create=False)
+    own = own_site_dirs(target) if target is not None else []
+    misload = find_misload(
+        request.name,
+        dist,
+        req.specifier if req is not None else None,
+        visible=[*(own if plan is not None else ()), *_view_dirs(target)],
+        own=own,
+        # (the running environment may have had two versions of something before)
+        planned=None if config.project is not None
+        else {change.name for change in plan.changes} if plan is not None else (),
+        new=sys.modules.keys() - before,
+    )
+    if misload is None:
+        return
+    if misload.found is not None and misload.module in before and misload.module not in _misloaded:
+        change = PlannedChange(misload.dist, misload.found, misload.wanted)
+        raise _conflict_error(request.name, (change,), dist)
+    message = _misload_message(misload)
+    _misloaded[misload.module] = (misload.dist, misload.wanted, message)
+    raise SmugglerError(message)
+
+
+def _check_dependencies(request: SmuggleRequest) -> None:
+    """
+    Raise an error if a dependency is imported at a version that won't do.
+
+    The installer finds the right one in the Project and has nothing to
+    do, so its plan doesn't say so: the dependency was imported from the
+    environment running this code, e.g. before davos was. Another version
+    than the Project's is fine if it meets every requirement.
+    """
+    from davos import config
+
+    target = current_target(create=False)
+    if target is None or config.project is None:
+        return
+    req = _requirement(request.onion)
+    dist = canonicalize_name(req.name if req is not None else request.onion.install_name)
+    own = own_site_dirs(target)
+    elsewhere = [entry for entry in sys.path if entry and entry not in own]
+    versions: dict[str, tuple[str | None, str | None]] = {}
+    for name, allowed in required_dists(dist, req.extras if req else (), _view_dirs(target)):
+        if name not in versions:
+            wanted = next(iter(_versions_of(name, own)), None)
+            suspect = wanted is not None and any(
+                not same_version(version, wanted) for version in _versions_of(name, elsewhere)
+            )
+            versions[name] = (wanted, loaded_version(name) if suspect else None)
+        wanted, loaded = versions[name]
+        if wanted is None or loaded is None or same_version(loaded, wanted):
+            continue
+        with contextlib.suppress(InvalidVersion):
+            if allowed.contains(Version(loaded), prereleases=True):
+                continue
+        for at, version, message in _misloaded.values():
+            if (at, version) == (name, wanted):
+                raise SmugglerError(message)
+        raise _conflict_error(request.name, (PlannedChange(name, loaded, wanted),), dist)
+
+
+def _versions_of(canonical: str, dirs: list[str]) -> Iterator[str]:
+    """The versions of distribution `canonical` in `dirs`, in that order."""
+    for dist in distributions(name=canonical, path=dirs):
+        known = name_and_version(dist)
+        if known is not None and canonicalize_name(known[0]) == canonical:
+            yield known[1]
+
+
+def _misload_message(misload: Misload) -> str:
+    """What was imported instead of what was asked for, and what can be done about it."""
+    wanted = f"{misload.dist} {misload.wanted}"
+    if misload.found is None:
+        found = f"{misload.file}, which is not part of {misload.dist}"
+        advice = (
+            "Rename or move that file (or the folder it is in), or smuggle without the onion "
+            "comment to use it."
+        )
+    else:
+        found = f"{misload.dist} {misload.found} ({misload.file})"
+        advice = (
+            f"Change {misload.dist} to {misload.wanted} in the environment that runs this code, "
+            f"or smuggle {misload.dist}=={misload.found}."
+        )
+    if misload.missing:
+        return f"{wanted} has no module {misload.module}: Python found the one of {found}. {advice}"
+    return (
+        f"{misload.module} should come from {wanted}, but Python found it in {found}, and davos "
+        f"can't put {wanted} before that. {advice}"
+    )
 
 
 def smuggle(name: str, onion: str | None = None, *, top_level: bool = False) -> object:
@@ -1004,6 +1127,9 @@ def smuggle(name: str, onion: str | None = None, *, top_level: bool = False) -> 
         If installing would write where davos must not or can't (e.g. with
         Projects off, a site-packages directory that isn't writable, or a
         package in the per-user site). Nothing is installed then.
+    davos.core.exceptions.SmugglerError
+        If Python finds the module in another version, or in another file,
+        than what davos installed or found, and davos can't change that.
     """
     from davos import config
 
@@ -1028,13 +1154,26 @@ def smuggle(name: str, onion: str | None = None, *, top_level: bool = False) -> 
                 plan = _install(request)
             elif dist is not None:
                 loaded = loaded_version(dist)
-                if loaded is not None and not same_version(loaded, view[dist]):
+                if (
+                    loaded is not None and not same_version(loaded, view[dist])
+                    # (what an earlier smuggle failed for is no conflict: a
+                    # restart doesn't help, so `_check_loaded()` says what does)
+                    and (dist, view[dist]) not in {entry[:2] for entry in _misloaded.values()}
+                ):
                     raise _conflict_error(name, (PlannedChange(dist, loaded, view[dist]),), dist)
+            if not _is_bare(parsed):
+                _check_dependencies(request)
+            env_dir = str(config.project and config.project.env_dir)
+            _resolved.add((parsed.cache_key, env_dir))
         except ImportedPackageConflictError as e:
             # a restart may resolve it: say how (or ask the notebook to)
             restart.handle_conflict(e)
             raise
-    obj = _load(request, plan)
+    try:
+        obj = _load(request, plan)
+    except ImportedPackageConflictError as e:
+        restart.handle_conflict(e)
+        raise
     if not (_is_bare(parsed) and top in smuggled):
         smuggled[top] = parsed.cache_key
     return obj

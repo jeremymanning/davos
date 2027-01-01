@@ -88,6 +88,7 @@ import sys
 import tempfile
 import unicodedata
 import warnings
+from importlib.machinery import PathFinder
 from importlib.metadata import PackageNotFoundError, distributions, version
 from os.path import expandvars
 from pathlib import Path
@@ -107,6 +108,7 @@ from davos.core.installers.base import (
     InstallTarget,
     conda_python_version,
     installer_env,
+    linked_parent_paths,
     name_and_version,
     same_path
 )
@@ -673,6 +675,8 @@ class Project(metaclass=ProjectChecker):
         # `sys.path` entries added by `activate()`/`refresh_site()`,
         # removed by `deactivate()`
         self._added_paths = []
+        # finders of its editable installs, on `sys.meta_path` as long
+        self._editable_finders = []
 
     def __del__(self):
         """
@@ -1181,39 +1185,46 @@ class Project(metaclass=ProjectChecker):
     def _add_to_sys_path(self):
         """Prepend site-packages and process its `.pth` files, recording every new entry."""
         site_packages = str(self.site_packages_dir)
-        before = set(sys.path)
         sys.path.insert(0, site_packages)
+        self._added_paths = [site_packages]
         self._process_pth_files()
-        self._added_paths = [site_packages] + [
-            entry for entry in sys.path
-            if entry not in before and entry != site_packages
-        ]
         importlib.invalidate_caches()
-        self.link_namespaces()
+        self._link_namespaces()
 
-    def link_namespaces(self):
+    def _link_namespaces(self):
         """
-        Let imported namespace packages (e.g., `google`) find their parts in the Project.
+        Let namespace packages (e.g., `google`) find their parts in the Project.
 
-        `activate()` and `refresh_site()` do this. Returns whether it
-        changed anything. See `davos.core.namespaces`.
+        See `davos.core.namespaces`. The Project's own packages come
+        first, then what it installed elsewhere (editable installs); the
+        environment it was made from stays last, as on `sys.path`.
         """
-        changed = False
-        # the Project's own packages come first, as on `sys.path`; what its
-        # `.pth` files add (e.g., an editable install) is at the end there
-        for i, entry in reversed(list(enumerate(self._added_paths))):
-            changed = link_namespaces(entry, first=i == 0) or changed
-        return changed
+        parents = self._parent_entries()
+        link_namespaces(
+            [(entry, entry not in parents) for entry in reversed(self._added_paths)]
+        )
+
+    def _parent_entries(self):
+        """The directories `_davos_parent.pth` lists (of the environment the Project came from)."""
+        return {str(path) for path in linked_parent_paths(self.site_packages_dir)}
 
     def _process_pth_files(self):
         """
         `site.addsitedir()` on the site-packages directory, warning instead of raising.
+
+        Records every new `sys.path` entry. Python puts what a `.pth` file
+        adds last, where the environment running davos may have another
+        version of the same package before it. An editable install of the
+        Project (a directory, or the finder setuptools writes for one) is
+        therefore moved to right after the Project's site-packages.
 
         `site.addsitedir()` raises `UnicodeDecodeError` for a `.pth` file
         it can't decode (verified with Python 3.11 to 3.14 on macOS, where
         the locale's encoding is UTF-8 too); `import davos` (which
         activates the Project) must not raise for that.
         """
+        before = set(sys.path)
+        finders = list(sys.meta_path)
         try:
             site.addsitedir(str(self.site_packages_dir))
         except (UnicodeDecodeError, OSError) as e:
@@ -1223,6 +1234,43 @@ class Project(metaclass=ProjectChecker):
                 "packages they add may not be importable.",
                 category=UserWarning
             )
+        new = [entry for entry in sys.path if entry not in before]
+        parents = self._parent_entries()
+        own = [entry for entry in new if entry not in parents]
+        self._added_paths.extend(new)
+        if own:
+            sys.path[:] = [entry for entry in sys.path if entry not in own]
+            site_packages = self._added_paths[0]
+            start = sys.path.index(site_packages) + 1 if site_packages in sys.path else 0
+            sys.path[start:start] = own
+        self._move_editable_finders(finders)
+
+    def _move_editable_finders(self, before):
+        """
+        Put the finders of editable installs before Python's own on `sys.meta_path`.
+
+        `before` is what was there before the Project's `.pth` files were
+        processed; those files add such a finder again each time.
+        """
+        known = {id(finder) for finder in before} - {id(f) for f in self._editable_finders}
+        for finder in sys.meta_path:
+            if (
+                id(finder) not in known
+                and str(getattr(finder, '__module__', '')).startswith('__editable__')
+                and not any(finder is f for f in self._editable_finders)
+            ):
+                self._editable_finders.append(finder)
+        if self._editable_finders:
+            self._remove_editable_finders()
+            start = next(
+                (i for i, finder in enumerate(sys.meta_path) if finder is PathFinder),
+                len(sys.meta_path)
+            )
+            sys.meta_path[start:start] = self._editable_finders
+
+    def _remove_editable_finders(self):
+        ours = {id(finder) for finder in self._editable_finders}
+        sys.meta_path[:] = [finder for finder in sys.meta_path if id(finder) not in ours]
 
     def activate(self):
         """
@@ -1288,23 +1336,22 @@ class Project(metaclass=ProjectChecker):
         `.pth` files (e.g., from editable installs) take effect, records
         every new `sys.path` entry so `deactivate()` removes it,
         invalidates import caches and links namespace packages
-        (`link_namespaces()`). Does nothing unless the Project is active
+        (`_link_namespaces()`). Does nothing unless the Project is active
         and on `sys.path`.
         """
         if not self._active or not self._added_paths:
             return
-        before = set(sys.path)
         self._process_pth_files()
-        self._added_paths.extend(entry for entry in sys.path if entry not in before)
         importlib.invalidate_caches()
-        self.link_namespaces()
+        self._link_namespaces()
 
     def deactivate(self):
         """
         Undo what `activate()` and `refresh_site()` did.
 
-        Removes exactly the `sys.path` entries they added, and the
-        Project's directories from the `__path__` of namespace packages.
+        Removes exactly the `sys.path` entries and the finders of editable
+        installs they added, and the Project's directories from the
+        `__path__` of namespace packages.
         """
         added = self._added_paths
         for entry in added:
@@ -1313,6 +1360,8 @@ class Project(metaclass=ProjectChecker):
             except ValueError:
                 pass
         self._added_paths = []
+        self._remove_editable_finders()
+        self._editable_finders = []
         self._active = False
         # (the Project's own Python has its site-packages on `sys.path` anyway)
         unlink_namespaces([entry for entry in added if entry not in sys.path])

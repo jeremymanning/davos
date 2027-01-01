@@ -57,10 +57,19 @@ def wheels(tmp_path_factory) -> Path:
         for folder, version in ((installed, "1.0"), (index, "2.0")):
             _wheel(folder, f"{ns}_part", version, {f"{ns}/part/__init__.py": "from .sub import VERSION\n",
                                                    f"{ns}/part/sub.py": _module(version)})
+            _wheel(folder, f"{ns}_moved", version, {f"{ns}/cloud/moved.py": _module(version)})
+            # a module that only version 1.0 has
+            _wheel(folder, f"{ns}_less", version, {f"{ns}/less.py": _module(version), **(
+                {f"{ns}/gone.py": _module(version)} if version == "1.0" else {})})
         # single-file modules, one level down and two
         _wheel(index, f"{ns}_new", "2.0", {f"{ns}/new.py": _module("2.0")})
         _wheel(index, f"{ns}_deep", "2.0", {f"{ns}/cloud/deep.py": _module("2.0")})
         _wheel(index, f"needs_{ns}", "2.0", {f"needs_{ns}.py": f"from {ns}.cloud.dep import VERSION\n"}, f"{ns}-dep")
+        # dependencies that are also installed beside davos, at version 1.0
+        for dep in ("part", "moved"):
+            module = f"{ns}.part" if dep == "part" else f"{ns}.cloud.moved"
+            _wheel(index, f"{ns}_needs_{dep}", "2.0", {f"{ns}_needs_{dep}.py": f"from {module} import VERSION\n"},
+                   f"{ns}-{dep}==2.0")
         _wheel(index, f"{ns}_dep", "2.0", {f"{ns}/cloud/dep.py": _module("2.0")})
     # what setuptools' `namespace_packages` adds to a wheel
     _wheel(index, "nspkgutil_pth", "2.0", {
@@ -82,7 +91,24 @@ def wheels(tmp_path_factory) -> Path:
         # an ordinary package that lets others extend it
         _wheel(folder, "openpkg", version, {"openpkg/__init__.py": PKGUTIL + "class Something:\n    pass\n",
                                             "openpkg/late.py": _module(version)})
-    _wheel(index, "openpkg_plugin", "2.0", {"openpkg/plugin.py": _module("2.0")})
+        _wheel(folder, "openpkg_plugin", version, {"openpkg/plugin.py": _module(version)})
+        # version 2.0 no longer has the package's `__init__.py`: Python takes the one of 1.0 for the package
+        _wheel(folder, "dropsinit", version, {"dropsinit/part.py": _module(version), **(
+            {"dropsinit/__init__.py": "X = 1\n"} if version == "1.0" else {})})
+        _wheel(folder, "editable_probe", version, {"editable_probe/__init__.py": _module("wheel")})
+        # its own copy of `ordinary`, as setuptools has of what it needs
+        _wheel(folder, "vendors", version, {
+            "vendors/__init__.py": "import os, sys\nsys.path.insert(0, os.path.join(os.path.dirname(__file__), 'own'))\n"
+                                   "from ordinary.late import VERSION\n",
+            "vendors/own/ordinary/__init__.py": "", "vendors/own/ordinary/late.py": _module("own"),
+            "vendors/own/ordinary-0.5.dist-info/METADATA": "Metadata-Version: 2.1\nName: ordinary\nVersion: 0.5\n"})
+        _wheel(folder, "aliased", version, {"aliased/__init__.py": "import sys, json as sub\nsys.modules['aliased.sub'] = sub\n",
+                                            "aliased/sub.py": _module(version)})
+    _wheel(installed, "only_beside", "1.0", {"only_beside.py": _module("1.0")})
+    _wheel(index, "needs_dropsinit", "2.0", {"needs_dropsinit.py": "from dropsinit.part import VERSION\n"}, "dropsinit==2.0")
+    _wheel(index, "meta_ordinary", "2.0", {}, "ordinary==2.0")
+    for name, requires in (("needs_ordinary", "meta-ordinary"), ("likes_ordinary", "ordinary>=1")):
+        _wheel(index, name, "2.0", {f"{name}.py": "from ordinary.late import VERSION\n"}, requires)
     _wheel(index, "sloppy", "2.0", {"sloppy.py": "", "localpkg/helper.py": _module("2.0")})
     return root
 
@@ -159,8 +185,7 @@ out['same'] = [{ns}.__path__ is objects[0], {ns}.cloud.__path__ is objects[1]]
     # a rerun (restart): everything is installed already, and the namespace is imported first again
     assert ns_run(f"import {ns}.core, {ns}.cloud.first\nimport davos\ndavos.project = 'one'\n{smuggles}") == found
     # ... or only by what is smuggled
-    if ns != "nsplain":
-        assert ns_run(f"import davos\ndavos.project = 'one'\n{smuggles}") == found
+    assert ns_run(f"import davos\ndavos.project = 'one'\n{smuggles}") == found
 
 
 def test_projects_off(ns_python, ns_run, wheels):
@@ -202,6 +227,165 @@ def test_undeclared_namespace_imported_after_the_project(ns_run):
     res = ns_run("import davos\nout['new'] = smuggle('nsplain.new', 'nsplain-new')\n"
                  "out['deep'] = smuggle('nsplain.cloud.deep', 'nsplain-deep')")
     assert res == {"new": ["2.0", True], "deep": ["2.0", True]}
+
+
+@pytest.mark.parametrize("ns", NAMESPACES)
+def test_part_beside_davos_when_nothing_is_imported(ns_run, ns):
+    """R22-I1: the Project's version is loaded, whatever imports it, and nothing is imported ahead of time."""
+    first = f"""
+import davos
+out['part'] = smuggle('{ns}.part', '{ns}-part')
+out['moved'] = smuggle('{ns}.cloud.moved', '{ns}-moved')
+out['again'] = smuggle('{ns}.part', '{ns}-part')
+"""
+    assert ns_run(first) == {"part": ["2.0", True], "moved": ["2.0", True], "again": ["2.0", True]}
+    assert ns_run(first) == {"part": ["2.0", True], "moved": ["2.0", True], "again": ["2.0", True]}
+    # a dependency
+    for dep in ("part", "moved"):
+        needs = f"import davos\ndavos.project = 'deps'\nout['needs'] = smuggle('{ns}_needs_{dep}', '{ns}-needs-{dep}')"
+        assert ns_run(needs) == ns_run(needs) == {"needs": ["2.0", True]}
+    # a plain import, after the package was smuggled and without that
+    plain = f"""
+import {ns}.part, {ns}.cloud.moved, {ns}.core
+out['plain'] = [{ns}.part.VERSION, {ns}.cloud.moved.VERSION, {ns}.core.VERSION]
+"""
+    res = ns_run(f"import davos\nout['ahead'] = '{ns}' in sys.modules\ndavos.smuggle('{ns}', 'pip: {ns}-core==1.0')\n{plain}")
+    assert res == {"ahead": False, "plain": ["2.0", "2.0", "1.0"]}
+    assert ns_run(f"import davos\n{plain}") == {"plain": ["2.0", "2.0", "1.0"]}
+    # with the Project off again, or another one, the versions beside davos are found
+    assert ns_run(f"import davos\nfinders = len(sys.meta_path)\ndavos.project = None\n{plain}\n"
+                  "out['finders'] = finders - len(sys.meta_path)") == {"plain": ["1.0"] * 3, "finders": 1}
+
+
+def test_repeated_smuggle_after_switching_projects(ns_run):
+    res = ns_run("""
+import davos
+for project in ('one', 'two', 'one'):
+    davos.project = project
+    out[project] = [*out.get(project, []), smuggle('nsplain.part', 'nsplain-part')[0]]
+""")
+    assert res == {"one": ["2.0", "2.0"], "two": ["2.0"]}
+
+
+@pytest.mark.parametrize("first", ["", "import openpkg\n"])
+def test_plugin_that_is_also_beside_davos(ns_run, first):
+    """R22-I1: in a package with code of its own, which its `__init__` lets others extend."""
+    code = f"{first}import davos\nout['plugin'] = smuggle('openpkg.plugin', 'openpkg-plugin')\n" \
+           "import openpkg.late\nout['late'] = openpkg.late.VERSION"
+    assert ns_run(code) == ns_run(code) == {"plugin": ["2.0", True], "late": "1.0"}
+
+
+def test_version_that_python_cannot_load_is_an_error(ns_run):
+    """R22-I1: never another version without a word. The same error again when it is repeated, and in the next process."""
+    code = """
+import davos
+out['first'] = smuggle('dropsinit.part', 'dropsinit')
+out['again'] = smuggle('dropsinit.part', 'dropsinit')
+out['dependency'] = smuggle('needs_dropsinit', 'needs-dropsinit')
+out['dependency again'] = smuggle('needs_dropsinit', 'needs-dropsinit')
+"""
+    for res in (ns_run(code), ns_run(code)):
+        for kind, message in res.values():
+            assert kind == "SmugglerError", message
+            assert "dropsinit 2.0" in message and "dropsinit 1.0" in message and "already imported" not in message
+            assert "Restart" not in message  # (it would not help)
+
+
+@pytest.mark.parametrize("ns", NAMESPACES)
+def test_module_that_only_the_other_version_has_is_an_error(ns_run, ns):
+    res = ns_run(f"""
+import davos
+out['less'] = smuggle('{ns}.less', '{ns}-less')
+out['gone'] = smuggle('{ns}.gone', '{ns}-less')
+out['less again'] = smuggle('{ns}.less', '{ns}-less')
+""")
+    assert res["less"] == res["less again"] == ["2.0", True]
+    kind, message = res["gone"]
+    assert kind == "SmugglerError" and f"{ns}-less 2.0" in message and f"{ns}-less 1.0" in message, message
+
+
+def test_other_version_imported_before_a_satisfied_smuggle(ns_run):
+    """What the onion's distribution only depends on is compared too, if it is what is smuggled."""
+    assert ns_run("import davos\nout['x'] = smuggle('ordinary', 'meta-ordinary')") == {"x": [None, True]}
+    kind, message = ns_run("import ordinary\nimport davos\nout['x'] = smuggle('ordinary', 'meta-ordinary')")["x"]
+    assert kind == "ImportedPackageConflictError" and "ordinary 1.0 is already imported" in message
+
+
+def test_dependency_imported_before_at_another_version(ns_run):
+    """In a new process the installer has nothing to do, so no plan shows the conflict the first run would have had."""
+    code = """
+import davos
+out['needs'] = smuggle('needs_ordinary', 'needs-ordinary')
+out['likes'] = smuggle('likes_ordinary', 'likes-ordinary')
+"""
+    assert ns_run(code) == {"needs": ["2.0", True], "likes": ["2.0", True]}
+    res = ns_run("import ordinary\n" + code)
+    assert res["needs"][0] == "ImportedPackageConflictError" and "ordinary 1.0 is already imported" in res["needs"][1]
+    assert res["likes"] == ["1.0", True]  # (1.0 meets its requirement, as if pip had been asked)
+
+
+def test_local_file_in_the_way_is_an_error(ns_run, tmp_path):
+    """The notebook's own package has a module of the same name."""
+    (tmp_path / "localpkg").mkdir()
+    (tmp_path / "localpkg" / "__init__.py").write_text("")
+    (tmp_path / "localpkg" / "helper.py").write_text("VERSION = 'local'\n")
+    kind, message = ns_run("import davos\nout['x'] = smuggle('localpkg.helper', 'sloppy')")["x"]
+    assert kind == "SmugglerError" and str(tmp_path / "localpkg" / "helper.py") in message
+
+
+def test_no_false_error(ns_run, wheels):
+    """Satisfied beside davos; no list of files; a module that stands for another one; a package's own copy of another."""
+    res = ns_run("""
+import davos
+out['beside'] = smuggle('only_beside', 'only-beside', '1.0')
+out['aliased'] = davos.smuggle('aliased.sub', 'pip: aliased==1.0').__name__
+out['part'] = smuggle('nsplain.part', 'nsplain-part', '1.0')
+import importlib.metadata
+record = importlib.metadata.distribution('only-beside')._path / 'RECORD'
+text = record.read_text()
+record.unlink()
+try:
+    out['no list'] = smuggle('only_beside', 'only-beside', '1.0')
+finally:
+    record.write_text(text)
+davos.project.ensure_env()
+from davos.core import engine
+engine._install(engine.SmuggleRequest('ordinary', engine._parse('ordinary', 'pip: ordinary==2.0 --no-index --find-links='
+                                                                + INDEX), False))
+out['own copy'] = smuggle('vendors', 'vendors', '1.0')
+""".replace("INDEX", repr(str(wheels / "index"))))
+    assert res == {"own copy": ["own", False], "beside": ["1.0", False], "aliased": "json", "part": ["1.0", False], "no list": ["1.0", False]}
+
+
+@pytest.mark.parametrize("version", ["1.0", "2.0"])
+@pytest.mark.parametrize("layout", ["flat", "src"])
+def test_editable_install_wins_over_the_version_beside_davos(ns_run, tmp_path, layout, version):
+    """setuptools adds the one layout through a finder on `sys.meta_path`, the other through a `.pth` file's path."""
+    project = tmp_path / "checkout"
+    package = project / ("src" if layout == "src" else "") / "editable_probe"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("VERSION = 'checkout'\n")
+    (project / "pyproject.toml").write_text(
+        f'[project]\nname = "editable-probe"\nversion = "{version}"\n[build-system]\nrequires = ["setuptools>=77"]\n'
+        'build-backend = "setuptools.build_meta"\n')
+    smuggle = f"out['x'] = davos.smuggle('editable_probe', 'pip: -e {project}').VERSION\n"
+    fresh = "sys.modules.pop('editable_probe')\nimport editable_probe\n"
+    code = f"""
+import davos
+before = list(sys.meta_path), list(sys.path)
+{smuggle}
+davos.project = 'other'
+out['left'] = [f for f in sys.meta_path if f not in before[0] and '__editable__' in getattr(f, '__module__', '')]
+{fresh}out['other'] = editable_probe.VERSION
+davos.project = first
+{fresh}out['back'] = editable_probe.VERSION
+davos.project = 'other'
+# (repeated: what is loaded already stays)
+{smuggle.replace("'x'", "'repeated'")}
+""".replace("before = ", "first = davos.project\nbefore = ")
+    assert ns_run(code) == {"x": "checkout", "left": [], "other": "wheel", "back": "checkout", "repeated": "checkout"}
+    assert ns_run(f"import davos, editable_probe\nout['plain'] = editable_probe.VERSION\n{smuggle}") == {
+        "plain": "checkout", "x": "checkout"}
 
 
 @pytest.mark.parametrize("ns", NAMESPACES)
