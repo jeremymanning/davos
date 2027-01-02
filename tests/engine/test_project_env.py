@@ -174,7 +174,8 @@ def test_conda_kind_project(davos_wheel, conda_exe, conda_target, run_script):
 def test_conda_project_without_docstrings(flavor, davos_wheel, conda_target, run_script, request):  # R30-F7
     """`PYTHONOPTIMIZE=2` reaches conda (itself in Python) and mamba too: a conda Project is made, and installed into."""
     exe = request.getfixturevalue(f"{flavor}_exe")
-    py = conda_target("conda").python
+    # (other tests install tabulate into the shared "main" environment: davos would use that one)
+    py = conda_target("conda", "optimized").python
     _pip_install(davos_wheel, py)
     r = run_script(
         "import davos, sys\ndavos.suppress_stdout = True\n"
