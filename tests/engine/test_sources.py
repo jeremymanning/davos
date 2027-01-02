@@ -713,8 +713,12 @@ def _processes(port: int) -> list[str]:
 
 
 def _wait_for_processes(port: int, *, there: bool) -> list[str]:
+    """Waits until git's helper process is there (git starts it a moment later), or until nothing is left."""
     deadline = time.monotonic() + 10
-    while bool(found := _processes(port)) != there and time.monotonic() < deadline:
+    while time.monotonic() < deadline:
+        found = _processes(port)
+        if any("remote-http" in line for line in found) if there else not found:
+            break
         time.sleep(0.1)
     return found
 
@@ -728,7 +732,7 @@ def test_no_git_process_is_left_when_a_repository_does_not_answer(silent_server)
     thread = threading.Thread(target=lambda: found.append(_remote_commit(request, timeout=4)))
     started = time.monotonic()
     thread.start()
-    assert len(_wait_for_processes(silent_server, there=True)) >= 1
+    assert any("remote-http" in line for line in _wait_for_processes(silent_server, there=True))
     thread.join(30)
     assert found[1:] == [None] and 4 <= time.monotonic() - started < 15
     assert _wait_for_processes(silent_server, there=False) == []
@@ -740,7 +744,7 @@ def test_no_git_process_is_left_after_an_interrupt(silent_server):
     code = ("from davos.core.installers.sources import _remote_commit, parse_direct\n"
             f"_remote_commit(parse_direct('git+http://127.0.0.1:{silent_server}/r.git@main'))")
     with subprocess.Popen([sys.executable, "-c", code], stderr=subprocess.PIPE, text=True) as proc:
-        assert len([p for p in _wait_for_processes(silent_server, there=True)]) >= 1
+        assert any("remote-http" in line for line in _wait_for_processes(silent_server, there=True))
         proc.send_signal(signal.SIGINT)
         stderr = proc.communicate(timeout=30)[1]
     assert "KeyboardInterrupt" in stderr
