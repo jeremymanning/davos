@@ -49,6 +49,7 @@ __all__ = [
     "OtherCheckout",
     "find_misload",
     "find_other_checkout",
+    "is_gone",
     "required_dists",
     "requirements_met",
 ]
@@ -214,6 +215,14 @@ def _ancestors(name: str) -> list[str]:
     """`name` and the packages it is in, the outermost first."""
     parts = name.split(".")
     return [".".join(parts[:end]) for end in range(1, len(parts) + 1)]
+
+
+def is_gone(module: ModuleType, folder: str | os.PathLike[str]) -> bool:
+    """Whether `module` was imported from a file in `folder` that doesn't exist any more."""
+    file = module_attribute(module, "__file__")
+    if not isinstance(file, str) or os.path.exists(file):
+        return False
+    return os.path.realpath(file).startswith(os.path.join(os.path.realpath(folder), ""))
 
 
 def find_misload(  # pylint: disable=too-many-arguments

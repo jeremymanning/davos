@@ -87,6 +87,7 @@ from davos.core.loadcheck import (
     OtherCheckout,
     find_misload,
     find_other_checkout,
+    is_gone,
     required_dists,
     requirements_met,
 )
@@ -1313,6 +1314,26 @@ def _check_loaded(
     raise SmugglerError(message)
 
 
+def _check_not_gone(name: str) -> None:
+    """
+    Raise an error if `name` is (in) a module imported from a Project's files that are gone.
+
+    The module in memory can't load the rest of its package, and it can't
+    be imported anew in this process.
+    """
+    from davos.core.project import DAVOS_PROJECT_DIR
+
+    parts = name.split(".")
+    for end in range(1, len(parts) + 1):
+        module = sys.modules.get(".".join(parts[:end]))
+        if module is not None and is_gone(module, DAVOS_PROJECT_DIR):
+            raise SmugglerError(
+                f"{'.'.join(parts[:end])} was imported from {module.__file__}, which no longer "
+                "exists (e.g., because its Project was removed or renamed). Restart the "
+                f"interpreter, then smuggle {name} again."
+            )
+
+
 def _check_dependencies(request: SmuggleRequest) -> None:
     """
     Raise an error if a dependency is imported at a version that won't do.
@@ -1494,6 +1515,8 @@ def smuggle(name: str, onion: str | None = None, *, top_level: bool = False) -> 
     davos.core.exceptions.SmugglerError
         If Python finds the module in another version, or in another file,
         than what davos installed or found, and davos can't change that.
+        Or if the module was imported from a Project's files that don't
+        exist any more (e.g. because the Project was removed or renamed).
     """
     from davos import config
 
@@ -1504,6 +1527,7 @@ def smuggle(name: str, onion: str | None = None, *, top_level: bool = False) -> 
         return get_loader().load(SmuggleRequest(name, Onion.bare(top), top_level), None)
     parsed = _parse(name, onion)
     request = SmuggleRequest(name, parsed, top_level)
+    _check_not_gone(name)
     smuggled = config.smuggled
     plan = None
     if not (smuggled.get(top) == parsed.cache_key and top in sys.modules):

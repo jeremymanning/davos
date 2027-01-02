@@ -113,6 +113,7 @@ from davos.core.installers.base import (
     name_and_version,
     same_path
 )
+from davos.core.loadcheck import is_gone
 from davos.core.namespaces import link_namespaces, unlink_namespaces
 from davos.core.notebook_path import get_notebook_path, non_notebook_session
 from davos.core.process import run_command
@@ -515,6 +516,22 @@ def _remove_dir_if_empty(dirpath):
     # (e.g. another process is creating the environment)
     with contextlib.suppress(OSError):
         _delete_project_dir(dirpath, only_unused=True)
+
+
+def _warn_imported(name, project_dir, done):
+    """Warn if modules were imported from Project `name`'s files, which were `done` ("moved")."""
+    # (a copy of the items: another thread may be importing)
+    imported = {
+        module_name.partition('.')[0] for module_name, module in list(sys.modules.items())
+        if is_gone(module, project_dir)
+    }
+    if imported:
+        warn_safely(
+            f"The files of Project {name!r} were {done}, and what was imported from them may "
+            f"stop working: {', '.join(sorted(imported))}. Restart the interpreter before "
+            "using it again.",
+            stacklevel=3  # the caller of `remove()` or `rename()`
+        )
 
 
 def _holds_running_python(directory):
@@ -1451,10 +1468,12 @@ class Project(metaclass=ProjectChecker):
         (i.e., is the Project assigned to `davos.project`), the empty
         project directory is left in place rather than deleted
         immediately so that subsequent `smuggle` statements can still
-        install packages into it (in a new environment), if desired. If
-        the project directory is still empty when the interpreter session
-        ends (or `davos.project` is set to a new value), it is then
-        removed.
+        install packages into it (in a new environment), if desired.
+        Packages already imported from the removed environment are the
+        exception: a warning names them, and smuggling them again raises
+        an error until the interpreter is restarted. If the project
+        directory is still empty when the interpreter session ends (or
+        `davos.project` is set to a new value), it is then removed.
 
         Parameters
         ----------
@@ -1506,6 +1525,10 @@ class Project(metaclass=ProjectChecker):
         self._active = was_active
         if self == config.project:
             self._claim_dir()
+            # look everything up again: a namespace package (which has no
+            # file) is still imported, without the parts that were here
+            config.smuggled.clear()
+        _warn_imported(self.name, self.project_dir, 'deleted')
 
     def _raise_lock_error(self, error, action):
         """
@@ -1588,8 +1611,11 @@ class Project(metaclass=ProjectChecker):
         the Project was in a directory made by an earlier davos
         version), and the name in its metadata is updated. Scripts
         inside it (console-script entry points) keep the old path in
-        their shebang lines, so they may stop working; imports from the
-        environment are unaffected.
+        their shebang lines, so they may stop working. Packages can be
+        imported from the environment in its new place, but those
+        already imported from the old one may stop working: a warning
+        names them, and smuggling them again raises an error until the
+        interpreter is restarted.
 
         A Project can't be renamed by davos running in the Project's own
         Python, or while another process is creating its environment
@@ -1630,6 +1656,7 @@ class Project(metaclass=ProjectChecker):
         if moving and not respelling:
             self._make_way(new_project_name, new_project_dir)
         was_active = self._active
+        old_name, old_dir = self.name, self.project_dir
         # the old paths stop existing once the directory is moved
         self.deactivate()
         try:
@@ -1670,7 +1697,7 @@ class Project(metaclass=ProjectChecker):
         self._claim_dir()
         if was_active:
             self.activate()
-
+        _warn_imported(old_name, old_dir, 'moved')
 
     def _make_way(self, new_name, new_dir):
         """

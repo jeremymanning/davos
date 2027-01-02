@@ -1,5 +1,7 @@
+import os
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from importlib.metadata import Distribution
+from types import ModuleType
 from typing import NamedTuple
 
 from packaging.specifiers import SpecifierSet
@@ -9,6 +11,7 @@ __all__ = [
     'OtherCheckout',
     'find_misload',
     'find_other_checkout',
+    'is_gone',
     'required_dists',
     'requirements_met',
 ]
@@ -51,6 +54,7 @@ class _Imported(NamedTuple):
 
 def _imported(name: str, real: dict[str, str]) -> _Imported | None: ...
 def _ancestors(name: str) -> list[str]: ...
+def is_gone(module: ModuleType, folder: str | os.PathLike[str]) -> bool: ...
 def find_misload(name: str, dist: str, specifier: SpecifierSet | None, *,
                  visible: Sequence[str], own: Sequence[str], planned: Collection[str] | None,
                  new: Collection[str]) -> Misload | None: ...

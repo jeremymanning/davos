@@ -155,7 +155,8 @@ class DavosConfig(metaclass=SingletonConfig):
                 arguments supplied via the corresponding Onion comment.
                 The cache is implemented as such so that altering any
                 arguments passed to the installer will prompt a
-                re-installation.
+                re-installation. It is emptied when the Project in use is
+                removed.
     """
 
     # the fields' accessors are documented in the class docstring
