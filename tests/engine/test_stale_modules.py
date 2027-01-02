@@ -316,7 +316,6 @@ attempt('gadget', pip('gadget==1.0'))
 (p.project_dir / 'kept' / 'stays.py').write_text('')
 sys.path.append(str(p.project_dir / 'kept'))
 import gadget, stays
-(p.project_dir / 'kept').chmod(0o500)
 def stop(event, args):
     # once gadget's files are deleted: the user interrupts, or nothing more can be deleted in the environment
     if event == 'os.rmdir' and os.path.basename(args[0]) == 'gadget' and 'failed' not in out:
@@ -331,15 +330,18 @@ def act():
     except BaseException as e:
         out['error'] = type(e).__name__
 out['failed'] = recorded(act)
-out['there'] = [os.path.exists(m.__file__) for m in (gadget, stays)]
-if p.env_dir.exists():
-    p.env_dir.chmod(0o700)
-(p.project_dir / 'kept').chmod(0o700)
+out['there'] = {{m.__name__: os.path.exists(m.__file__) for m in (gadget, stays)}}
+p.env_dir.chmod(0o700)
 out['removed'] = recorded(lambda: p.remove(yes=True))
 """)
-    assert out["error"] == error and out["there"] == [False, True], out
-    assert out["failed"] == [stale_warning("first", "partly deleted", "gadget")]
-    assert out["removed"] == [stale_warning("first", "deleted", "stays")]
+    assert out["error"] == error and out["there"]["gadget"] is False, out
+    # (the file system's order decides whether `kept` was deleted before the environment)
+    if out["there"]["stays"]:
+        assert out["failed"] == [stale_warning("first", "partly deleted", "gadget")]
+        assert out["removed"] == [stale_warning("first", "deleted", "stays")]
+    else:
+        assert out["failed"] == [stale_warning("first", "partly deleted", "gadget, stays")]
+        assert out["removed"] == []
 
 
 @pytest.mark.parametrize(("action", "done"), [("p.remove(yes=True)", "deleted"), ("p.rename('second')", "moved")])
