@@ -49,6 +49,17 @@ def _env_allows_outside_project():
     return env_allows_outside_project()
 
 
+def _reactivate(project, path):
+    """Activate `project` (if any) again, without warnings or errors; `path` was `sys.path` then."""
+    if project is not None:
+        with warnings.catch_warnings(), contextlib.suppress(Exception):
+            warnings.simplefilter('ignore')
+            project.activate()
+    # (the same entries, where they were)
+    if sorted(sys.path, key=str) == sorted(path, key=str):
+        sys.path[:] = path
+
+
 class SingletonConfig(type):
     """Metaclass that enforces singleton behavior for `DavosConfig`"""
 
@@ -437,6 +448,7 @@ class DavosConfig(metaclass=SingletonConfig):
         if proj is old_proj:
             # already the active Project (or still none): nothing changes
             return
+        path = list(sys.path)
         if old_proj is not None:
             old_proj.deactivate()
         try:
@@ -447,10 +459,7 @@ class DavosConfig(metaclass=SingletonConfig):
             # without letting the restore raise (or warn) a second time
             if proj is not None:
                 proj.deactivate()
-            if old_proj is not None:
-                with warnings.catch_warnings(), contextlib.suppress(Exception):
-                    warnings.simplefilter('ignore')
-                    old_proj.activate()
+            _reactivate(old_proj, path)
             raise
         self._project = proj
         if proj is None:
@@ -500,6 +509,53 @@ class DavosConfig(metaclass=SingletonConfig):
             raise DavosConfigError('suppress_stdout',
                                    "field may be 'True' or 'False'")
         self._suppress_stdout = value
+
+    def _state_restorer(self):
+        """
+        Remember every writable field, and what its setter has changed elsewhere.
+
+        Returns
+        -------
+        callable
+            Takes no arguments and puts all of it back: the fields, the
+            Project on `sys.path`, the parser, and the name `smuggle`. It
+            asks nothing, warns of nothing and raises no `Exception`.
+        """
+        # (not through the setters: they depend on each other, can ask and
+        # warn, and mark `pip_executable` as assigned)
+        fields = {
+            name: getattr(self, name) for name in (
+                '_active', '_allow_outside_project', '_auto_rerun', '_bubbles',
+                '_confirm_install', '_noninteractive', '_outside_project_consent',
+                '_pip_executable', '_pip_executable_explicit', '_restart_timeout',
+                '_suppress_stdout'
+            )
+        }
+        project = self._project
+        path = list(sys.path)
+        shell = self._ipython_shell
+        if shell is not None:
+            transformers = list(shell.input_transformers_post)
+            had_smuggle = 'smuggle' in shell.user_ns
+            smuggle = shell.user_ns.get('smuggle')
+
+        def restore():
+            for name, value in fields.items():
+                setattr(self, name, value)
+            if shell is not None:
+                shell.input_transformers_post[:] = transformers
+                if had_smuggle:
+                    shell.user_ns['smuggle'] = smuggle
+                else:
+                    shell.user_ns.pop('smuggle', None)
+            if self._project is not project:
+                if self._project is not None:
+                    with contextlib.suppress(Exception):
+                        self._project.deactivate()
+                self._project = project
+                _reactivate(project, path)
+
+        return restore
 
     def _find_default_pip_executable(self) -> str | None:
         """

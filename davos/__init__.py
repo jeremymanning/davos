@@ -182,12 +182,9 @@ def configure(
         descriptions of each field.
     """
     kwargs = locals()
-    old_values = {}
     # deal with incompatible arguments separately and upfront so that
-    # (A) the function fails early rather than having to undo multiple
-    # assignments, and (B) the order in which assignments are undone in
-    # the event that a *different* assignment fails doesn't cause an
-    # incompatibility error.
+    # the function fails early rather than having to undo multiple
+    # assignments.
     # Need to explicitly check if value is True since Ellipsis evaluates
     # to True.
     if kwargs['confirm_install'] is True:
@@ -234,20 +231,21 @@ def configure(
         # ensure this happens.
         kwargs['noninteractive'] = kwargs.pop('noninteractive')
 
-    for name, new_value in kwargs.items():
-        if new_value is not Ellipsis:
-            old_value = getattr(config, name)
-            try:
+    # the Project is set last: an invalid value for another field is then
+    # found before davos switches Projects (or asks for permission to
+    # install outside of one)
+    kwargs['project'] = kwargs.pop('project')
+
+    restore = config._state_restorer()    # pylint: disable=protected-access
+    try:
+        for name, new_value in kwargs.items():
+            if new_value is not Ellipsis:
                 setattr(config, name, new_value)
-            except Exception:
-                # if one assignment fails, no config fields are updated
-                for _name, old_value in old_values.items():
-                    # bypass checks when resetting fields to save time
-                    # and avoid order-dependent issues, since we know
-                    # the old values were valid
-                    setattr(config, f"_{_name}", old_value)
-                raise
-            old_values[name] = old_value
+    except BaseException:
+        # if one assignment fails (or is interrupted), no config fields
+        # are updated
+        restore()
+        raise
 
 
 def require_pip(version_spec, warn=False, extra_msg=None, prereleases=None):

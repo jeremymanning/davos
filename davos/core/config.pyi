@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from pathlib import Path
 from pprint import PrettyPrinter
 from typing import ClassVar, Generic, Literal, NoReturn, Protocol, Type, TypeVar
@@ -20,6 +21,8 @@ class _IpyShowSyntaxErrorPre7(Protocol):
 
 class _IpyShowSyntaxErrorPost7(Protocol):
     def __call__(self, filename: str | None = ..., running_compile_code: bool = ...) -> None: ...
+
+def _reactivate(project: AbstractProject | ConcreteProject | None, path: list[str]) -> None: ...
 
 class SingletonConfig(type, Generic[_DC]):
     __instance: ClassVar[_DC | None]
@@ -45,6 +48,7 @@ class DavosConfig(metaclass=SingletonConfig):
     _smuggled: dict[str, str]
     _stdlib_modules: frozenset[str]
     _suppress_stdout: bool
+    def _state_restorer(self) -> Callable[[], None]: ...
     def __init__(self) -> None: ...
     def __repr__(self) -> str: ...
     @property
