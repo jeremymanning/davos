@@ -54,6 +54,9 @@ __all__ = [
 #     the install exit 0 without installing anything. They are dropped, as
 #     are the dry-run variables of the other tool and `*_JSON` (which turns
 #     the human-readable output into JSON).
+#   * `MAMBA_RELOCATE_PREFIX` writes another prefix into the installed files
+#     (as conda's `target_prefix_override`, see `CONDA_SET_ENV`); in a
+#     .condarc it has no effect (mamba 2.9.0, 2027-01-02).
 # `MAMBA_ROOT_PREFIX`, `CONDA_ENVS_DIRS`, `*_PKGS_DIRS` and `CONDARC` are kept:
 # they only choose the package cache, name lookup and defaults (never the
 # `--prefix` target), and a mamba without a root prefix falls back to
@@ -69,6 +72,7 @@ CONDA_DROP_ENV: Final[tuple[str, ...]] = (
     "CONDA_DEFAULT_ENV",
     "CONDA_TARGET_PREFIX",
     "MAMBA_TARGET_PREFIX",
+    "MAMBA_RELOCATE_PREFIX",
 )
 
 # Environment variables set for every conda/mamba subprocess. By default

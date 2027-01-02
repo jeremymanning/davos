@@ -265,6 +265,7 @@ def test_conda_settings_reach_nothing_outside_the_target(
     monkeypatch.setenv("CONDARC", str(rc))
     monkeypatch.setenv("CONDA_PKGS_DIRS", str(tmp_path / "pkgs"))
     monkeypatch.setenv("CONDA_TARGET_PREFIX_OVERRIDE", str(decoy.prefix))
+    monkeypatch.setenv("MAMBA_RELOCATE_PREFIX", str(decoy.prefix))
     for var in ("CONDA_SHORTCUTS", "MAMBA_SHORTCUTS"):
         monkeypatch.setenv(var, "true")
     inst = get_installer(flavor)
