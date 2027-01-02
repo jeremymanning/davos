@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from .helpers import Kernel
+from .helpers import Kernel, run_in_kernel
 from .test_namespaces import _wheel
 from .test_restart import LOOP_NOTE, NO_WAIT, WAITING, last_json, markers
 from .test_sources import _project
@@ -114,6 +114,105 @@ out['in_project'] = out['other'][1].startswith(str(davos.project.env_dir)) and o
         assert out["other"][0] == "ProjectEnvironmentError" and "incomplete" in out["other"][1], out
     else:
         assert out["other"][0] == "ok" and out["in_project"], out
+
+
+# what another object for the Project in use does to it, and what the warning says
+OTHER_OBJECT = {"remove": ("remove(yes=True)", "deleted"), "rename": ("rename('second')", "moved")}
+
+
+@pytest.mark.parametrize("in_use", ["in use", "deactivated by hand"])
+@pytest.mark.parametrize("action", OTHER_OBJECT)
+def test_the_project_in_use_changed_through_another_object(run, tmp_path, action, in_use):  # R30-F3
+    """`davos.project` is as if its own method had been called: its packages, child processes, warnings, smuggles."""
+    code, done = OTHER_OBJECT[action]
+    script = f"""
+import importlib.util, subprocess
+def see():
+    child = 'import importlib.util as u; spec = u.find_spec("gadget"); print(spec and spec.origin)'
+    spec = importlib.util.find_spec('other')
+    return dict(
+        name=davos.project.name, env=davos.project.env_exists(), active=davos.project._active,
+        on_path=[entry for entry in sys.path if os.environ['DAVOS_HOME'] in entry],
+        plain=spec and spec.origin, gone=[entry for entry in sys.path if 'projects' in entry and not os.path.exists(entry)],
+        child=subprocess.run([sys.executable, '-c', child], capture_output=True, text=True).stdout.strip(),
+        variable=os.environ.get('DAVOS_CHILD_PROJECT', '').split(chr(10))[2:], smuggled=dict(davos.config.smuggled))
+davos.project = 'first'
+out['setup'] = [attempt('gadget', pip('gadget==1.0'))[0], davos.project.target and attempt('other', pip('other'))[0]]
+del sys.modules['other']
+if {in_use == "deactivated by hand"}:
+    davos.project.deactivate()
+p = THROUGH
+out['same object'] = p is davos.project
+out['warnings'] = recorded(lambda: p.{code})
+out['in use'] = see()
+out['again'] = attempt('gadget', pip('gadget==1.0'))
+# the next install and the packages that are there are the Project's own
+davos.project.activate()
+out['other'] = attempt('other', pip('other'))
+out['after'] = see()
+"""
+    own, other = (run(script.replace("THROUGH", through), env={"DAVOS_HOME": str(tmp_path / "home" / str(i))})
+                  for i, through in enumerate(("davos.project", "davos.get_project('first')")))
+    assert own.pop("same object") is True and other.pop("same object") is False
+    assert own["setup"] == ["ok", "ok"] and own["warnings"] == [stale_warning("first", done, "gadget")]
+    assert own["again"][0] == "SmugglerError" and own["other"][0] == "ok"
+    for seen in (own["in use"], own["after"]):
+        assert seen["name"] == ("second" if action == "rename" else "first") and seen["gone"] == []
+    assert own["in use"]["active"] is (in_use == "in use")
+    renamed_in_use = action == "rename" and in_use == "in use"
+    assert bool(own["in use"]["on_path"]) is bool(own["in use"]["plain"]) is bool(own["in use"]["variable"]) is renamed_in_use
+    assert ("gadget.py" in own["in use"]["child"] or "gadget/__init__.py" in own["in use"]["child"]) is renamed_in_use
+    # (the two ran with homes of their own)
+    assert json.loads(json.dumps(other).replace("/home/1/", "/home/0/")) == own
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="needs permissions that bind")
+@pytest.mark.parametrize("action", OTHER_OBJECT)
+def test_failing_through_another_object_keeps_the_project_in_use(run, action):  # R30-F3
+    """Nothing was deleted or moved: a plain `import` from the Project still works."""
+    out = run(f"""
+davos.project = 'first'
+out['setup'] = attempt('gadget', pip('gadget==1.0'))[0]
+del sys.modules['gadget']
+in_use, before = davos.project, list(sys.path)
+projects = in_use.project_dir.parent
+# (neither listed, so not deleted, nor can the folder's entry be changed)
+in_use.project_dir.chmod(0o300)
+projects.chmod(0o500)
+try:
+    davos.get_project('first').{OTHER_OBJECT[action][0]}
+    out['error'] = None
+except OSError as e:
+    out['error'] = type(e).__name__
+finally:
+    projects.chmod(0o755)
+    in_use.project_dir.chmod(0o755)
+import gadget
+out['found'] = [davos.project is in_use, in_use.name, in_use._active, sys.path == before, gadget.VERSION]
+""")
+    assert out == {"setup": "ok", "error": "PermissionError", "found": [True, "first", True, True, "1.0"]}
+
+
+def test_a_moved_notebooks_project_is_used_right_after_the_rename(nb_env, tmp_path, index):  # R30-F3
+    """The notebook is opened at its new path, and its Project linked to that: a plain `import` finds the packages."""
+    onion = f"--no-index --find-links={index}"
+    old, new = Path(nb_env["JPY_SESSION_NAME"]), tmp_path / "moved.ipynb"
+    run_in_kernel(["import davos\ndavos.suppress_stdout = True",
+                   f"smuggle gadget  # pip: gadget==2.0 {onion}\nsmuggle other  # pip: other {onion}"], nb_env)
+    old.rename(new)
+    out = run_in_kernel(["import davos, json, subprocess, sys, warnings", f"""
+in_use = davos.project
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter('always')
+    davos.get_project({str(old)!r}).rename({str(new)!r})
+import gadget
+child = subprocess.run([sys.executable, '-c', 'import other; print(other.__file__)'], capture_output=True, text=True)
+env = str(davos.project.env_dir)
+print(json.dumps([davos.project is in_use, davos.project.name, gadget.VERSION, gadget.__file__.startswith(env),
+                  child.stdout.startswith(env), [str(w.message) for w in caught],
+                  [p.name for p in davos.all_projects]]))
+"""], nb_env | {"JPY_SESSION_NAME": str(new)})
+    assert json.loads(out.splitlines()[-1]) == [True, str(new), "2.0", True, True, [], [str(new)]]
 
 
 @pytest.mark.parametrize("action", ["p.remove(yes=True)", "p.rename('second')"])

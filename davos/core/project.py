@@ -1544,23 +1544,25 @@ class Project(metaclass=ProjectChecker):
                 if not config.suppress_stdout:
                     print(f"{self.name} not removed")
                 return
-        was_active = self._active
+        active = [project for project in self._objects() if project._active]
         # the environment's paths go away with it
-        self.deactivate()
+        for project in active:
+            project.deactivate()
         imported = _imported_files(self.project_dir)
         try:
             _delete_project_dir(self.project_dir)
         except BaseException as e:
             # still `config.project`: keep using what is left
-            if was_active:
-                self.activate()
+            for project in active:
+                project.activate()
             _warn_imported(self.name, imported, 'partly deleted')
             self._raise_lock_error(e, 'remove')
             raise
         # still the active Project: a new environment is added to
         # `sys.path` when `ensure_env()` creates it
-        self._active = was_active
-        if self == config.project:
+        for project in active:
+            project._active = True
+        if config.project is not None and config.project.project_dir == self.project_dir:
             self._claim_dir()
             # look everything up again: a namespace package (which has no
             # file) is still imported, without the parts that were here
@@ -1692,10 +1694,12 @@ class Project(metaclass=ProjectChecker):
             )
         if moving and not respelling:
             self._make_way(new_project_name, new_project_dir)
-        was_active = self._active
+        objects = self._objects()
+        active = [project for project in objects if project._active]
         old_name = self.name
         # the old paths stop existing once the directory is moved
-        self.deactivate()
+        for project in active:
+            project.deactivate()
         imported = _imported_files(self.project_dir)
         try:
             # (Windows moves no directory with an open file in it: neither
@@ -1715,17 +1719,46 @@ class Project(metaclass=ProjectChecker):
                         new_project_dir.rename(self.project_dir)
                     raise
         except BaseException as e:
-            if was_active:
-                self.activate()
+            for project in active:
+                project.activate()
             self._raise_lock_error(e, 'rename')
             raise
-        # reload self with new name and type. Note: don't really *need*
-        # to do this if `isinstance(self, new_project_type)`, but this
-        # way is less likely to introduce bugs in the future if any of
-        # the *Project classes' constructors change
+        # the Project in use can be another object for this one, or for the
+        # unused one whose place it takes (e.g. `import davos` in a moved
+        # notebook made that, before this call links it to its Project)
+        current = config.project
+        if current is not None and current.name == new_project_name:
+            current.deactivate()
+            objects.append(current)
+            active.append(current)
+        for project in objects:
+            # pylint: disable-next=protected-access
+            project._reload(new_project_name, new_project_type)
+        for project in active:
+            project.activate()
+        _warn_imported(old_name, imported, 'moved')
+
+    def _objects(self):
+        """
+        The objects to keep in step: this one, and `config.project` if that is the same Project.
+
+        `davos.get_project()` and `davos.all_projects` make new objects,
+        also for the Project in use.
+        """
+        current = config.project
+        if current is None or current is self or current.project_dir != self.project_dir:
+            return [self]
+        return [self, current]
+
+    def _reload(self, name, project_type):
+        """Make this object one for the (renamed) Project `name`, of class `project_type`."""
+        # Note: don't really *need* to do this if
+        # `isinstance(self, project_type)`, but this way is less likely to
+        # introduce bugs in the future if any of the *Project classes'
+        # constructors change
         # can call type.__call__ directly to bypass metaclass's __call__
         # since we already know the Project's new type
-        template_instance = type.__call__(new_project_type, new_project_name)
+        template_instance = type.__call__(project_type, name)
         self.__class__ = template_instance.__class__
         self.__dict__ = template_instance.__dict__
         # explicitly delete the temporary new Project instance so its
@@ -1733,9 +1766,6 @@ class Project(metaclass=ProjectChecker):
         # can ensure the project directory exists after reload
         del template_instance
         self._claim_dir()
-        if was_active:
-            self.activate()
-        _warn_imported(old_name, imported, 'moved')
 
     def _make_way(self, new_name, new_dir):
         """
