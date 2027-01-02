@@ -278,7 +278,9 @@ def test_colab_conflict_shows_restart_button_and_note(tmp_path):  # Task 6 revie
 
 def _execute(client: Any, code: str, timeout: float = 300) -> dict[str, Any]:
     """Run one cell; its stdout and stderr, `display_data` contents and `error` content (None if it didn't raise)."""
-    msg_id = client.execute(code)
+    # after an error ipykernel drops the cells it receives until a moment after
+    # it is idle again, so the next cell could be lost
+    msg_id = client.execute(code, stop_on_error=False)
     streams: dict[str, list[str]] = {"stdout": [], "stderr": []}
     displays: list[dict[str, Any]] = []
     error = None
