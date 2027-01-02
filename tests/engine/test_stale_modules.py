@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -54,8 +56,8 @@ def recorded(action):
     return [str(w.message) for w in caught]
 """
 
-    def _run(code: str) -> Any:
-        r = run_script(f"{setup}{code}\nprint(json.dumps(out))\n")
+    def _run(code: str, python: Path | str = sys.executable, env: dict[str, str] | None = None) -> Any:
+        r = run_script(f"{setup}{code}\nprint(json.dumps(out))\n", python=python, env=env)
         assert r.returncode == 0, r.stderr
         return json.loads(r.stdout.splitlines()[-1])
 
@@ -143,6 +145,117 @@ out['same'] = {{name: attempt(name, onion) == before[name] and sys.modules[name]
     assert {result[0] for result in out["before"].values()} == {"ok"}, out
     assert out["warnings"] == []
     assert set(out["same"].values()) == {True}, out
+
+
+@pytest.mark.parametrize("action", ["p.remove(yes=True)", "p.rename('second')"])
+def test_what_pth_files_import_is_not_named(run, index, plain_venv, uv_exe, tmp_path, action):  # R28-M1
+    """setuptools' `_distutils_hack` and the finder it writes for an editable install: nobody imported them, and
+    smuggling again works. What was really imported is named, also from a namespace package that a `.pth` file makes."""
+    checkout = tmp_path / "checkout"
+    (checkout / "flatpkg").mkdir(parents=True)
+    (checkout / "flatpkg" / "__init__.py").write_text("X = 1\n")
+    (checkout / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n'
+        '[project]\nname = "flatpkg"\nversion = "0.1"\n[tool.setuptools]\npackages = ["flatpkg"]\n')
+    _wheel(index, "nspth_part", "1.0", {
+        "nspth/part.py": "X = 1\n",
+        "nspth_part-nspkg.pth": "import sys, types; sys.modules.setdefault('nspth', types.ModuleType('nspth'))"
+                                ".__path__ = [sys._getframe(1).f_locals['sitedir'] + '/nspth']\n"})
+    out = run(f"""
+import importlib.util
+assert importlib.util.find_spec('setuptools') is None  # the environment running davos has none
+davos.project = 'first'
+p = davos.project
+def smuggle_all():
+    return [attempt('flatpkg', 'uv: -e {checkout}'), attempt('no_such_module', 'uv: setuptools==75.8.0')[0]]
+def imported():
+    return sorted(n for n in sys.modules if n == '_distutils_hack' or n.startswith('__editable__'))
+out['first'] = smuggle_all()
+out['imported'] = imported()
+out['warnings'] = recorded(lambda: {action})
+out['again'] = smuggle_all()
+davos.project.remove(yes=True)
+davos.project = 'third'
+attempt('nspth.part', pip('nspth-part').replace('pip:', 'uv:'))
+import nspth.part
+p = davos.project
+out['named'] = recorded(lambda: p.remove(yes=True))
+""", plain_venv, {"PATH": f"{uv_exe.parent}{os.pathsep}{os.environ['PATH']}"})
+    assert out["first"][0] == ["ok", str(checkout / "flatpkg" / "__init__.py")], out
+    assert out["imported"] == ["__editable___flatpkg_0_1_finder", "_distutils_hack"]
+    assert out["warnings"] == []
+    assert out["again"] == out["first"]
+    assert out["named"] == [stale_warning("third", "deleted", "nspth")]
+
+
+def test_module_in_a_zip_file_is_gone_when_the_zip_file_is(run):  # R28-M2
+    out = run("""
+import zipfile
+davos.project = 'first'
+p = davos.project
+p.ensure_env()
+archive = p.site_packages_dir / 'zipped.zip'
+with zipfile.ZipFile(archive, 'w') as z:
+    z.writestr('zmod.py', 'X = 1')
+    z.writestr('zpkg/__init__.py', '')
+    z.writestr('zpkg/sub.py', '')
+sys.path.append(str(archive))
+import zmod, zpkg.sub
+out['file'] = zmod.__file__
+out['there'] = [attempt(name) for name in ('zmod', 'zpkg.sub')]
+out['warnings'] = recorded(lambda: p.remove(yes=True))
+out['gone'] = attempt('zmod')
+""")
+    assert [result[0] for result in out["there"]] == ["ok", "ok"], out
+    assert out["warnings"] == [stale_warning("first", "deleted", "zmod, zpkg")]
+    assert out["gone"] == gone("zmod", out["file"], "zmod")
+
+
+def test_lazy_module_whose_file_is_gone(run):  # R28-M3
+    """A module that loads itself on first use (`importlib.util.LazyLoader`) gets the same error."""
+    out = run("""
+import importlib.util
+davos.project = 'first'
+p = davos.project
+p.ensure_env()
+file = p.site_packages_dir / 'lazymod.py'
+file.write_text('X = 1')
+spec = importlib.util.spec_from_file_location('lazymod', file)
+spec.loader = importlib.util.LazyLoader(spec.loader)
+module = sys.modules['lazymod'] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+out['file'] = str(file)
+out['warnings'] = recorded(lambda: p.remove(yes=True))
+out['gone'] = attempt('lazymod')
+""")
+    assert out["warnings"] == [stale_warning("first", "deleted", "lazymod")]
+    assert out["gone"] == gone("lazymod", out["file"], "lazymod")
+
+
+def test_each_call_warns_only_about_what_it_did(run):  # R28-M4
+    out = run("""
+davos.project = 'first'
+p = davos.project
+attempt('gadget', pip('gadget==1.0'))
+out['remove'] = recorded(lambda: p.remove(yes=True))
+out['remove again'] = recorded(lambda: p.remove(yes=True))
+attempt('other', pip('other'))
+out['rename'] = recorded(lambda: p.rename('second'))
+out['remove renamed'] = recorded(lambda: p.remove(yes=True))
+davos.project = 'first'
+out['remove new'] = recorded(lambda: davos.project.remove(yes=True))
+davos.project = 'third'
+p = davos.project
+p.ensure_env()
+(p.site_packages_dir / 'mine.py').write_text('')
+import mine
+shutil.rmtree(p.env_dir)
+out['deleted by others'] = recorded(lambda: p.remove(yes=True))
+""")
+    assert out == {
+        "remove": [stale_warning("first", "deleted", "gadget")], "remove again": [],
+        "rename": [stale_warning("first", "moved", "other")], "remove renamed": [], "remove new": [],
+        "deleted by others": []}
 
 
 @pytest.mark.parametrize(("action", "done"), [("p.remove(yes=True)", "deleted"), ("p.rename('second')", "moved")])

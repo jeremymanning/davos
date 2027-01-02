@@ -87,7 +87,7 @@ from davos.core.loadcheck import (
     OtherCheckout,
     find_misload,
     find_other_checkout,
-    is_gone,
+    gone_file,
     required_dists,
     requirements_met,
 )
@@ -1326,9 +1326,10 @@ def _check_not_gone(name: str) -> None:
     parts = name.split(".")
     for end in range(1, len(parts) + 1):
         module = sys.modules.get(".".join(parts[:end]))
-        if module is not None and is_gone(module, DAVOS_PROJECT_DIR):
+        file = None if module is None else gone_file(module, DAVOS_PROJECT_DIR)
+        if file is not None:
             raise SmugglerError(
-                f"{'.'.join(parts[:end])} was imported from {module.__file__}, which no longer "
+                f"{'.'.join(parts[:end])} was imported from {file}, which no longer "
                 "exists (e.g., because its Project was removed or renamed). Restart the "
                 f"interpreter, then smuggle {name} again."
             )

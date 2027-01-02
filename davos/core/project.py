@@ -113,8 +113,8 @@ from davos.core.installers.base import (
     name_and_version,
     same_path
 )
-from davos.core.loadcheck import is_gone
-from davos.core.namespaces import link_namespaces, unlink_namespaces
+from davos.core.loadcheck import file_exists
+from davos.core.namespaces import link_namespaces, module_attribute, unlink_namespaces
 from davos.core.notebook_path import get_notebook_path, non_notebook_session
 from davos.core.process import run_command
 
@@ -236,6 +236,9 @@ _DIGEST_HEX_CHARS = 16
 _STEM_UNSAFE_RE = re.compile(r'[^A-Za-z0-9._-]')
 # used when the file system does not say how long a file name may be
 _DEFAULT_NAME_MAX = 255
+# modules that a Project's `.pth` files imported when it was activated (e.g.
+# setuptools' `_distutils_hack`, and the finder of an editable install)
+_PTH_MODULES = set()
 
 
 def _short_version(version_str):
@@ -518,13 +521,29 @@ def _remove_dir_if_empty(dirpath):
         _delete_project_dir(dirpath, only_unused=True)
 
 
-def _warn_imported(name, project_dir, done):
-    """Warn if modules were imported from Project `name`'s files, which were `done` ("moved")."""
+def _imported_files(project_dir):
+    """
+    `(top-level name, file)` of each module imported from a file that is now in `project_dir`.
+
+    Without what its `.pth` files import (`_PTH_MODULES`).
+    """
+    found = set()
+    root = os.path.join(os.path.realpath(project_dir), '')
     # (a copy of the items: another thread may be importing)
-    imported = {
-        module_name.partition('.')[0] for module_name, module in list(sys.modules.items())
-        if is_gone(module, project_dir)
-    }
+    for name, module in list(sys.modules.items()):
+        name = name.partition('.')[0]
+        file = module_attribute(module, '__file__')
+        if (
+                name not in _PTH_MODULES and isinstance(file, str)
+                and os.path.realpath(file).startswith(root) and file_exists(file)
+        ):
+            found.add((name, file))
+    return found
+
+
+def _warn_imported(name, files, done):
+    """Warn if any of `files` (see `_imported_files()`) are gone: Project `name`'s were `done`."""
+    imported = {module_name for module_name, file in files if not file_exists(file)}
     if imported:
         warn_safely(
             f"The files of Project {name!r} were {done}, and what was imported from them may "
@@ -1257,6 +1276,7 @@ class Project(metaclass=ProjectChecker):
         # that of another checkout, beside davos, can have the same name
         modules = {name: sys.modules.pop(name) for name in list(sys.modules)
                    if name.startswith('__editable__')}
+        known = set(sys.modules)
         try:
             site.addsitedir(str(self.site_packages_dir))
         except (UnicodeDecodeError, OSError) as e:
@@ -1267,6 +1287,11 @@ class Project(metaclass=ProjectChecker):
                 category=UserWarning
             )
         finally:
+            # (not a namespace package, which some make this way: it has no file)
+            _PTH_MODULES.update(
+                name for name in set(sys.modules) - known
+                if module_attribute(sys.modules.get(name), '__file__') is not None
+            )
             for name, module in modules.items():
                 sys.modules.setdefault(name, module)
         new = [entry for entry in sys.path if entry not in before]
@@ -1512,6 +1537,7 @@ class Project(metaclass=ProjectChecker):
         was_active = self._active
         # the environment's paths go away with it
         self.deactivate()
+        imported = _imported_files(self.project_dir)
         try:
             _delete_project_dir(self.project_dir)
         except BaseException as e:
@@ -1528,7 +1554,7 @@ class Project(metaclass=ProjectChecker):
             # look everything up again: a namespace package (which has no
             # file) is still imported, without the parts that were here
             config.smuggled.clear()
-        _warn_imported(self.name, self.project_dir, 'deleted')
+        _warn_imported(self.name, imported, 'deleted')
 
     def _raise_lock_error(self, error, action):
         """
@@ -1656,9 +1682,10 @@ class Project(metaclass=ProjectChecker):
         if moving and not respelling:
             self._make_way(new_project_name, new_project_dir)
         was_active = self._active
-        old_name, old_dir = self.name, self.project_dir
+        old_name = self.name
         # the old paths stop existing once the directory is moved
         self.deactivate()
+        imported = _imported_files(self.project_dir)
         try:
             # (Windows moves no directory with an open file in it: neither
             # with this lock held nor while another process holds it)
@@ -1697,7 +1724,7 @@ class Project(metaclass=ProjectChecker):
         self._claim_dir()
         if was_active:
             self.activate()
-        _warn_imported(old_name, old_dir, 'moved')
+        _warn_imported(old_name, imported, 'moved')
 
     def _make_way(self, new_name, new_dir):
         """

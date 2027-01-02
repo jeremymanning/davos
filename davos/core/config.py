@@ -413,7 +413,7 @@ class DavosConfig(metaclass=SingletonConfig):
                 "The notebook associated with this Project does not exist: "
                 f"{proj.name!r}. If the notebook has been moved or renamed, "
                 "you can point the Project to its new location with:\n\t"
-                "`<project>.rename('<new_notebook_path>')`\n or remove the "
+                "`<project>.rename('<new_notebook_path>')`\nor remove the "
                 "project fully with:\n\t`<project>.remove()`"
             )
         elif isinstance(proj, (str, Path)):
@@ -423,7 +423,7 @@ class DavosConfig(metaclass=SingletonConfig):
                     "To use a project associated with a specific notebook, "
                     "the specified path must point to an existing Jupyter "
                     f"notebook ('.ipynb') file. {proj.name!r} could not be "
-                    f"found)."
+                    "found."
                 )
         else:
             raise DavosConfigError(

@@ -47,9 +47,10 @@ from davos.core.namespaces import is_shared_init, module_attribute, module_file,
 __all__ = [
     "Misload",
     "OtherCheckout",
+    "file_exists",
     "find_misload",
     "find_other_checkout",
-    "is_gone",
+    "gone_file",
     "required_dists",
     "requirements_met",
 ]
@@ -217,12 +218,24 @@ def _ancestors(name: str) -> list[str]:
     return [".".join(parts[:end]) for end in range(1, len(parts) + 1)]
 
 
-def is_gone(module: ModuleType, folder: str | os.PathLike[str]) -> bool:
-    """Whether `module` was imported from a file in `folder` that doesn't exist any more."""
+def file_exists(file: str) -> bool:
+    """Whether a module's `__file__` exists, or the zip file it is in (`<zip file>/<module>.py`)."""
+    if os.path.exists(file):
+        return True
+    while (parent := os.path.dirname(file)) != file:
+        file = parent
+        if os.path.exists(file):
+            return os.path.isfile(file)
+    return False
+
+
+def gone_file(module: ModuleType, folder: str | os.PathLike[str]) -> str | None:
+    """The file in `folder` that `module` was imported from, if it doesn't exist any more."""
     file = module_attribute(module, "__file__")
-    if not isinstance(file, str) or os.path.exists(file):
-        return False
-    return os.path.realpath(file).startswith(os.path.join(os.path.realpath(folder), ""))
+    if not isinstance(file, str) or file_exists(file):
+        return None
+    inside = os.path.realpath(file).startswith(os.path.join(os.path.realpath(folder), ""))
+    return file if inside else None
 
 
 def find_misload(  # pylint: disable=too-many-arguments

@@ -624,6 +624,25 @@ def test_projects_own_python_does_not_link_the_project_to_itself(run_script):
     assert not link.exists()
 
 
+def test_messages_for_a_notebook_that_does_not_exist(run_script, tmp_path):  # R28-M5
+    nb = tmp_path / "gone.ipynb"
+    r = run_script(f"""
+import davos
+from davos.core.project import AbstractProject
+for project in ({str(nb)!r}, AbstractProject({str(nb)!r})):
+    try:
+        davos.project = project
+    except davos.core.exceptions.ProjectNotebookNotFoundError as e:
+        print(e)
+""")
+    assert r.stdout == (
+        "To use a project associated with a specific notebook, the specified path must point to an existing Jupyter "
+        f"notebook ('.ipynb') file. {str(nb)!r} could not be found.\n"
+        f"The notebook associated with this Project does not exist: {str(nb)!r}. If the notebook has been moved or "
+        "renamed, you can point the Project to its new location with:\n\t`<project>.rename('<new_notebook_path>')`\n"
+        "or remove the project fully with:\n\t`<project>.remove()`\n"), r.stdout + r.stderr
+
+
 # ----------------------------------------------------------------------
 # Task 10 (D1): Project folder names `<stem <= 40>-<16 hex of sha256(name)>`
 # for notebook/script paths, the full name in davos-project.json

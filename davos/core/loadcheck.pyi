@@ -9,9 +9,10 @@ from packaging.specifiers import SpecifierSet
 __all__ = [
     'Misload',
     'OtherCheckout',
+    'file_exists',
     'find_misload',
     'find_other_checkout',
-    'is_gone',
+    'gone_file',
     'required_dists',
     'requirements_met',
 ]
@@ -54,7 +55,8 @@ class _Imported(NamedTuple):
 
 def _imported(name: str, real: dict[str, str]) -> _Imported | None: ...
 def _ancestors(name: str) -> list[str]: ...
-def is_gone(module: ModuleType, folder: str | os.PathLike[str]) -> bool: ...
+def file_exists(file: str) -> bool: ...
+def gone_file(module: ModuleType, folder: str | os.PathLike[str]) -> str | None: ...
 def find_misload(name: str, dist: str, specifier: SpecifierSet | None, *,
                  visible: Sequence[str], own: Sequence[str], planned: Collection[str] | None,
                  new: Collection[str]) -> Misload | None: ...
