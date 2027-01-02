@@ -17,6 +17,7 @@ from davos.core.installers.base import (
     PlannedChange,
     _python_relative_path,
     installer_env,
+    same_path,
 )
 from davos.core.installers.conda import (
     CONDA_DROP_ENV,
@@ -25,6 +26,8 @@ from davos.core.installers.conda import (
     parse_conda_version,
 )
 from davos.core.installers.specs import conda_to_pep440
+
+from .helpers import local_conda_channel
 
 CF = ("--channel", "conda-forge", "--override-channels")
 
@@ -248,6 +251,39 @@ def test_conda_prefix_wins_over_rc_file(flavor, conda_target, monkeypatch, tmp_p
     assert _tabulate_metas(target)
     assert not _tabulate_metas(decoy)
     assert not (tmp_path / "decoy-envs").exists()
+
+
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_settings_reach_nothing_outside_the_target(
+    flavor, conda_target, monkeypatch, tmp_path, request, capfd
+):  # R29-F2
+    """No menu shortcuts, and the installed files name the target, whatever .condarc and the variables say."""
+    request.getfixturevalue(f"{flavor}_exe")
+    target, decoy = conda_target(flavor, "rc-target"), conda_target(flavor, "rc-decoy")
+    rc = tmp_path / "condarc.yml"
+    rc.write_text(f"shortcuts: true\ntarget_prefix_override: '{decoy.prefix.as_posix()}'\n", encoding="utf-8")
+    monkeypatch.setenv("CONDARC", str(rc))
+    monkeypatch.setenv("CONDA_PKGS_DIRS", str(tmp_path / "pkgs"))
+    monkeypatch.setenv("CONDA_TARGET_PREFIX_OVERRIDE", str(decoy.prefix))
+    for var in ("CONDA_SHORTCUTS", "MAMBA_SHORTCUTS"):
+        monkeypatch.setenv(var, "true")
+    inst = get_installer(flavor)
+    exe = find_conda(flavor)
+    show = ["config", "--show"] if flavor == "conda" else ["config", "list"]
+    shown = inst._run([str(exe), *show, "shortcuts"], live=False, set_env=inst._subprocess_env(None)).stdout
+    assert shown.split()[:2] == ["shortcuts:", "False" if flavor == "conda" else "false"]
+    channel = local_conda_channel(tmp_path / "channel")
+    args = ("--override-channels", "--channel", channel, "--no-deps", "-vvvv")
+    capfd.readouterr()
+    inst.install(["davos-conda-probe"], target, args, live=True)
+    log = "".join(capfd.readouterr())
+    if flavor == "conda":  # (the line that names the script comes from the same code, at the same level)
+        assert "creating python entry point" in log and "making menu" not in log
+    script = target.prefix / ("Scripts/davos-conda-probe.exe" if os.name == "nt" else "bin/davos-conda-probe")
+    ran_in = subprocess.run([str(script)], capture_output=True, text=True, check=True).stdout.strip()
+    assert same_path(ran_in, target.prefix)
+    written = (target.prefix / "share" / "davos-conda-probe.txt").read_text(encoding="utf-8")
+    assert same_path(written, target.prefix)
 
 
 def test_every_registered_installer_drops_something():

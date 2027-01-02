@@ -258,6 +258,90 @@ out['deleted by others'] = recorded(lambda: p.remove(yes=True))
         "deleted by others": []}
 
 
+def test_after_a_rename_that_only_changes_case_remove_still_warns(run):  # R29-F1
+    """The modules keep the old spelling in `__file__`, which still names their files on macOS."""
+    out = run("""
+davos.project = 'first'
+p = davos.project
+attempt('gadget', pip('gadget==1.0'))
+import gadget
+out['rename'] = recorded(lambda: p.rename('FIRST'))
+out['there'] = os.path.exists(gadget.__file__)
+out['folder'] = p.project_dir.name
+out['remove'] = recorded(lambda: p.remove(yes=True))
+out['gone'] = not os.path.exists(gadget.__file__)
+""")
+    assert out["folder"] == "FIRST" and out["gone"]
+    if out["there"]:  # a file system that ignores case
+        assert out["rename"] == [] and out["remove"] == [stale_warning("FIRST", "deleted", "gadget")]
+    else:
+        assert out["rename"] == [stale_warning("first", "moved", "gadget")] and out["remove"] == []
+
+
+def test_modules_reached_through_links_are_named(run, tmp_path):  # R29-F1
+    """What counts is the folder: reached through a link to it, or itself holding links to elsewhere."""
+    out = run(f"""
+outside = pathlib.Path({str(tmp_path / 'outside')!r})
+(outside / 'folder').mkdir(parents=True)
+for name in ('linkedfile.py', 'folder/infolder.py', 'unrelated.py'):
+    (outside / name).write_text('')
+davos.project = 'first'
+p = davos.project
+p.ensure_env()
+site = p.site_packages_dir
+(site / 'linkedfile.py').symlink_to(outside / 'linkedfile.py')
+(site / 'folder').symlink_to(outside / 'folder')
+(site / 'real').mkdir()
+(site / 'real' / 'throughlink.py').write_text('')
+(outside / 'link').symlink_to(site / 'real')
+sys.path += [str(site / 'folder'), str(outside / 'link'), str(outside)]
+import infolder, linkedfile, throughlink, unrelated
+out['files'] = [m.__file__ for m in (infolder, linkedfile, throughlink, unrelated)]
+out['warnings'] = recorded(lambda: p.remove(yes=True))
+out['exist'] = [os.path.exists(file) for file in out['files']]
+""")
+    assert out["exist"] == [False, False, False, True], out
+    assert out["warnings"] == [stale_warning("first", "deleted", "infolder, linkedfile, throughlink")]
+
+
+@pytest.mark.parametrize("error", ["PermissionError", "KeyboardInterrupt"])
+def test_remove_that_fails_part_way_names_what_is_gone(run, error):  # R29-F3
+    """Each call, also the one that fails, names what it took away."""
+    out = run(f"""
+import signal
+davos.project = 'first'
+p = davos.project
+attempt('gadget', pip('gadget==1.0'))
+(p.project_dir / 'kept').mkdir()
+(p.project_dir / 'kept' / 'stays.py').write_text('')
+sys.path.append(str(p.project_dir / 'kept'))
+import gadget, stays
+(p.project_dir / 'kept').chmod(0o500)
+def stop(event, args):
+    # once gadget's files are deleted: the user interrupts, or nothing more can be deleted in the environment
+    if event == 'os.rmdir' and os.path.basename(args[0]) == 'gadget' and 'failed' not in out:
+        if {error!r} == 'KeyboardInterrupt':
+            signal.raise_signal(signal.SIGINT)
+        else:
+            p.env_dir.chmod(0o500)
+sys.addaudithook(stop)
+def act():
+    try:
+        p.remove(yes=True)
+    except BaseException as e:
+        out['error'] = type(e).__name__
+out['failed'] = recorded(act)
+out['there'] = [os.path.exists(m.__file__) for m in (gadget, stays)]
+if p.env_dir.exists():
+    p.env_dir.chmod(0o700)
+(p.project_dir / 'kept').chmod(0o700)
+out['removed'] = recorded(lambda: p.remove(yes=True))
+""")
+    assert out["error"] == error and out["there"] == [False, True], out
+    assert out["failed"] == [stale_warning("first", "partly deleted", "gadget")]
+    assert out["removed"] == [stale_warning("first", "deleted", "stays")]
+
+
 @pytest.mark.parametrize(("action", "done"), [("p.remove(yes=True)", "deleted"), ("p.rename('second')", "moved")])
 def test_dependencies_are_named_when_their_files_go(run, action, done):
     """`gadget` was never smuggled by name. The warning names it, and smuggling it by name raises the error."""

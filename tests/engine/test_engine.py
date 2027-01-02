@@ -19,7 +19,7 @@ from davos.core.installers import get_installer
 from davos.core.installers.base import InstallPlan, PlannedChange
 from davos.core.onion import Onion
 
-from .helpers import create_conda_env, git_project, parent_version, run_installer
+from .helpers import create_conda_env, git_project, local_wheel, parent_version, run_installer, tree_state
 
 
 def test_function_installs_into_script_project(run_script, tmp_path):
@@ -476,6 +476,64 @@ def test_pip_in_a_conda_projects_own_python_leaves_the_parent_alone(conda_parent
     parent = subprocess.run([str(py), "-c", "import six; print(six.__version__)"],
                             capture_output=True, text=True, check=True).stdout.strip()
     assert parent == "1.16.0"
+
+
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_pips_python_setting_never_moves_a_conda_projects_install(
+    flavor, conda_parent, conda_target, run_script, request, tmp_path
+):  # R29-F2
+    """`python` in pip's configuration names another environment: pip installs into the Project all the same."""
+    exe = request.getfixturevalue(f"{flavor}_exe")
+    py = conda_parent("six=1.16.0")
+    env, _, _ = _temporary_conda_home(tmp_path, seeded=False)
+    if flavor == "mamba":  # (as in test_conda_project_is_not_registered)
+        env.update({"CONDA_EXE": "", "MAMBA_EXE": str(exe), "PATH": os.defpath})
+    r = run_script("import davos\np = davos.config.project\np.ensure_env()\nprint(p.kind, p.env_dir)", python=py, env=env)
+    assert r.returncode == 0, r.stderr
+    kind, project_env = r.stdout.split()[-2:]
+    assert kind == "conda"
+    # (a conda environment: conda-forge's pip finds its certificates in no other)
+    target = conda_target(flavor, name="pips-python-setting")
+    other, other_python = target.prefix, target.python
+    named = tmp_path / "named.conf"
+    user = tmp_path / "home" / ("pip/pip.ini" if os.name == "nt" else ".pip/pip.conf")
+    env["APPDATA"] = str(tmp_path / "home")
+    site = Path(project_env) / ("pip.ini" if os.name == "nt" else "pip.conf")
+    # the user's ordinary options, which must keep working: without them pip doesn't find the package
+    wheels = tmp_path / "wheels"
+    ordinary = f"[global]\nno-index = true\nfind-links = {wheels}\n"
+    python = f"python = {other_python}\n"
+    cases: dict[str, tuple[Path, str, dict[str, str]]] = {
+        "global": (named, ordinary + python, {"PIP_CONFIG_FILE": str(named)}),
+        "install": (named, f"{ordinary}[install]\n{python}", {"PIP_CONFIG_FILE": str(named)}),
+        "environment_dir": (named, f"{ordinary}python = {other}\n", {"PIP_CONFIG_FILE": str(named)}),
+        "not_there": (named, f"{ordinary}python = {tmp_path / 'missing'}\n", {"PIP_CONFIG_FILE": str(named)}),
+        "user": (user, ordinary + python, {}),
+        "site": (site, ordinary + python, {}),
+        "variable": (named, ordinary, {"PIP_CONFIG_FILE": str(named), "PIP_PYTHON": str(other_python)}),
+    }
+    parent_prefix = py.parent if os.name == "nt" else py.parents[1]
+    before = tree_state(other), tree_state(parent_prefix / "conda-meta"), _package_names(py)
+    for case, (conf, text, variables) in cases.items():
+        name = f"davos_probe_{case}"
+        local_wheel(wheels, name)
+        conf.parent.mkdir(parents=True, exist_ok=True)
+        conf.write_text(text)
+        r = run_script(f"import davos\nm = davos.smuggle({name!r}, 'pip: {name}==1.0')\nprint(m.VALUE, m.__file__)",
+                       python=py, env={**env, **variables})
+        conf.unlink()
+        assert tree_state(other) == before[0], case
+        assert r.returncode == 0, (case, r.stderr)
+        value, file = r.stdout.split()[-2:]
+        assert value == "7" and Path(file).is_relative_to(project_env), case
+    assert (tree_state(parent_prefix / "conda-meta"), _package_names(py)) == before[1:]
+
+
+def _package_names(python: Path) -> str:
+    """The distributions `python` has, with their versions."""
+    return subprocess.run([str(python), "-I", "-c", "import importlib.metadata as m; "
+                           "print(sorted((d.name, d.version) for d in m.distributions()))"],
+                          capture_output=True, text=True, check=True).stdout
 
 
 def test_zipapp_pip_into_conda_project_is_a_clear_error(conda_parent, run_script, tmp_path):

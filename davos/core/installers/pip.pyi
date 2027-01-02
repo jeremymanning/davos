@@ -18,6 +18,7 @@ __all__ = [
 MIN_PIP_VERSION: Final[Version]
 PIP_LOCATION_ENV: Final[tuple[str, ...]]
 
+_RUNS_IN_TARGET: Final[str]
 _version_cache: dict[tuple[str, ...], Version]
 _location_cache: dict[tuple[str, ...], Path]
 _PIP_LOCATION_RE: Final[re.Pattern[str]]

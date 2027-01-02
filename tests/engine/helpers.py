@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import hashlib
+import io
 import json
 import os
 import queue
@@ -14,11 +16,13 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -568,6 +572,70 @@ def run_with_pty(cmd: Sequence[str | os.PathLike[str]], answer: str, env: Mappin
         proc.wait()
         os.close(primary)
     return b"".join(chunks).decode(errors="replace")
+
+
+def local_wheel(folder: Path, name: str) -> Path:
+    """Write a wheel of version 1.0 of the one-module package `name` (an importable name) into `folder`."""
+    folder.mkdir(parents=True, exist_ok=True)
+    info = f"{name}-1.0.dist-info"
+    files = {
+        f"{name}.py": "VALUE = 7\n",
+        f"{info}/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n",
+        f"{info}/WHEEL": "Wheel-Version: 1.0\nGenerator: davos-tests\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    wheel = folder / f"{name}-1.0-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        for file, text in files.items():
+            archive.writestr(file, text)
+        archive.writestr(f"{info}/RECORD", "".join(f"{file},,\n" for file in (*files, f"{info}/RECORD")))
+    return wheel
+
+
+def local_conda_channel(folder: Path) -> str:
+    """The URL of a new conda channel in `folder` with the package davos-conda-probe 1.0.
+
+    It has a module, a script that prints its Python's prefix, a file
+    conda writes the environment's prefix into, and a menu without items.
+    """
+    placeholder = "/opt/davos_probe_placeholder"
+    files = {
+        "site-packages/davos_conda_probe.py": "import sys\n\n\ndef main():\n    print(sys.prefix)\n",
+        "site-packages/davos_conda_probe-1.0.dist-info/METADATA":
+            "Metadata-Version: 2.1\nName: davos-conda-probe\nVersion: 1.0\n",
+        "share/davos-conda-probe.txt": placeholder,
+        "Menu/davos-conda-probe.json": json.dumps({"menu_name": "davos-conda-probe", "menu_items": []}),
+    }
+    paths: list[dict[str, Any]] = [
+        {"_path": path, "path_type": "hardlink", "sha256": hashlib.sha256(text.encode()).hexdigest(),
+         "size_in_bytes": len(text)} for path, text in files.items()
+    ]
+    paths[2].update({"prefix_placeholder": placeholder, "file_mode": "text"})
+    index = {"name": "davos-conda-probe", "version": "1.0", "build": "0", "build_number": 0, "depends": ["python"],
+             "noarch": "python", "subdir": "noarch"}
+    link = {"noarch": {"type": "python", "entry_points": ["davos-conda-probe = davos_conda_probe:main"]},
+            "package_metadata_version": 1}
+    info = {"info/index.json": json.dumps(index), "info/link.json": json.dumps(link),
+            "info/paths.json": json.dumps({"paths": paths, "paths_version": 1}),
+            "info/files": "".join(f"{path}\n" for path in files)}
+    package = folder / "noarch" / "davos-conda-probe-1.0-0.tar.bz2"
+    package.parent.mkdir(parents=True)
+    with tarfile.open(package, "w:bz2") as archive:
+        for path, text in {**files, **info}.items():
+            member = tarfile.TarInfo(path)
+            member.size = len(text.encode())
+            archive.addfile(member, io.BytesIO(text.encode()))
+    content = package.read_bytes()
+    record = {**index, "size": len(content), "md5": hashlib.md5(content).hexdigest(),
+              "sha256": hashlib.sha256(content).hexdigest()}
+    (package.parent / "repodata.json").write_text(json.dumps(
+        {"info": {"subdir": "noarch"}, "packages": {package.name: record}, "packages.conda": {}}))
+    return folder.as_uri()
+
+
+def tree_state(folder: Path) -> dict[str, tuple[int, int]]:
+    """(size, modification time) of everything in `folder`, to compare before and after."""
+    return {str(path.relative_to(folder)): (path.lstat().st_size, path.lstat().st_mtime_ns)
+            for path in folder.rglob("*")}
 
 
 def git_project(root: Path, name: str) -> Path:

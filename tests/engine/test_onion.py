@@ -66,6 +66,8 @@ def test_cache_key_resolves_relative_paths(tmp_path, monkeypatch):
         ("conda", "--json"),
         ("conda", "-f env.yml"),
         ("conda", "--revision 1"),
+        ("conda", "--shortcuts-only spyder"),
+        ("mamba", "--shortcuts"),
         ("conda", "--download-only"),
         ("mamba", "-r /x"),
         ("mamba", "--json"),

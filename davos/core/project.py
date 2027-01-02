@@ -74,6 +74,7 @@ location (a known limitation).
 import atexit
 import contextlib
 import errno
+import functools
 import hashlib
 import importlib
 import json
@@ -525,17 +526,26 @@ def _imported_files(project_dir):
     """
     `(top-level name, file)` of each module imported from a file that is now in `project_dir`.
 
-    Without what its `.pth` files import (`_PTH_MODULES`).
+    Without what its `.pth` files import (`_PTH_MODULES`). The folders
+    decide, not how their paths are spelled: after a rename that only
+    changes case, `__file__` has the old spelling. A link in the Project
+    counts as in it, wherever it leads.
     """
+    @functools.cache
+    def in_project(folder):
+        parent = os.path.dirname(folder)
+        return same_path(folder, project_dir) or (parent != folder and in_project(parent))
+
     found = set()
-    root = os.path.join(os.path.realpath(project_dir), '')
     # (a copy of the items: another thread may be importing)
     for name, module in list(sys.modules.items()):
         name = name.partition('.')[0]
         file = module_attribute(module, '__file__')
         if (
                 name not in _PTH_MODULES and isinstance(file, str)
-                and os.path.realpath(file).startswith(root) and file_exists(file)
+                and any(in_project(os.path.dirname(path(file)))
+                        for path in (os.path.abspath, os.path.realpath))
+                and file_exists(file)
         ):
             found.add((name, file))
     return found
@@ -1544,6 +1554,7 @@ class Project(metaclass=ProjectChecker):
             # still `config.project`: keep using what is left
             if was_active:
                 self.activate()
+            _warn_imported(self.name, imported, 'partly deleted')
             self._raise_lock_error(e, 'remove')
             raise
         # still the active Project: a new environment is added to

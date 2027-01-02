@@ -64,6 +64,10 @@ PIP_LOCATION_ENV: Final[tuple[str, ...]] = (
 )
 
 
+# set by pip's `--python` for the pip it starts in that Python: that one then
+# ignores any `python` setting (pip/_internal/cli/main_parser.py)
+_RUNS_IN_TARGET: Final = "_PIP_RUNNING_IN_SUBPROCESS"
+
 _version_cache: dict[tuple[str, ...], Version] = {}
 _location_cache: dict[tuple[str, ...], Path] = {}
 
@@ -85,12 +89,32 @@ _PIP_LOCATION_RE: Final = re.compile(r"^pip \S+ from (.+) \(python [^)]*\)\s*$")
 # its own `--python` runs). test_engine.py's
 # `test_pip_in_conda_project_leaves_the_parents_packages_alone` and
 # `test_pip_in_a_conda_projects_own_python_leaves_the_parent_alone` guard them.
-_VENV_RUNNER: Final = """\
-import runpy, sys
+#
+# This pip gets no `--python`, so a `python` in the user's pip configuration
+# would count: pip would start itself again with that Python and install
+# there. pip's own `--python` tells the pip it starts that it already runs in
+# the right Python, with `_PIP_RUNNING_IN_SUBPROCESS`; the runner does the same
+# (pip 22.3 to 26.3.1). Should a pip not know that variable, the audit hook
+# stops it from starting any command that ends with this pip's own arguments
+# (on Windows the event has the command as one string).
+_VENV_RUNNER: Final = f"""\
+import os, runpy, subprocess, sys
 runner, sys.base_prefix = sys.argv[1], sys.argv[2]
 sys.base_exec_prefix = sys.base_prefix
 del sys.argv[1:3]
 sys.argv[0] = runner
+os.environ["{_RUNS_IN_TARGET}"] = "1"
+own_args = subprocess.list2cmdline(sys.argv[1:])
+def stay_here(event, args):
+    if event == "subprocess.Popen":
+        command = args[1] if isinstance(args[1], str) else subprocess.list2cmdline(args[1])
+        if command.endswith(own_args):
+            sys.exit(
+                f"davos stopped pip: it was about to run with {{args[0]}} instead of the "
+                "Project's Python, and to install there. Nothing was installed. Remove the "
+                "`python` setting from pip's configuration and smuggle again."
+            )
+sys.addaudithook(stay_here)
 runpy.run_path(runner, run_name="__main__")
 """
 
@@ -280,7 +304,7 @@ def _pip_runner() -> Path:
     key = tuple(cmd)
     if key not in _location_cache:
         try:
-            out = run_command(cmd, live=False, env=_pip_env()).stdout
+            out = run_command(cmd, live=False, env={**_pip_env(), _RUNS_IN_TARGET: "1"}).stdout
         except (OSError, subprocess.CalledProcessError) as e:
             raise InstallerError(
                 returncode=1, cmd=" ".join(cmd), stderr=f"could not run pip: {e}", show_output=True
@@ -340,7 +364,10 @@ class PipInstaller(Installer):
         failures are not cached (pip may be installed later).
         """
         cmd = [*_pip_command(), "--version"]
-        return self._probe_version(cmd, _parse_pip_version, _version_cache)
+        # (without the variable, pip asks the Python of a `python` setting)
+        return self._probe_version(
+            cmd, _parse_pip_version, _version_cache, set_env={_RUNS_IN_TARGET: "1"}
+        )
 
     def unavailable_reason(self) -> str:
         version, reason = self._version()

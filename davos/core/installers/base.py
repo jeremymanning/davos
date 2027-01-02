@@ -434,13 +434,19 @@ class Installer(ABC):
         cmd: list[str],
         parse: Callable[[str], Version],
         cache: dict[tuple[str, ...], Version],
+        *,
+        set_env: Mapping[str, str] | None = None,
     ) -> tuple[Version | None, str]:
-        """(the tool's version, "") or (None, why not); cached per `cmd`, failures never."""
+        """(the tool's version, "") or (None, why not); cached per `cmd`, failures never.
+
+        `set_env` as for `_run()`.
+        """
         key = tuple(cmd)
         if key in cache:
             return cache[key], ""
         try:
-            version = parse(run_command(cmd, live=False, env=self._env()).stdout)
+            env = {**self._env(), **(set_env or {})}
+            version = parse(run_command(cmd, live=False, env=env).stdout)
         except (OSError, subprocess.CalledProcessError, ValueError) as e:
             return None, f"`{' '.join(cmd)}` failed: {e}"
         cache[key] = version

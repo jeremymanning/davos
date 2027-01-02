@@ -563,7 +563,7 @@ _OPTIONS = {
             '--environment-specifier/--env-spec --format '
             '--exclude-newer --solver'
         ),
-        'multi': '-c/--channel --repodata-fn --experimental --shortcuts-only',
+        'multi': '-c/--channel --repodata-fn --experimental',
         'count': '-v/--verbose',
     },
     'mamba': {
@@ -574,7 +574,7 @@ _OPTIONS = {
             '--no-pyc --allow-uninstall --no-allow-uninstall '
             '--allow-downgrade --no-allow-downgrade --allow-softlinks '
             '--no-allow-softlinks --always-softlink --no-always-softlink '
-            '--always-copy/--copy --no-always-copy --shortcuts '
+            '--always-copy/--copy --no-always-copy '
             '--no-shortcuts --extra-safety-checks '
             '--no-extra-safety-checks '
             '--mamba-repodata-parsing --no-mamba-repodata-parsing '
@@ -623,7 +623,9 @@ _RESERVED = {
         (_PLATFORM, 'value', '--python-version --python-platform'),
     ),
     'conda': (
-        (_LOCATION, 'value', '-n/--name -p/--prefix --revision'),
+        # (shortcuts go into the user's or the system's menu)
+        (_LOCATION, 'value', '-n/--name -p/--prefix --revision '
+                             '--shortcuts-only'),
         (_INTERNAL, 'flag', '-d/--dry-run --json --download-only'),
         (_INTERNAL, 'value', '--console'),
         (_SOURCE, 'flag', '--update-all/--all --only-deps'),
@@ -632,6 +634,7 @@ _RESERVED = {
     'mamba': (
         (_LOCATION, 'value', '-n/--name -p/--prefix -r/--root-prefix '
                              '--relocate-prefix --revision'),
+        (_LOCATION, 'flag', '--shortcuts'),
         (_INTERNAL, 'flag', '--dry-run --json --download-only'),
         (_SOURCE, 'flag', '--only-deps'),
         (_SOURCE, 'value', '-f/--file'),

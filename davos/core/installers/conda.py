@@ -89,7 +89,20 @@ CONDA_DROP_ENV: Final[tuple[str, ...]] = (
 # libmamba/src/core/environments_manager.cpp `register_env`), but it
 # registers only on `create`, never on `install` (verified), so davos makes
 # mamba Projects with `mamba install` (project.py `_env_command`).
-CONDA_SET_ENV: Final[dict[str, str]] = {"CONDA_REGISTER_ENVS": "false"}
+#
+# Two more settings reach outside the Project (conda 26.9.4, 2027-01-02);
+# these variables also win over a .condarc:
+#   * `shortcuts` (on by default) puts what a package has in its `Menu` folder
+#     into the user's or the system's applications (menuinst); mamba 2 does so
+#     on Windows only.
+#   * `target_prefix_override` writes another prefix into the installed files,
+#     so that the Project's scripts run with another environment's Python.
+CONDA_SET_ENV: Final[dict[str, str]] = {
+    "CONDA_REGISTER_ENVS": "false",
+    "CONDA_SHORTCUTS": "false",
+    "MAMBA_SHORTCUTS": "false",
+    "CONDA_TARGET_PREFIX_OVERRIDE": "",
+}
 
 # mamba 2's `info --base` line
 _BASE_LINE_RE: Final = re.compile(r"^base environment\s*:\s*(.+)$")

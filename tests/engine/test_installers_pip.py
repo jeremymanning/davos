@@ -5,9 +5,11 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
 import pytest
+from packaging.version import Version
 
 from davos.core.exceptions import InstallerError, UnsafeTargetError
 from davos.core.installers import FALLBACKS, get_installer
@@ -18,10 +20,16 @@ from davos.core.installers.base import (
     installed_versions,
     installer_env,
 )
-from davos.core.installers.pip import PIP_LOCATION_ENV, location_settings
+from davos.core.installers.pip import (
+    _VENV_RUNNER,
+    MIN_PIP_VERSION,
+    PIP_LOCATION_ENV,
+    PipInstaller,
+    location_settings,
+)
 from davos.core.process import run_command
 
-from .helpers import git_project, parent_version
+from .helpers import git_project, local_wheel, parent_version, tree_state
 
 
 def test_pip_available():
@@ -267,16 +275,21 @@ def test_pip_refuses_location_settings_in_config_file(venv_target, tmp_path, mon
     assert not outside.exists() and installed_versions(venv_target) == {}
 
 
+def _venv_with_pip(uv: Path, folder: Path, version: str, base: Path | str = sys.executable) -> Path:
+    """The python of a fresh venv in `folder`, made from `base`, with pip `version`."""
+    venv = folder / "venv"
+    subprocess.run([str(uv), "venv", "--python", str(base), str(venv)], check=True, capture_output=True)
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    subprocess.run(
+        [str(uv), "pip", "install", "--python", str(python), f"pip=={version}"], check=True, capture_output=True
+    )
+    return python
+
+
 @pytest.fixture(scope="module")
 def pip_26_2_2(tmp_path_factory, uv_exe) -> Path:
     """The python of a fresh venv with pip 26.2.2 (Colab's pin)."""
-    venv = tmp_path_factory.mktemp("pip-26.2.2") / "venv"
-    subprocess.run([str(uv_exe), "venv", "--python", sys.executable, str(venv)], check=True, capture_output=True)
-    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    subprocess.run(
-        [str(uv_exe), "pip", "install", "--python", str(python), "pip==26.2.2"], check=True, capture_output=True
-    )
-    return python
+    return _venv_with_pip(uv_exe, tmp_path_factory.mktemp("pip-26.2.2"), "26.2.2")
 
 
 def _pip_out(python: Path, args: list[str], **env: str) -> str:
@@ -403,3 +416,43 @@ def test_pip_editable_vcs_checkout_goes_into_the_target(kind, venv_target, conda
     assert (target.prefix / "src" / "davos-pip-vcs-probe" / "davos_pip_vcs_probe" / "__init__.py").is_file()
     assert installed_versions(target, own_only=True)["davos-pip-vcs-probe"] == "0.1"
     assert list(cwd.iterdir()) == []
+
+
+@pytest.mark.parametrize("version", [str(MIN_PIP_VERSION), "24.2", "26.3.1"])
+def test_pips_python_setting_in_a_conda_project_with_old_and_new_pip(
+    version, uv_exe, conda_target, tmp_path, monkeypatch
+):  # R29-F2
+    """Each pip ignores the setting because of its own variable; without that, davos's check stops it."""
+    from davos import config
+
+    (tmp_path / "pip").mkdir()
+    (tmp_path / "other").mkdir()
+    target = conda_target("conda", "pips-python-setting-versions")
+    # (with the target's Python 3.11: pip 22.3 doesn't run with Python 3.12)
+    pip_python = _venv_with_pip(uv_exe, tmp_path / "pip", version, target.python)
+    other_python = _venv_with_pip(uv_exe, tmp_path / "other", version, target.python)
+    other = other_python.parents[1]
+    (target.site_packages / "_davos_parent.pth").write_text(f"{sysconfig.get_path('purelib')}\n")
+    name = f"davos_probe_{version.replace('.', '_')}"
+    wheel = local_wheel(tmp_path / "wheels", name)
+    conf = tmp_path / "pip.conf"
+    conf.write_text(f"[global]\npython = {other_python}\nno-index = true\n")
+    monkeypatch.setenv("PIP_CONFIG_FILE", str(conf))
+    monkeypatch.setattr(config, "_pip_executable", str(pip_python.with_name("pip" + (".exe" * (os.name == "nt")))))
+    monkeypatch.setattr(config, "_pip_executable_explicit", True)
+    pip = PipInstaller()
+    assert pip._version()[0] == Version(version)
+    before = tree_state(other)
+    cmd = pip._command([str(wheel)], target, (), [])
+    runner = cmd.index(_VENV_RUNNER)
+    variable = 'os.environ["_PIP_RUNNING_IN_SUBPROCESS"] = "1"\n'
+    assert variable in _VENV_RUNNER
+    unaware = [*cmd[:runner], _VENV_RUNNER.replace(variable, ""), *cmd[runner + 1:]]
+    with pytest.raises(InstallerError, match="davos stopped pip: it was about to run with") as exc:
+        pip._run(unaware, live=False)
+    assert str(other_python) in str(exc.value)
+    assert tree_state(other) == before and name not in str(installed_versions(target, own_only=True))
+    assert [c.new_version for c in pip.dry_run([str(wheel)], target, ()).changes] == ["1.0"]
+    pip.install([str(wheel)], target, (), live=False)
+    assert installed_versions(target, own_only=True)[name.replace("_", "-")] == "1.0"
+    assert tree_state(other) == before
