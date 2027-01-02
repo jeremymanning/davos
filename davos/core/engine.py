@@ -1229,7 +1229,7 @@ def _install(request: SmuggleRequest) -> InstallPlan | None:
         commit = checkout_commit(checkout)
         if commit is not None:
             _checkouts[checkout] = commit
-    if config.confirm_install:
+    if config.confirm_install and not onion.options.get("no_input"):
         prompt = f"davos will install into {_where(target)}:\n{plan.describe()}\nProceed?"
         if not core.prompt_input(prompt, default="y"):
             raise SmugglerError(f"package {request.top_name!r} not installed")

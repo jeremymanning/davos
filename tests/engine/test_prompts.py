@@ -26,6 +26,7 @@ from .helpers import (
     run_in_session_kernel,
     start_jupyter_server,
 )
+from .test_namespaces import _wheel
 
 KERNELS = ["python3", "colab"]
 
@@ -171,6 +172,24 @@ def test_smuggle_confirm_install_no_raises(env, kernel):
     out, prompts = run_in_kernel_with_input(cells, env, ["n"], timeout=300, kernel_name=kernel)
     assert out.split() == ["SmugglerError", "ok"]
     assert len(prompts) == 1 and "termcolor" in prompts[0], f"Expected one prompt naming termcolor: {prompts!r}"
+
+
+def test_no_input_overrides_confirm_install(env, kernel, tmp_path):  # R30-F5
+    """`--no-input` turns the question off for its own smuggle only, as the README says."""
+    for name in ("quiet", "asked"):
+        _wheel(tmp_path, f"davos_{name}", "1.0", {f"davos_{name}.py": "VERSION = '1.0'\n"})
+    options = f"--no-index --find-links={tmp_path}"
+    cells = [
+        "import davos\ndavos.suppress_stdout = True\ndavos.confirm_install = True",
+        f"smuggle davos_quiet  # pip: davos_quiet --no-input {options}",
+        "print(davos_quiet.VERSION, davos.confirm_install)",
+        f"smuggle davos_asked  # pip: davos_asked {options}",
+        "print(davos_asked.VERSION)",
+    ]
+    out, prompts = run_in_kernel_with_input(cells, env, ["y"], timeout=300, kernel_name=kernel)
+    assert out.split() == ["1.0", "True", "1.0"]
+    assert len(prompts) == 1 and "davos-asked" in prompts[0] and "quiet" not in prompts[0], prompts
+    assert prompts[0].rstrip().endswith("[Y/n]")  # (as the README says)
 
 
 def test_remove_user_cancels(env, kernel):

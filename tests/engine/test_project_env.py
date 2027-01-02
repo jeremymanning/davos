@@ -170,6 +170,22 @@ def test_conda_kind_project(davos_wheel, conda_exe, conda_target, run_script):
     assert r.stdout.strip() == "conda True", r.stderr
 
 
+@pytest.mark.parametrize("flavor", ["conda", "mamba"])
+def test_conda_project_without_docstrings(flavor, davos_wheel, conda_target, run_script, request):  # R30-F7
+    """`PYTHONOPTIMIZE=2` reaches conda (itself in Python) and mamba too: a conda Project is made, and installed into."""
+    exe = request.getfixturevalue(f"{flavor}_exe")
+    py = conda_target("conda").python
+    _pip_install(davos_wheel, py)
+    r = run_script(
+        "import davos, sys\ndavos.suppress_stdout = True\n"
+        f"found = davos.smuggle('tabulate', '{flavor}: tabulate=0.9.0 -c conda-forge --override-channels')\n"
+        "print(sys.flags.optimize, davos.project.kind, found.__version__, found.__file__.startswith(str(davos.project.env_dir)))",
+        python=py,
+        env={f"{flavor.upper()}_EXE": str(exe), "PYTHONOPTIMIZE": "2"},
+    )
+    assert r.stdout.strip() == "2 conda 0.9.0 True", r.stderr
+
+
 def test_conda_project_refuses_the_base_environment(davos_wheel, conda_exe, conda_target, run_script):
     """A Project env path that is (samefile) the conda base is never created into or cleared.
 

@@ -50,15 +50,16 @@ def _set_custom_showsyntaxerror():
         return
 
     ipy_shell = config.ipython_shell
+    # (under `python -OO`, there are no docstrings)
     new_doc = textwrap.dedent(f"""\
         {' METHOD UPDATED BY DAVOS PACKAGE '.center(72, '=')}
         
-        {textwrap.indent(_showsyntaxerror_davos.__doc__, '    ')}
+        {textwrap.indent(_showsyntaxerror_davos.__doc__ or '', '    ')}
 
         {' ORIGINAL DOCSTRING: '.center(72, '=')}
         
         
-        {ipy_shell.showsyntaxerror.__doc__}""")
+        {ipy_shell.showsyntaxerror.__doc__ or ''}""")
 
     _showsyntaxerror_davos.__doc__ = new_doc
     config._ipy_showsyntaxerror_orig = ipy_shell.showsyntaxerror

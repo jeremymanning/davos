@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
 import sys
 
 import pytest
@@ -11,6 +13,7 @@ from davos.core.core import parse_line
 from davos.core.transform import transform_lines
 
 from .helpers import ipython_script, run_in_kernel
+from .test_namespaces import _wheel
 
 CELL = (
     "smuggle os.path as osp\nsmuggle textwrap\n"
@@ -33,6 +36,65 @@ def test_ipython_below_floor_degrades(ipython_venv, run_script):
     )
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip().endswith("Python") and "IPython>=7.34" in r.stderr
+
+
+@pytest.mark.parametrize("option", ["-O", "-OO"])
+def test_import_without_docstrings(option, nb_env, tmp_path):  # R30-F7
+    """`import davos` in a terminal IPython whose Python drops asserts (`-O`) and docstrings (`-OO`)."""
+    cmd = [sys.executable, option, "-m", "IPython", "--no-banner", "-c",
+           "import davos; print('IMPORTED', davos.config.environment, __debug__)"]
+    r = subprocess.run(cmd, capture_output=True, text=True, env=nb_env | {"IPYTHONDIR": str(tmp_path / "ipython")},
+                       check=False)
+    assert "IMPORTED IPython>=7.0 False" in r.stdout and "Error" not in r.stdout + r.stderr, r.stdout + r.stderr
+
+
+@pytest.mark.usefixtures("uv_exe")
+def test_smuggling_without_docstrings(nb_env, tmp_path):  # R30-F7
+    """A kernel with `PYTHONOPTIMIZE=2`: installs, conflicts, child processes, Projects."""
+    index = tmp_path / "index"
+    index.mkdir()
+    for version in ("1.0", "2.0"):
+        _wheel(index, "gadget", version, {"gadget.py": f'"""A docstring."""\nVERSION = {version!r}\n'})
+    _wheel(index, "nspart", "1.0", {"nsopt/part.py": "VERSION = '1.0'\n"})
+    options = f"--no-index --find-links={index}"
+    out = run_in_kernel([
+        "import davos, json, subprocess, sys\ndavos.suppress_stdout = True\nout = {'optimize': sys.flags.optimize}",
+        f"smuggle gadget  # pip: gadget==1.0 {options}\npart = smuggle nsopt.part  # uv: nspart {options}",
+        "try:\n"
+        f"    smuggle gadget  # pip: gadget==2.0 {options}\n"
+        "except Exception as e:\n"
+        "    out['conflict'] = type(e).__name__",
+        "child = subprocess.run([sys.executable, '-c', 'import gadget; print(gadget.__file__)'], capture_output=True, text=True)\n"
+        "out['found'] = [gadget.VERSION, gadget.__doc__, part.VERSION, child.stdout.strip() == gadget.__file__]\n"
+        "davos.project.rename('renamed')\n"
+        "out['renamed'] = [davos.project.name, sorted(davos.project.installed_packages)]\n"
+        "davos.project.remove(yes=True)\n"
+        "out['removed'] = davos.project.env_exists()\n"
+        "print(json.dumps(out))",
+    ], nb_env | {"PYTHONOPTIMIZE": "2"}, timeout=300)
+    packages = [["gadget", "1.0"], ["nspart", "1.0"]]
+    found = json.loads(out.splitlines()[-1])
+    own = [package for package in found["renamed"][1] if package in packages]  # (a conda Project has pip too)
+    assert own == packages
+    assert found == {
+        "optimize": 2, "conflict": "ImportedPackageConflictError", "found": ["1.0", None, "1.0", True],
+        "renamed": ["renamed", found["renamed"][1]], "removed": False,
+    }
+
+
+def test_syntax_errors_without_docstrings(run_script):  # R30-F7
+    """davos's own are shown with a traceback, others as IPython shows them, and its `showsyntaxerror` has a docstring."""
+    r = run_script(ipython_script("pass", epilogue="""
+print('DOC', 'None' in sh.showsyntaxerror.__doc__, 'METHOD UPDATED BY DAVOS PACKAGE' in sh.showsyntaxerror.__doc__)
+for code in ('smuggle a  # pip: a --user', 'x = = 1'):
+    print('CELL')
+    print('FAILED', type(sh.run_cell(code).error_before_exec).__name__)
+"""), env={"PYTHONOPTIMIZE": "2", "NO_COLOR": "1"})
+    assert r.returncode == 0, r.stderr
+    doc, own, other = r.stdout.split("CELL\n")
+    assert doc.split() == ["DOC", "False", "True"]
+    assert "Traceback" in own and "'--user' is reserved by davos" in own and "FAILED OnionArgumentError" in own
+    assert "Traceback" not in other and "invalid syntax" in other and "FAILED SyntaxError" in other
 
 
 def test_transform_lines_keeps_non_smuggle_multiline():
