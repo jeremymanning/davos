@@ -904,3 +904,25 @@ def test_make_pins_reproduces_committed_files(tmp_path):
     assert (tmp_path / "colab-pins.txt").read_text() == (HERE / "colab-pins.txt").read_text()
     pins = (HERE / "colab-pins.txt").read_text().splitlines()
     assert "ipython==7.34.0" in pins and not [p for p in pins if " @ " in p or p.startswith("#")]
+
+
+def test_joblib_workers_get_the_projects_version(tmp_path):
+    """Child processes see the Project before Colab's own packages, which have another version of scipy; also after a restart."""
+    _colab_spec_dir()
+    cells = [
+        "import davos",
+        "from importlib.metadata import distribution\nfrom packaging.version import Version\n"
+        "there = distribution('scipy').version\nprint('BESIDE', there)",
+        "smuggle scipy  # pip: scipy==1.16.2\nsmuggle joblib  # pip: joblib",
+        "def version(_):\n    import os, scipy\n    return scipy.__version__, scipy.__file__, os.getpid()\n"
+        "found = joblib.Parallel(n_jobs=2)(joblib.delayed(version)(i) for i in range(4))\n"
+        "import os\nprint('WORKERS', {v for v, _, _ in found}, {file for _, file, _ in found} == {scipy.__file__},\n"
+        "      os.getpid() not in {pid for _, _, pid in found}, scipy.__file__.startswith(str(davos.project.env_dir)))",
+    ]
+    with Kernel(_kernel_env(tmp_path), KERNEL) as k:
+        first = k.run(cells, timeout=600)
+        k.restart(now=True)
+        again = k.run(cells, timeout=600)
+    assert "BESIDE 1.16.3" in first, first
+    for out in (first, again):
+        assert "WORKERS {'1.16.2'} True True True" in out, out

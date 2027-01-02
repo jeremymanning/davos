@@ -7,6 +7,8 @@ import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 
+from davos.core.children import without_project
+
 __all__ = ["run_command"]
 
 
@@ -25,7 +27,7 @@ def run_command(
     set.
     """
     args = [os.fspath(c) for c in cmd]
-    full_env = dict(os.environ if env is None else env)
+    full_env = without_project(os.environ if env is None else env)
     full_env["PYTHONIOENCODING"] = "utf-8"
     if not live:
         result = subprocess.run(

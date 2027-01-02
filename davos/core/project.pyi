@@ -29,6 +29,7 @@ def _davos_config_dir() -> PosixPath: ...
 _DAVOS_HOME_AT_IMPORT: Final[str | None]
 DAVOS_CONFIG_DIR: Final[PosixPath]
 DAVOS_PROJECT_DIR: Final[PosixPath]
+_CHILDREN_DIR: Final[PosixPath]
 PATHSEP: Final[Literal['/', '\\']]
 PATHSEP_REPLACEMENT: Final[Literal['___']]
 ENV_DIRNAME: Final[Literal['env']]

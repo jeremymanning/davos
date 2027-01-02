@@ -39,6 +39,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from davos.core import consent, restart
+from davos.core.children import without_project
 from davos.core.exceptions import (
     ImportedPackageConflictError,
     InstallerError,
@@ -593,6 +594,7 @@ def _colab_kernel_modules() -> frozenset[str]:
         result = subprocess.run(
             [sys.executable, "-P", "-c", _COLAB_KERNEL_MODULES_CODE],
             capture_output=True, text=True, check=True, timeout=_COLAB_KERNEL_MODULES_TIMEOUT,
+            env=without_project(os.environ),
         )
         document: object = json.loads(result.stdout.strip().splitlines()[-1])
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):

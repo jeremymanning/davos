@@ -164,6 +164,11 @@ user's operating system and contains no `:` or `\`. This is useful for multi-not
 dependencies (without needing to duplicate each package installation for each
 notebook).
 
+Child processes that run the same Python (e.g., `joblib` workers started with
+`n_jobs=2`, `multiprocessing`, or `!python script.py`) see the active Project's
+packages too. `pip`, `conda`, and `mamba` commands run from a notebook (e.g.,
+`%pip install`) don't, and work on the runtime environment as usual.
+
 If you prefer, you can also disable `davos`'s virtual environment
 infrastructure by setting `davos.project` to `None`. Doing so will cause any
 packages installed by `davos` to affect the notebook's runtime environment, so

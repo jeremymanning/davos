@@ -96,6 +96,7 @@ from pathlib import Path
 from packaging.utils import canonicalize_name
 
 from davos import config
+from davos.core.children import share_project, stop_sharing, take_inherited
 from davos.core.core import prompt_input
 from davos.core.exceptions import (
     DavosProjectError,
@@ -197,6 +198,8 @@ def _davos_config_dir():
 _DAVOS_HOME_AT_IMPORT = os.environ.get('DAVOS_HOME')
 DAVOS_CONFIG_DIR = _davos_config_dir()
 DAVOS_PROJECT_DIR = DAVOS_CONFIG_DIR.joinpath('projects')
+# what child processes run to see the active Project (`davos.core.children`)
+_CHILDREN_DIR = DAVOS_CONFIG_DIR.joinpath('child-processes')
 PATHSEP = os.sep               # '/' for Unix, '\' for Windows
 PATHSEP_REPLACEMENT = "___"    # safe replacement for os.sep in dir name
 ENV_DIRNAME = 'env'
@@ -1190,6 +1193,7 @@ class Project(metaclass=ProjectChecker):
         self._process_pth_files()
         importlib.invalidate_caches()
         self._link_namespaces()
+        share_project(_CHILDREN_DIR, self.site_packages_dir, self.name, _atomic_write)
 
     def _link_namespaces(self):
         """
@@ -1373,6 +1377,8 @@ class Project(metaclass=ProjectChecker):
         `__path__` of namespace packages.
         """
         added = self._added_paths
+        if added:
+            stop_sharing(_CHILDREN_DIR, Path(added[0]))
         for entry in added:
             try:
                 sys.path.remove(entry)
@@ -2786,9 +2792,13 @@ def use_default_project():
     IPython shell, it is "ipython-shell", shared by all
     IPython shell instances. In a Python script, it is a project named
     for the script's path; in other plain Python sessions, it is
-    "python-shell".
+    "python-shell". A worker process that a library started (e.g.,
+    joblib's) uses the Project of the process that started it.
     """
+    inherited = take_inherited()
     proj_name = default_project_name()
+    if inherited is not None and config._ipython_shell is None:
+        proj_name = inherited
     if (
             proj_name == "davos-fallback" and
             non_notebook_session() is not None and
