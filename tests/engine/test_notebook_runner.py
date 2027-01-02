@@ -210,7 +210,9 @@ def test_workflow_required_tools_are_known():
     from .helpers import KNOWN_TOOLS
 
     text = (REPO / ".github" / "workflows" / "ci-tests.yml").read_text()
-    for value in re.findall(r"DAVOS_REQUIRE_TOOLS:\s*(\S+)", text):
+    values = re.findall(r"DAVOS_REQUIRE_TOOLS:\s*(\S+)", text)
+    assert values
+    for value in values:
         assert set(value.split(",")) <= set(KNOWN_TOOLS), value
 
 
@@ -218,12 +220,15 @@ def test_workflows_pin_third_party_actions_by_commit():
     """F11: an action outside GitHub's own `actions/` is pinned to a full commit SHA, its tag in a comment."""
     import re
 
+    pinned = []
     for workflow in sorted((REPO / ".github" / "workflows").glob("*.yml")):
         for line in workflow.read_text().splitlines():
             m = re.match(r"\s*-?\s*uses:\s*([^@\s]+)@(\S+)(.*)$", line)
             if m is None or m[1].startswith("actions/"):
                 continue
             assert re.fullmatch(r"[0-9a-f]{40}", m[2]) and re.fullmatch(r"\s+# v\d+(\.\d+)*", m[3]), (workflow.name, line)
+            pinned.append(m[1])
+    assert pinned
 
 
 def test_ci_lints_every_workflow():

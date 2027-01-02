@@ -368,10 +368,10 @@ def test_conda_package_named_unlike_its_python_dist_conflicts(conda_davos_python
                    "try:\n    davos.smuggle('msgpack', 'conda: msgpack-python=1.0.7')\n"
                    "except ImportedPackageConflictError as e:\n"
                    "    print('CONFLICT', [c.name for c in e.conflicts])\n"
-                   "print(msgpack.version)",
+                   "print('INSTALLED', [name for name, _ in davos.project.installed_packages if 'msgpack' in name])",
                    python=conda_davos_python)
     assert "CONFLICT ['msgpack']" in r.stdout, r.stderr
-    assert "(1, 0, 7)" not in r.stdout.strip().splitlines()[-1]
+    assert r.stdout.strip().splitlines()[-1] == "INSTALLED []"
 
 
 @pytest.mark.parametrize("flavor", ["conda", "mamba"])

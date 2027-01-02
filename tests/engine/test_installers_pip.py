@@ -451,7 +451,7 @@ def test_pips_python_setting_in_a_conda_project_with_old_and_new_pip(
     with pytest.raises(InstallerError, match="davos stopped pip: it was about to run with") as exc:
         pip._run(unaware, live=False)
     assert str(other_python) in str(exc.value)
-    assert tree_state(other) == before and name not in str(installed_versions(target, own_only=True))
+    assert tree_state(other) == before and name.replace("_", "-") not in installed_versions(target, own_only=True)
     assert [c.new_version for c in pip.dry_run([str(wheel)], target, ()).changes] == ["1.0"]
     pip.install([str(wheel)], target, (), live=False)
     assert installed_versions(target, own_only=True)[name.replace("_", "-")] == "1.0"
