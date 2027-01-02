@@ -19,7 +19,7 @@ from davos.core.installers import get_installer
 from davos.core.installers.base import InstallPlan, PlannedChange
 from davos.core.onion import Onion
 
-from .helpers import REPO, create_conda_env, git_project, parent_version
+from .helpers import create_conda_env, git_project, parent_version, run_installer
 
 
 def test_function_installs_into_script_project(run_script, tmp_path):
@@ -318,13 +318,12 @@ def test_check_landed_ignores_parent_visible_packages(venv_target, tmp_path):
 
 
 @pytest.fixture(scope="module")
-def conda_davos_python(tmp_path_factory, conda_exe):
+def conda_davos_python(tmp_path_factory, conda_exe, davos_wheel):
     """A conda-forge Python 3.11 (with pip and msgpack-python) that has davos installed."""
     prefix = tmp_path_factory.mktemp("conda-davos") / "env"
     create_conda_env(conda_exe, prefix, ["python=3.11", "pip", "msgpack-python"])
     python = prefix / ("python.exe" if os.name == "nt" else "bin/python")
-    subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", str(REPO)],
-                   check=True, capture_output=True, text=True)
+    run_installer([str(python), "-m", "pip", "install", "--disable-pip-version-check", str(davos_wheel)])
     return python
 
 
@@ -891,7 +890,7 @@ def test_modules_of_one_distribution_are_those_of_all():
     assert engine._modules_of("davos-no-such-dist") == by_dist
 
 
-def _python_with_davos(version: str, folder: Path, uv: Path) -> Path | None:
+def _python_with_davos(davos_wheel: Path, version: str, folder: Path, uv: Path) -> Path | None:
     """A virtual environment of Python `version` with davos (`None` if that Python isn't installed here)."""
     if subprocess.run([str(uv), "python", "find", "--no-config", "--no-python-downloads", "--system", version],
                       capture_output=True, check=False).returncode:
@@ -899,12 +898,11 @@ def _python_with_davos(version: str, folder: Path, uv: Path) -> Path | None:
     python = folder / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     subprocess.run([str(uv), "venv", "--no-config", "--no-python-downloads", "-q", "--python", version, "--seed", str(folder)],
                    check=True)
-    subprocess.run([str(uv), "pip", "install", "--no-config", "-q", "--python", str(python), str(REPO), "six==1.16.0"],
-                   check=True)
+    run_installer([str(uv), "pip", "install", "--no-config", "-q", "--python", str(python), str(davos_wheel), "six==1.16.0"])
     return python
 
 
-def test_incomplete_metadata_never_stops_a_smuggle(uv_exe, run_script, tmp_path):  # R21-M3
+def test_incomplete_metadata_never_stops_a_smuggle(davos_wheel, uv_exe, run_script, tmp_path):  # R21-M3
     """What an interrupted install leaves behind, in the environment and in the Project: a smuggle that needs no
     install works, and so does everything else that reads metadata (and no warning is given, e.g. as an error).
 
@@ -940,7 +938,7 @@ davos.project = None
 print(davos.smuggle('six', 'pip: six').__version__, 'nover' in engine.installed_view())
 """
     versions = dict.fromkeys(["{}.{}".format(*sys.version_info), "3.11", "3.12", "3.13", "3.14", "3.15"])
-    pythons = {v: _python_with_davos(v, tmp_path / v, uv_exe) for v in versions}
+    pythons = {v: _python_with_davos(davos_wheel, v, tmp_path / v, uv_exe) for v in versions}
     assert list(pythons.values())[0] is not None
     for version, python in pythons.items():
         if python is not None:

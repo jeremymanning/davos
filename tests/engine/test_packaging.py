@@ -1,6 +1,13 @@
 import subprocess
+import sys
+import zipfile
 from importlib import metadata
 from pathlib import Path
+
+import pytest
+
+from .helpers import run_installer
+
 REPO = Path(__file__).resolve().parents[2]
 
 def test_version():
@@ -21,6 +28,20 @@ def test_legacy_files_removed():
     assert not (REPO / "setup.cfg").exists()
     assert not (REPO / "davos/implementations/ipython_pre7.py").exists()
     assert not (REPO / "tests/test_ipython_pre7.ipynb").exists()
+
+
+def test_davos_wheel_is_the_working_tree(davos_wheel):
+    """What the tests install has exactly the modules and stubs of `davos/`, as they are now."""
+    with zipfile.ZipFile(davos_wheel) as wheel:
+        built = {n: wheel.read(n) for n in wheel.namelist() if n.startswith("davos/")}
+    assert built == {p.relative_to(REPO).as_posix(): p.read_bytes() for p in (REPO / "davos").rglob("*")
+                     if p.suffix in (".py", ".pyi") or p.name == "py.typed"}
+
+
+def test_a_failed_install_shows_the_installers_message(tmp_path):
+    missing = tmp_path / "missing-1.0-py3-none-any.whl"
+    with pytest.raises(AssertionError, match="exited with 1:\n(?s:.)*ERROR: .*missing-1.0-py3-none-any.whl"):
+        run_installer([sys.executable, "-m", "pip", "install", "--target", str(tmp_path / "target"), str(missing)])
 
 
 # F7: a user's type-checked script, against davos as a user installs it (a

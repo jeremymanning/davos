@@ -31,6 +31,24 @@ from jupyter_client.manager import KernelManager, start_new_kernel
 REPO = Path(__file__).resolve().parents[2]
 
 
+def run_installer(cmd: Sequence[str], **kwargs: Any) -> None:
+    """Run a pip, uv or conda command; if it fails, so does the test, with everything the command printed."""
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False, **kwargs)
+    assert r.returncode == 0, f"{' '.join(cmd)} exited with {r.returncode}:\n{r.stdout}"
+
+
+def build_davos_wheel(folder: Path) -> Path:
+    """Build a wheel of the working tree's davos, as it is now, in `folder` (see the `davos_wheel` fixture)."""
+    source = folder / "source"
+    shutil.copytree(REPO / "davos", source / "davos", ignore=shutil.ignore_patterns("__pycache__"))
+    for name in ("pyproject.toml", "README.md", "LICENSE"):
+        shutil.copy2(REPO / name, source)
+    run_installer([sys.executable, "-m", "pip", "wheel", "--disable-pip-version-check", "--no-deps",
+                   "--wheel-dir", str(folder / "dist"), str(source)])
+    (wheel,) = (folder / "dist").iterdir()
+    return wheel
+
+
 def create_conda_env(exe: Path, prefix: Path, specs: Sequence[str]) -> None:
     """Create a conda-forge environment at `prefix` with `exe` (conda or mamba), as davos does.
 
@@ -46,12 +64,9 @@ def create_conda_env(exe: Path, prefix: Path, specs: Sequence[str]) -> None:
     if mamba:
         (prefix / "conda-meta").mkdir(parents=True)
         (prefix / "conda-meta" / "history").touch()
-    subprocess.run(
+    run_installer(
         [str(exe), "install" if mamba else "create", "--prefix", str(prefix), "--yes", "--quiet",
          "--override-channels", "--channel", "conda-forge", *specs],
-        check=True,
-        capture_output=True,
-        text=True,
         env={**os.environ, **CONDA_SET_ENV},
     )
 

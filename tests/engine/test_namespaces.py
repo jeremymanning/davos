@@ -15,7 +15,7 @@ import pytest
 from davos.core import engine
 from davos.core.namespaces import is_shared_init
 
-from .helpers import REPO
+from .helpers import run_installer
 
 PKGUTIL = "__path__ = __import__('pkgutil').extend_path(__path__, __name__)\n"
 PKG_RESOURCES = ("try:\n    import pkg_resources\n    pkg_resources.declare_namespace(__name__)\n"
@@ -122,14 +122,13 @@ def wheels(tmp_path_factory) -> Path:
 
 
 @pytest.fixture(scope="module")
-def ns_python(tmp_path_factory, wheels) -> Path:
+def ns_python(tmp_path_factory, davos_wheel, wheels) -> Path:
     """A Python with davos and the `installed/` wheels."""
     venv = tmp_path_factory.mktemp("ns-python") / "venv"
     subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
     python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    for what in ([str(REPO)], ["--no-index", *map(str, sorted((wheels / "installed").iterdir()))]):
-        subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", *what],
-                       check=True, capture_output=True, text=True)
+    for what in ([str(davos_wheel)], ["--no-index", *map(str, sorted((wheels / "installed").iterdir()))]):
+        run_installer([str(python), "-m", "pip", "install", "--disable-pip-version-check", *what])
     return python
 
 
@@ -665,14 +664,13 @@ def test_is_shared_init(tmp_path, source, shared):
 # what a distribution's own `.pth` file imports when Python starts
 # ----------------------------------------------------------------------
 @pytest.fixture(scope="module")
-def old_setuptools_python(tmp_path_factory) -> Path:
+def old_setuptools_python(tmp_path_factory, davos_wheel) -> Path:
     """A Python with davos and a setuptools whose `.pth` file imports `_distutils_hack`."""
     venv = tmp_path_factory.mktemp("old-setuptools") / "venv"
     subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
     python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    for what in (str(REPO), "setuptools==69.5.1"):
-        subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", what], check=True,
-                       capture_output=True, text=True)
+    for what in (str(davos_wheel), "setuptools==69.5.1"):
+        run_installer([str(python), "-m", "pip", "install", "--disable-pip-version-check", what])
     return python
 
 

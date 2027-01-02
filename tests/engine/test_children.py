@@ -38,9 +38,9 @@ def check():
 
 
 @pytest.fixture(scope="module")
-def child_python(tmp_path_factory) -> Path:
+def child_python(tmp_path_factory, davos_wheel) -> Path:
     """A Python with davos in an environment of its own."""
-    return _python_with_davos(tmp_path_factory.mktemp("child-python") / "venv")
+    return _python_with_davos(davos_wheel, tmp_path_factory.mktemp("child-python") / "venv")
 
 
 @pytest.fixture
@@ -298,7 +298,7 @@ for new, then in (('/x' + sep + ours, '/x' + (sep + value if value else '')),
 
 
 @pytest.mark.skipif(os.name == "nt", reason="there, each build has a folder of its own")
-def test_another_build_of_the_same_version(run, links, tmp_path):
+def test_another_build_of_the_same_version(run, links, davos_wheel, tmp_path):
     """R26-M4: the free-threaded Python, in the same prefix, can't load the Project's extension modules."""
     uv = find_uv()
     if uv is None:
@@ -310,7 +310,7 @@ def test_another_build_of_the_same_version(run, links, tmp_path):
     # as Linux distributions have them: side by side
     for path in [threaded / "bin/python3.13t", *(threaded / "lib").glob("*3.13t*")]:
         path.rename(root / path.relative_to(threaded))
-    python = _python_with_davos(tmp_path / "venv", base=root / "bin/python3.13")
+    python = _python_with_davos(davos_wheel, tmp_path / "venv", base=root / "bin/python3.13")
     subprocess.run([str(root / "bin/python3.13t"), "-m", "venv", "--without-pip", str(tmp_path / "venv")], check=True)
     out = run(f"""
 {_gadget(links, '1.0')}

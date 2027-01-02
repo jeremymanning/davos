@@ -23,7 +23,7 @@ import pytest
 from davos.core.installers.sources import Source, _end_group, _remote_commit, parse_direct, same_source, source_from
 from davos.core.installers.uv import MIN_UV_VERSION
 
-from .helpers import REPO
+from .helpers import run_installer
 from .test_namespaces import _wheel
 
 INSTALLERS = ["pip", "uv"]
@@ -96,29 +96,28 @@ def repo(tmp_path) -> Repo:
     return Repo(tmp_path / "repo")
 
 
-def _python_with_davos(folder: Path, *pip: str, base: Path | str = sys.executable) -> Path:
+def _python_with_davos(davos_wheel: Path, folder: Path, *pip: str, base: Path | str = sys.executable) -> Path:
     subprocess.run([str(base), "-m", "venv", str(folder)], check=True)
     python = folder / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    for what in ([str(REPO)], pip):
+    for what in ([str(davos_wheel)], pip):
         if what:
-            subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", *what], check=True,
-                           capture_output=True, text=True)
+            run_installer([str(python), "-m", "pip", "install", "--disable-pip-version-check", *what])
     return python
 
 
 @pytest.fixture(scope="module")
-def src_python(tmp_path_factory) -> Path:
+def src_python(tmp_path_factory, davos_wheel) -> Path:
     """A Python with davos and the pip that comes with it."""
-    return _python_with_davos(tmp_path_factory.mktemp("src-python") / "venv")
+    return _python_with_davos(davos_wheel, tmp_path_factory.mktemp("src-python") / "venv")
 
 
 @pytest.fixture(scope="module")
-def new_pip_python(tmp_path_factory) -> Path:
+def new_pip_python(tmp_path_factory, davos_wheel) -> Path:
     """A Python with davos and a pip that knows every form of `name[extra] @ <url>`.
 
     pip before 24.1 refuses it with `git+file:`, and pip before 25.3 after `-e`.
     """
-    return _python_with_davos(tmp_path_factory.mktemp("new-pip") / "venv", "pip>=25.3")
+    return _python_with_davos(davos_wheel, tmp_path_factory.mktemp("new-pip") / "venv", "pip>=25.3")
 
 
 PRELUDE = """
@@ -630,9 +629,9 @@ def test_extra_of_a_direct_reference(src_run, new_pip_python, repo, tmp_path, in
         assert res["n"] == 0
 
 
-def test_direct_reference_that_an_older_pip_refuses(src_run, repo, tmp_path):
+def test_direct_reference_that_an_older_pip_refuses(src_run, davos_wheel, repo, tmp_path):
     """R24-M1: its own error is shown."""
-    python = _python_with_davos(tmp_path / "old-pip", "pip==24.0")
+    python = _python_with_davos(davos_wheel, tmp_path / "old-pip", "pip==24.0")
     res = src_run(f"import davos\nout['git'] = smuggle('pip: samever[widget] @ {repo.at(repo.c2)}')\n"
                   f"out['editable'] = smuggle('pip: -e samever[widget] @ {repo.folder.as_uri()}')", python=python)
     assert {kind for kind, _ in res.values()} == {"InstallerError"}

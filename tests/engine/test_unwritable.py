@@ -16,7 +16,7 @@ from davos.core.exceptions import InstallerError
 from davos.core.installers import get_installer
 from davos.core.installers.base import InstallTarget
 
-from .helpers import REPO, git_project
+from .helpers import git_project, run_installer
 
 pytestmark = pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permissions, not root")
 
@@ -54,7 +54,7 @@ def unwritable(folder: Path) -> Iterator[None]:
 
 
 @pytest.fixture(scope="module")
-def shared_python(tmp_path_factory) -> Path:
+def shared_python(tmp_path_factory, davos_wheel) -> Path:
     """A Python with pip and davos that sees the per-user site, as a system-wide one does.
 
     (A venv with `--system-site-packages`: pip falls back to the per-user
@@ -64,8 +64,8 @@ def shared_python(tmp_path_factory) -> Path:
     env = {**os.environ, "PYTHONUSERBASE": str(base / "user-base")}
     subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(base / "venv")], check=True, env=env)
     python = base / "venv" / "bin" / "python"
-    subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", "--ignore-installed", str(REPO)],
-                   check=True, capture_output=True, text=True, env=env)
+    run_installer([str(python), "-m", "pip", "install", "--disable-pip-version-check", "--ignore-installed",
+                   str(davos_wheel)], env=env)
     return python
 
 

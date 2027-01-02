@@ -16,7 +16,9 @@ import pytest
 
 from davos.core.installers.base import InstallTarget
 
-from .helpers import IDE_ENV_VARS, REPO, create_conda_env, installer_command, make_notebook, require_or_skip
+from .helpers import (
+    IDE_ENV_VARS, build_davos_wheel, create_conda_env, installer_command, make_notebook, require_or_skip, run_installer,
+)
 
 if TYPE_CHECKING:
     from davos.core.project import ConcreteProject
@@ -34,34 +36,35 @@ if sys.platform == "darwin" and not os.environ.get("PYTEST_DEBUG_TEMPROOT"):
 
 
 @pytest.fixture(scope="session")
-def plain_venv(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def davos_wheel(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The davos that tests install: a wheel of the working tree, uncommitted changes included.
+
+    Built once per session, from a copy. setuptools builds in the source
+    folder, so installs of the checkout itself that run at the same time
+    break each other, and modules left in its `build/lib` get installed.
+    """
+    return build_davos_wheel(tmp_path_factory.mktemp("davos-wheel"))
+
+
+@pytest.fixture(scope="session")
+def plain_venv(tmp_path_factory: pytest.TempPathFactory, davos_wheel: Path) -> Path:
     """A venv with davos installed (non-editable) and no pip, no IPython."""
     venv = tmp_path_factory.mktemp("plain-venv") / "venv"
     subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
     bindir = "Scripts" if os.name == "nt" else "bin"
     python = venv / bindir / ("python.exe" if os.name == "nt" else "python")
-    subprocess.run(
-        [sys.executable, "-m", "pip", "--python", str(python), "install", str(REPO)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    run_installer([sys.executable, "-m", "pip", "--python", str(python), "install", str(davos_wheel)])
     return python
 
 
 @pytest.fixture
-def scratch_venv(tmp_path: Path) -> Path:
+def scratch_venv(tmp_path: Path, davos_wheel: Path) -> Path:
     """A throwaway venv WITH pip and davos (non-editable); it may receive installs."""
     venv = tmp_path / "scratch-venv"
     subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
     bindir = "Scripts" if os.name == "nt" else "bin"
     python = venv / bindir / ("python.exe" if os.name == "nt" else "python")
-    subprocess.run(
-        [str(python), "-m", "pip", "install", "--disable-pip-version-check", str(REPO)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    run_installer([str(python), "-m", "pip", "install", "--disable-pip-version-check", str(davos_wheel)])
     return python
 
 
@@ -96,7 +99,7 @@ def run_script(tmp_path: Path) -> RunScript:
 
 
 @pytest.fixture(scope="session")
-def ipython_venv(tmp_path_factory: pytest.TempPathFactory) -> Callable[[str], Path]:
+def ipython_venv(tmp_path_factory: pytest.TempPathFactory, davos_wheel: Path) -> Callable[[str], Path]:
     """Factory: a venv with davos plus `spec` (e.g. ``"IPython>=9,<10"``), cached per spec."""
     cache: dict[str, Path] = {}
 
@@ -110,12 +113,7 @@ def ipython_venv(tmp_path_factory: pytest.TempPathFactory) -> Callable[[str], Pa
         subprocess.run([uv, "venv", "--quiet", "--python", sys.executable, str(venv)], check=True)
         bindir = "Scripts" if os.name == "nt" else "bin"
         python = venv / bindir / ("python.exe" if os.name == "nt" else "python")
-        subprocess.run(
-            [uv, "pip", "install", "--quiet", "--python", str(python), str(REPO), spec],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        run_installer([uv, "pip", "install", "--quiet", "--python", str(python), str(davos_wheel), spec])
         cache[spec] = python
         return python
 
@@ -212,12 +210,14 @@ def conda_target(
 
 
 @pytest.fixture(scope="session")
-def conda_parent(tmp_path_factory: pytest.TempPathFactory, conda_exe: Path) -> Callable[[str], Path]:
+def conda_parent(
+    tmp_path_factory: pytest.TempPathFactory, conda_exe: Path, davos_wheel: Path
+) -> Callable[[str], Path]:
     """Factory `(specs)`: the Python of a conda environment with davos installed, cached per `specs`.
 
     The environment (made by conda from conda-forge, under the session's
     temp dir) has `python=<the running X.Y>`, the space-separated conda
-    `specs` and pip; davos is pip-installed into it from this checkout.
+    `specs` and pip; davos is pip-installed into it (`davos_wheel`).
     It stands for a user's conda environment running davos.
     """
     cache: dict[str, Path] = {}
@@ -228,12 +228,7 @@ def conda_parent(tmp_path_factory: pytest.TempPathFactory, conda_exe: Path) -> C
             python_spec = f"python={sys.version_info.major}.{sys.version_info.minor}"
             create_conda_env(conda_exe, prefix, [python_spec, *specs.split(), "pip"])
             python = prefix / ("python.exe" if os.name == "nt" else "bin/python")
-            subprocess.run(
-                [str(python), "-m", "pip", "install", "--disable-pip-version-check", str(REPO)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            run_installer([str(python), "-m", "pip", "install", "--disable-pip-version-check", str(davos_wheel)])
             cache[specs] = python
         return cache[specs]
 

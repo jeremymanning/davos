@@ -27,7 +27,7 @@ from davos.core.installers import get_installer
 from davos.core.project import DAVOS_HOME_ADVICE, METADATA_FILENAME, _filepath_to_safename, _safename_to_filepath, project_dirname
 
 from .helpers import (
-    IDE_ENV_VARS, REPO, make_notebook, read_line, run_in_kernel, run_with_pty, wait_for_file,
+    IDE_ENV_VARS, REPO, make_notebook, read_line, run_in_kernel, run_installer, run_with_pty, wait_for_file,
 )
 
 
@@ -158,9 +158,9 @@ def test_safe_names():
     assert _safename_to_filepath("___a___b___nb") == "/a/b/nb.ipynb"
 
 
-def test_conda_kind_project(conda_exe, conda_target, run_script):
+def test_conda_kind_project(davos_wheel, conda_exe, conda_target, run_script):
     py = conda_target("conda").python
-    _pip_install_davos(py)
+    _pip_install(davos_wheel, py)
     r = run_script(
         "import davos\np = davos.config.project\np.ensure_env()\n"
         "print(p.kind, (p.env_dir / 'conda-meta').is_dir())",
@@ -170,7 +170,7 @@ def test_conda_kind_project(conda_exe, conda_target, run_script):
     assert r.stdout.strip() == "conda True", r.stderr
 
 
-def test_conda_project_refuses_the_base_environment(conda_exe, conda_target, run_script):
+def test_conda_project_refuses_the_base_environment(davos_wheel, conda_exe, conda_target, run_script):
     """A Project env path that is (samefile) the conda base is never created into or cleared.
 
     The link is refused by the location check before the conda base check runs.
@@ -180,7 +180,7 @@ def test_conda_project_refuses_the_base_environment(conda_exe, conda_target, run
     base = conda_root_prefix(conda_exe)
     before = sorted(p.name for p in (base / "conda-meta").iterdir())
     py = conda_target("conda").python
-    _pip_install_davos(py)
+    _pip_install(davos_wheel, py)
     r = run_script(
         "import os, davos\n"
         "from davos.core.exceptions import ProjectEnvironmentError\n"
@@ -198,10 +198,10 @@ def test_conda_project_refuses_the_base_environment(conda_exe, conda_target, run
     assert sorted(p.name for p in (base / "conda-meta").iterdir()) == before
 
 
-def test_conda_project_path_too_long_is_a_clear_error(conda_exe, conda_target, run_script, tmp_path):
+def test_conda_project_path_too_long_is_a_clear_error(davos_wheel, conda_exe, conda_target, run_script, tmp_path):
     """conda can't put an environment at a path over 255 bytes: say so before running conda."""
     py = conda_target("conda").python
-    _pip_install_davos(py)
+    _pip_install(davos_wheel, py)
     long_home = tmp_path / ("h" * 200)
     r = run_script(
         "import davos\n"
@@ -567,10 +567,10 @@ def test_setter_activation_error_restores_old_without_chaining(fresh_project):
         other.remove(yes=True)
 
 
-def test_project_properties_run_no_subprocess(conda_exe, conda_target, run_script):
+def test_project_properties_run_no_subprocess(davos_wheel, conda_exe, conda_target, run_script):
     """`python`, `site_packages_dir`, `kind`, `env_exists()` never start conda/mamba (conda Python)."""
     py = conda_target("conda").python
-    _pip_install_davos(py)
+    _pip_install(davos_wheel, py)
     r = run_script(
         "import sys\n"
         "import davos\n"
@@ -634,11 +634,9 @@ LONG_PARTS = [f"d{i:02d}_abcdefgh" for i in range(16)]
 HASHED_DIRNAME = re.compile(r"[A-Za-z0-9._-]{1,40}-[0-9a-f]{16}")
 
 
-def _pip_install_davos(python: Path | str) -> None:
-    """pip-install davos from this checkout into `python`'s environment; its output only on failure."""
-    r = subprocess.run([sys.executable, "-m", "pip", "--python", str(python), "install", str(REPO)],
-                       capture_output=True, text=True, check=False)
-    assert r.returncode == 0, r.stdout + r.stderr
+def _pip_install(wheel: Path, python: Path | str) -> None:
+    """pip-install `wheel` into `python`'s environment."""
+    run_installer([sys.executable, "-m", "pip", "--python", str(python), "install", str(wheel)])
 
 
 def _kernel_env(**extra: str) -> dict[str, str]:
@@ -1252,10 +1250,10 @@ def test_own_python_never_deletes_or_moves_its_environment(run_script, tmp_path,
     assert not Path(project_python).exists()
 
 
-def test_venv_made_from_a_conda_project_keeps_that_project(conda_exe, conda_target, run_script, tmp_path):  # F3
+def test_venv_made_from_a_conda_project_keeps_that_project(davos_wheel, conda_exe, conda_target, run_script, tmp_path):  # F3
     """The same for a conda Project's Python, and for a venv made with it (its `sys.base_prefix` is the Project)."""
     parent = conda_target("conda").python
-    _pip_install_davos(parent)
+    _pip_install(davos_wheel, parent)
     nb = make_notebook(tmp_path / "gone.ipynb")
     r = run_script(f"import davos\np = davos.Project({str(nb)!r})\np.ensure_env()\nprint(p.kind, p.python)",
                    python=parent, env={"CONDA_EXE": str(conda_exe)})
