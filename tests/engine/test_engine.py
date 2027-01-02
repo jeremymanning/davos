@@ -108,11 +108,14 @@ def test_editable_install_is_importable(run_script, tmp_path):
 
 
 def test_cache_hit_skips_resolution(run_script):
+    # without its metadata, tabulate is not installed: looking it up again would install it again. (Its own files stay: a
+    # module whose files are gone is an error, see test_stale_modules.py.)
     r = run_script("import shutil, davos\ndavos.smuggle('tabulate', 'pip: tabulate==0.9.0 -v')\n"
-                   "shutil.rmtree(davos.config.project.env_dir)\n"
+                   "info = davos.config.project.site_packages_dir / 'tabulate-0.9.0.dist-info'\n"
+                   "shutil.rmtree(info)\n"
                    "davos.smuggle('tabulate', 'pip: --verbose tabulate==0.9.0')\n"
-                   "print(davos.config.project.env_exists(), davos.config.smuggled['tabulate'])")
-    assert r.stdout.strip().splitlines()[-1] == "False pip;tabulate==0.9.0;--verbose"
+                   "print(info.exists(), davos.config.smuggled['tabulate'])")
+    assert r.stdout.strip().splitlines()[-1] == "False pip;tabulate==0.9.0;--verbose", r.stderr
 
 
 def test_dist_name_differs_from_import_name(run_script):
