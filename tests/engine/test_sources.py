@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from davos.core.installers.sources import Source, _remote_commit, parse_direct, same_source, source_from
+from davos.core.installers.sources import Source, _end_group, _remote_commit, parse_direct, same_source, source_from
 from davos.core.installers.uv import MIN_UV_VERSION
 
 from .helpers import REPO
@@ -96,8 +96,8 @@ def repo(tmp_path) -> Repo:
     return Repo(tmp_path / "repo")
 
 
-def _python_with_davos(folder: Path, *pip: str) -> Path:
-    subprocess.run([sys.executable, "-m", "venv", str(folder)], check=True)
+def _python_with_davos(folder: Path, *pip: str, base: Path | str = sys.executable) -> Path:
+    subprocess.run([str(base), "-m", "venv", str(folder)], check=True)
     python = folder / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     for what in ([str(REPO)], pip):
         if what:
@@ -749,3 +749,22 @@ def test_no_git_process_is_left_after_an_interrupt(silent_server):
         stderr = proc.communicate(timeout=30)[1]
     assert "KeyboardInterrupt" in stderr
     assert _wait_for_processes(silent_server, there=False) == []
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, subprocess.TimeoutExpired("git", 1)])
+@pytest.mark.parametrize("collected", [False, True])
+def test_ending_git_that_has_exited_keeps_the_exception(error, collected):
+    """R26-M3: macOS answers EPERM for a group whose processes have all exited."""
+    with subprocess.Popen([sys.executable, "-c", "print('done', flush=True)"], stdout=subprocess.PIPE, text=True,
+                          start_new_session=True) as proc:
+        assert proc.stdout is not None and proc.stdout.read() == "done\n"
+        if collected:
+            proc.wait(30)
+        else:
+            time.sleep(0.5)  # (it has exited, and nobody has asked for its status)
+        with pytest.raises(error if isinstance(error, type) else type(error)):
+            try:
+                raise error
+            except BaseException:
+                _end_group(proc)
+                raise

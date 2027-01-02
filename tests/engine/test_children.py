@@ -14,8 +14,9 @@ from typing import Any
 import pytest
 
 from davos.core.childsite import VARIABLE, _is_package_manager, _program
+from davos.core.installers.uv import find_uv
 
-from .helpers import REPO, Kernel
+from .helpers import REPO, Kernel, require_or_skip
 from .test_namespaces import _wheel
 from .test_sources import _project, _python_with_davos
 
@@ -206,6 +207,126 @@ davos.smuggle('widgetlib', 'pip: -e {two}')
 out['x'] = child('import samever, widgetlib; print(samever.WHERE, widgetlib.WHERE)')
 """)
     assert out["x"] == [0, "editable finder", ""]
+
+
+def _checkouts(folder: Path) -> list[Path]:
+    """Two projects, always version 1.0: one for which setuptools writes a finder, one with a `src` folder."""
+    for name, package, layout in (("widgetlib", "lib", 'packages = ["widgetlib"]\npackage-dir = {widgetlib = "lib"}'),
+                                  ("srclib", "src/srclib", 'package-dir = {"" = "src"}\npackages = ["srclib"]')):
+        (folder / name / package).mkdir(parents=True)
+        (folder / name / package / "__init__.py").write_text(f"WHERE = {folder.name!r}\n")
+        (folder / name / "pyproject.toml").write_text(
+            '[build-system]\nrequires = ["setuptools>=64"]\nbuild-backend = "setuptools.build_meta"\n'
+            f'[project]\nname = "{name}"\nversion = "1.0"\n[tool.setuptools]\n{layout}\n')
+    return [folder / "widgetlib", folder / "srclib"]
+
+
+def test_editable_installs_also_beside_davos(run, child_python, tmp_path):
+    """R26-M1: of two checkouts with one name and version, a child loads the one the notebook does."""
+    beside, mine = _checkouts(tmp_path / "beside"), _checkouts(tmp_path / "mine")
+    pip = [str(child_python), "-m", "pip", "--disable-pip-version-check", "-q"]
+    subprocess.run([*pip, "install", *(f"--editable={folder}" for folder in beside)], check=True)
+    where = "import widgetlib, srclib; print(widgetlib.WHERE, srclib.WHERE)"
+    try:
+        out = run(f"""
+out['before'] = child({where!r})
+davos.smuggle('widgetlib', 'pip: -e {mine[0]}')
+davos.smuggle('srclib', 'pip: -e {mine[1]}')
+import widgetlib, srclib
+out['notebook'] = [widgetlib.WHERE, srclib.WHERE]
+out['child'] = child({where!r})
+here = os.path.dirname(os.path.abspath(__file__))
+out['path'] = [p for p in sys.path if p != here]
+out['child path'] = json.loads(child('import sys, json; print(json.dumps(sys.path[1:]))')[1])
+""")
+    finally:
+        subprocess.run([*pip, "uninstall", "-y", "widgetlib", "srclib"], check=True)
+    assert out["before"] == [0, "beside beside", ""]
+    assert out["notebook"] == ["mine", "mine"] and out["child"] == [0, "mine mine", ""]
+    assert out["child path"] == out["path"] and len(set(out["path"])) == len(out["path"])
+    assert str(mine[1] / "src") in out["path"] and str(beside[1] / "src") in out["path"]
+
+
+PYTHONPATHS = [None, "", ":", ":/not/there", "/not/there:", "/a::/b", "::/a", "/a:/b:/a"]
+
+
+@pytest.mark.parametrize("value", [v and v.replace(":", os.pathsep) for v in PYTHONPATHS])
+def test_pythonpath_is_kept(run, value):
+    """R26-M2: every entry, an empty one (the working directory) too, and the variable itself afterwards."""
+    out = run(f"""
+value, sep = {value!r}, os.pathsep
+def set_to(new):
+    os.environ.pop('PYTHONPATH', None)
+    if new is not None:
+        os.environ['PYTHONPATH'] = new
+def path():    # a child's `sys.path`, without the Project
+    found = json.loads(child('import sys, json; print(json.dumps(sys.path))')[1])
+    return [p for p in found if p != str(davos.project and davos.project.site_packages_dir)]
+def project(name):
+    davos.project = name
+    if name and not davos.project.env_exists():
+        davos.project.ensure_env()
+davos.project = None
+set_to(value)
+before = path()
+for name in ('one', 'two', 'two', 'one'):
+    project(name)
+    assert {VARIABLE!r} in os.environ
+    assert path() == before, (name, os.environ['PYTHONPATH'])
+project(None)
+out['after'] = os.environ.get('PYTHONPATH')
+assert path() == before
+
+# changed while a Project is active: what the user set is what stays, and what children see
+project('one')
+ours = os.environ['PYTHONPATH']
+for new, then in (('/x' + sep + ours, '/x' + (sep + value if value else '')),
+                  (ours + sep + '/x', (value + sep if value else '') + '/x'),
+                  (ours + sep + sep + '/x', (value + sep if value else '') + sep + '/x'),
+                  ('/x' + sep + sep + '/y', '/x' + sep + sep + '/y'), ('', ''), (None, None)):
+    set_to(new)
+    project('two')
+    seen = path()
+    project(None)
+    assert os.environ.get('PYTHONPATH') == then, (new, then, os.environ.get('PYTHONPATH'))
+    assert seen == path(), (new, seen)
+    set_to(value)
+    project('one')
+    assert os.environ['PYTHONPATH'] == ours
+""")
+    assert out["after"] == value
+
+
+@pytest.mark.skipif(os.name == "nt", reason="there, each build has a folder of its own")
+def test_another_build_of_the_same_version(run, links, tmp_path):
+    """R26-M4: the free-threaded Python, in the same prefix, can't load the Project's extension modules."""
+    uv = find_uv()
+    if uv is None:
+        require_or_skip("uv", "the two builds of Python are installed with it")
+    env = {**os.environ, "UV_PYTHON_INSTALL_DIR": str(tmp_path / "pythons"), "UV_CACHE_DIR": str(tmp_path / "cache")}
+    subprocess.run([str(uv), "python", "install", "--no-config", "--no-bin", "3.13", "3.13t"], check=True, env=env)
+    root, threaded = (next(path for path in (tmp_path / "pythons").glob("cpython-3.13.*") if ("freethreaded" in path.name) is free)
+                      for free in (False, True))
+    # as Linux distributions have them: side by side
+    for path in [threaded / "bin/python3.13t", *(threaded / "lib").glob("*3.13t*")]:
+        path.rename(root / path.relative_to(threaded))
+    python = _python_with_davos(tmp_path / "venv", base=root / "bin/python3.13")
+    subprocess.run([str(root / "bin/python3.13t"), "-m", "venv", "--without-pip", str(tmp_path / "venv")], check=True)
+    out = run(f"""
+{_gadget(links, '1.0')}
+other = os.path.join(os.path.dirname(sys.executable), 'python3.13t')
+WHICH = 'import sys, sysconfig; print(sys.prefix, sys.implementation.cache_tag, sysconfig.get_config_var("Py_GIL_DISABLED"))'
+PATH = 'import sys; print(sys.path)'
+out['which'] = [child(WHICH), child(WHICH, python=other)]
+out['gadget'] = [child(GADGET), child(GADGET, python=other)[0]]
+there = {{k: v for k, v in os.environ.items() if k not in ('PYTHONPATH', {VARIABLE!r})}}
+without = subprocess.run([other, '-c', PATH], capture_output=True, text=True, env=there)
+out['as without'] = child(PATH, python=other) == [0, without.stdout.strip(), '']
+""", python=python)
+    shutil.rmtree(tmp_path / "pythons")  # (200 MB)
+    prefix = str(tmp_path / "venv")
+    assert out["which"] == [[0, f"{prefix} cpython-313 0", ""], [0, f"{prefix} cpython-313 1", ""]]
+    assert out["gadget"] == [[0, "1.0", ""], 1] and out["as without"] is True
 
 
 def test_hidden_sitecustomize_still_runs(run, links, tmp_path):

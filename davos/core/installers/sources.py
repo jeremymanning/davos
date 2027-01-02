@@ -246,16 +246,23 @@ def _git_env() -> dict[str, str]:
 
 
 def _end_group(proc: subprocess.Popen[str]) -> None:
-    """End `proc`, which was started in a session of its own, and every process it started."""
-    if sys.platform == "win32":
-        # (ends a process with its child processes)
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False
-        )
-    else:
-        with contextlib.suppress(ProcessLookupError):
+    """
+    End `proc`, which was started in a session of its own, and every process it started.
+
+    That they have ended already is no error (macOS: `PermissionError` for
+    a group whose processes have all exited), so this never takes the
+    place of the exception it is called for.
+    """
+    with contextlib.suppress(OSError):
+        if sys.platform == "win32":
+            # (ends a process with its child processes)
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False
+            )
+        else:
             os.killpg(proc.pid, signal.SIGKILL)
-    proc.kill()
+    with contextlib.suppress(OSError):
+        proc.kill()
 
 
 def _remote_commit(request: DirectRequest, timeout: float = _REMOTE_TIMEOUT) -> str | None:

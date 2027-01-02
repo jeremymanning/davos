@@ -13,9 +13,21 @@ import sys
 
 __all__ = ['VARIABLE']
 
-#: the environment variable with the prefix and version of the Python the
+#: the environment variable with the prefix and build of the Python the
 #: Project is for, the Project's site-packages and its name (one per line)
 VARIABLE = 'DAVOS_CHILD_PROJECT'
+
+
+def _build():
+    """
+    Which Python this is, as far as extension modules are concerned.
+
+    The endings of their file names have its version and, unlike
+    `sys.implementation.cache_tag`, tell the free-threaded and debug
+    builds from the ordinary one.
+    """
+    from importlib.machinery import EXTENSION_SUFFIXES    # pylint: disable=import-outside-toplevel
+    return ' '.join(EXTENSION_SUFFIXES)
 
 
 def _program(argv):
@@ -53,6 +65,9 @@ def _add(site_packages):
     paths, finders = list(sys.path), list(sys.meta_path)
     modules = dict((name, sys.modules.pop(name)) for name in list(sys.modules)
                    if name.startswith('__editable__'))
+    # (first, so that a finder of its own is imported from there: that of another
+    # checkout in the environment has the same module name if the version is the same)
+    sys.path.insert(0, site_packages)
     site.addsitedir(site_packages)
     for name, module in modules.items():
         sys.modules.setdefault(name, module)
@@ -74,7 +89,7 @@ def _main():
     """Add the Project if this is the Python it is for."""
     fields = os.environ.get(VARIABLE, '').split('\n')
     if (len(fields) != 4 or os.path.realpath(fields[0]) != os.path.realpath(sys.prefix)
-            or fields[1] != sys.implementation.cache_tag or not os.path.isdir(fields[2])):
+            or fields[1] != _build() or not os.path.isdir(fields[2])):
         return
     if _is_package_manager(_program(sys.orig_argv)):
         # what it starts doesn't get the Project either

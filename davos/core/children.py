@@ -15,15 +15,32 @@ import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from davos.core.childsite import VARIABLE
+from davos.core.childsite import VARIABLE, _build
 
 __all__ = ["share_project", "stop_sharing", "take_inherited", "without_project"]
 
 
-def _other_entries(folder: Path) -> list[str]:
-    """What `PYTHONPATH` lists besides `folder`."""
-    entries = os.environ.get("PYTHONPATH", "").split(os.pathsep)
-    return [entry for entry in entries if entry and entry != str(folder)]
+#: each `PYTHONPATH` that davos has set, and what it was before (`None`: not set)
+_BEFORE: dict[str, str | None] = {}
+
+
+def _python_path_without(folder: Path) -> str | None:
+    """
+    What `PYTHONPATH` is without davos (`None`: not set).
+
+    If it was changed after davos set it, only `folder` is taken out. An
+    empty entry is the working directory, but an empty variable has none.
+    """
+    value = os.environ.get("PYTHONPATH")
+    if value is None:
+        return None
+    if value in _BEFORE:
+        return _BEFORE[value]
+    entries = value.split(os.pathsep)
+    others = [entry for entry in entries if entry != str(folder)]
+    if others == entries:
+        return value
+    return (os.pathsep.join(others) or os.pathsep) if others else None
 
 
 def share_project(
@@ -37,7 +54,7 @@ def share_project(
     """
     code = Path(__file__).with_name("childsite.py").read_text(encoding="utf-8")
     file = folder / "sitecustomize.py"
-    fields = (sys.prefix, str(sys.implementation.cache_tag), str(site_packages), name)
+    fields = (sys.prefix, _build(), str(site_packages), name)
     if os.pathsep in str(folder) or "\n" in "".join(fields):
         return
     try:
@@ -46,7 +63,10 @@ def share_project(
             write(file, code)
     except (OSError, UnicodeDecodeError):
         return
-    os.environ["PYTHONPATH"] = os.pathsep.join([str(folder), *_other_entries(folder)])
+    before = _python_path_without(folder)
+    value = os.pathsep.join([str(folder), before] if before else [str(folder)])
+    _BEFORE[value] = before
+    os.environ["PYTHONPATH"] = value
     os.environ[VARIABLE] = "\n".join(fields)
 
 
@@ -55,11 +75,11 @@ def stop_sharing(folder: Path, site_packages: Path) -> None:
     if os.environ.get(VARIABLE, "").split("\n")[2:3] != [str(site_packages)]:
         return
     del os.environ[VARIABLE]
-    others = _other_entries(folder)
-    if others:
-        os.environ["PYTHONPATH"] = os.pathsep.join(others)
-    else:
+    before = _python_path_without(folder)
+    if before is None:
         os.environ.pop("PYTHONPATH", None)
+    else:
+        os.environ["PYTHONPATH"] = before
 
 
 def take_inherited() -> str | None:
